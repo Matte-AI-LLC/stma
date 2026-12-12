@@ -5,7 +5,7 @@ cd /d "%~dp0"
 
 where node.exe >nul 2>nul
 if errorlevel 1 (
-  echo [STMA] Node.js was not found in PATH. Install Node.js 20 or newer first.
+  echo [STMA] Node.js was not found in PATH. Install Node.js 22.18 or newer first.
   exit /b 1
 )
 

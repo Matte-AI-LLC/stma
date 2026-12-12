@@ -54,7 +54,7 @@ describe('copy-ready native MCP setup requests', () => {
     expect(prompt).toContain('do not run "codex mcp status"');
     expect(prompt).toContain('do not launch a nested or non-interactive "codex exec"');
     expect(prompt).toContain('reload or restart this Codex task');
-    expect(prompt).toContain('Project only — Payments API in workspace my-workspace');
+    expect(prompt).toContain('Project only — "Payments API" in workspace "my-workspace"');
     expect(prompt).toContain('Do not approve the browser consent on my behalf');
     expect(prompt).toContain('do not edit its raw config file directly');
     expect(prompt).not.toMatch(/stma_(?:enroll_)?[a-f0-9]{20,}/i);

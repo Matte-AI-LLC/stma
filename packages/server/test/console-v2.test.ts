@@ -162,7 +162,7 @@ it('creates a project before enrollment and still discovers projects from agent 
   expect(detail.status).toBe(200);
   // The five answers the page exists to put together.
   expect(detail.html).toContain('Active runs');
-  expect(detail.html).toContain('Open sessions');
+  expect(detail.html).toContain('Open conversations');
   // Policy, Knowledge and Delivery share one card, named for the rail group that
   // leads to them; with nothing published it says so for each rather than going quiet.
   expect(detail.html).toContain('Rules in effect here');
@@ -322,82 +322,134 @@ it('draws the rail of the scope the page is in: account, workspace or project', 
   const lit = (html: string) =>
     [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)/g)].map((m) => m[1]!.trim());
 
-  // Inside a project the rail is that project's, and its first line is the way out.
+  // Since 2026-12-05 (the rail canvas's alternative A) the rail lists the same
+  // sections in a workspace and in a project, grouped by the six jobs, and a
+  // project is a filter the picker under the workspace switcher sets.
+  const railOf = (html: string) =>
+    /<div class="rail-nav" id="rail-destinations">(.*?)<\/div><div class="rail-foot">/s.exec(html)?.[1] ?? '';
+  const labels = (html: string) =>
+    [...railOf(html).matchAll(/class="rail-link[^"]*" href="[^"]*">([^<]*)/g)].map((m) => m[1]!.trim());
+  const PILLARS = ['See', 'Coordinate', 'Govern', 'Dispatch', 'Reproduce', 'Prove'];
+
   const project = await page('/app/teams/v2-team/projects/payments-api');
-  expect(project.html).toContain('<a class="rail-link rail-up" href="/app/teams/v2-team/projects">');
-  expect(project.html).toContain('class="rail-group">payments-api</span>');
-  expect(project.html).toContain('class="rail-group later">Rules in effect here</span>');
-  expect(lit(project.html)).toEqual(['Overview']);
+  expect(project.html).not.toContain('rail-up');
+  expect(project.html).toMatch(/<details class="rail-ws rail-pj">\s*<summary title="Switch project">.*?class="n in">payments-api</s);
+  expect(lit(project.html)).toEqual(['Home']);
+  for (const group of PILLARS) expect(railOf(project.html)).toContain(`class="rail-group later">${group}</span>`);
   // Sections of a project are addressed under it; the agent map is not one of its
   // sections and keeps the filter form.
   expect(project.html).toContain('href="/app/agents?team=v2-team&amp;project=payments-api"');
   expect(project.html).toContain('href="/app/teams/v2-team/projects/payments-api/work"');
   expect(project.html).toContain('href="/app/teams/v2-team/projects/payments-api/governance"');
-  expect(project.html).not.toContain('class="rail-group later">What is happening</span>');
-  // The scope bar names both, and marks the project as the scope you are in.
-  expect(project.html).toMatch(/class="scope-at in"[^>]*>\s*payments-api/);
+  expect(project.html).toContain('href="/app/teams/v2-team/projects/payments-api/runs"');
+  // The picker keeps you on the page you are on: from a project's home to another's.
+  expect(project.html).toContain('href="/app/teams/v2-team/projects/manual-api"');
+
+  // One list of sections, whatever the scope: only the addresses narrow.
+  const workspace = await page('/app/teams/v2-team');
+  expect(labels(project.html)).toEqual(labels(workspace.html));
+  expect(labels(workspace.html)).toEqual([
+    'Home',
+    'Live agents',
+    'Activity',
+    'Conversations',
+    'Policy',
+    'Knowledge',
+    'Delivery flow',
+    'Work',
+    'Environments',
+    'Evidence',
+  ]);
+  expect(workspace.html).toMatch(/class="n">All projects</);
 
   // A workspace page filtered to a project is inside that project too: the rail,
   // the trail and the content all say the same thing.
   const governance = await page('/app/teams/v2-team/governance?project=payments-api');
-  expect(lit(governance.html)).toEqual(['Governance']);
-  expect(governance.html).toContain('class="rail-group">payments-api</span>');
+  expect(lit(governance.html)).toEqual(['Policy']);
+  expect(governance.html).toMatch(/class="n in">payments-api</);
+  // Choosing "All projects" there keeps you on Governance.
+  expect(governance.html).toMatch(/<a href="\/app\/teams\/v2-team\/governance">\s*<span class="grow">All projects<\/span>/);
   const trail = /<nav class="crumb" aria-label="Breadcrumb">(.*?)<\/nav>/s.exec(governance.html)?.[1] ?? '';
   expect(trail).toContain('<a href="/app/teams/v2-team/projects/payments-api">payments-api</a>');
-  expect(trail).toMatch(/<span aria-current="page">Governance<\/span>$/);
-  // Without the filter it is a workspace page again.
+  expect(trail).toMatch(/<span aria-current="page">Policy<\/span>$/);
+  // Without the filter it is a workspace page again, and the groups read in the
+  // order every public page names the jobs.
   const everyProject = await page('/app/teams/v2-team/governance');
-  expect(everyProject.html).toContain('class="rail-group later">What is happening</span>');
-  expect(everyProject.html).toContain('class="rail-group later">Rules set here</span>');
-  // The pair has to read as one sentence, because it is the inheritance rule the
-  // whole console is built on: set at the workspace, in effect in the project. It
-  // said "Rules for every project", which is what the console does NOT do —
-  // Governance takes project additions, Knowledge takes a project audience, and a
-  // project can replace the Delivery flow outright.
+  expect(everyProject.html).toMatch(/class="n">All projects</);
   expect(everyProject.html).not.toContain('Rules for every project');
-  // A place and what is happening in it are two groups, not one list of nine.
-  expect(everyProject.html).toContain('class="rail-group later">What is happening</span>');
-  const railOf = (html: string) =>
-    /<div class="rail-nav" id="rail-destinations">(.*?)<\/div>/s.exec(html)?.[1] ?? '';
   const wsRail = railOf(everyProject.html);
-  expect(wsRail.indexOf('Agent map')).toBeGreaterThan(wsRail.indexOf('What is happening'));
-  expect(wsRail.indexOf('Knowledge')).toBeGreaterThan(wsRail.indexOf('Rules set here'));
-
-  // A baseline is an observation of a machine, not a rule anybody published:
-  // activeBaselines joins projects on a NOT NULL column, so there is no
-  // workspace-wide baseline and nothing inherits. It sits with what is happening
-  // at both levels, and the two rails no longer disagree about it.
-  const projectRail = railOf(project.html);
-  expect(projectRail.indexOf('Environments')).toBeLessThan(projectRail.indexOf('Rules in effect here'));
-  expect(wsRail.indexOf('Environments')).toBeLessThan(wsRail.indexOf('Rules set here'));
+  const at = (text: string) => wsRail.indexOf(text);
+  for (let i = 1; i < PILLARS.length; i += 1) expect(at(PILLARS[i]!)).toBeGreaterThan(at(PILLARS[i - 1]!));
+  expect(at('Live agents')).toBeGreaterThan(at('>See<'));
+  expect(at('Knowledge')).toBeGreaterThan(at('>Govern<'));
+  expect(at('Environments')).toBeGreaterThan(at('>Reproduce<'));
+  expect(at('Evidence')).toBeGreaterThan(at('>Prove<'));
 
   // The map has a scope as well. payments-api has two live runs; manual-api none.
   const workspaceMap = await page('/app/agents?team=v2-team');
-  expect(lit(workspaceMap.html)).toEqual(['Agent map']);
+  expect(lit(workspaceMap.html)).toEqual(['Live agents']);
   expect(workspaceMap.html).toContain('PAY-2');
   const projectMap = await page('/app/agents?team=v2-team&project=payments-api');
-  expect(lit(projectMap.html)).toEqual(['Agents']);
+  expect(lit(projectMap.html)).toEqual(['Live agents']);
   expect(projectMap.html).toContain('PAY-2');
   // Links inside the map keep the scope they were opened in.
   expect(projectMap.html).toMatch(/href="\/app\/agents\?run=[0-9a-f-]{36}&amp;team=v2-team&amp;project=payments-api"/);
+  // The roster is the same rail line, one link away from the map.
+  expect(projectMap.html).toContain('href="/app/teams/v2-team/projects/payments-api/agents"');
   const quiet = await page('/app/agents?team=v2-team&project=manual-api');
   expect(quiet.html).not.toContain('PAY-2');
   expect(quiet.html).toMatch(/<span aria-current="page">Agents<\/span>/);
   // The badge counts what the link opens: two runs in the project, none in the other.
-  expect(projectMap.html).toMatch(/Agents<span class="rail-badge">2<\/span>/);
-  expect(quiet.html).not.toMatch(/Agents<span class="rail-badge">/);
+  expect(projectMap.html).toMatch(/Live agents<span class="rail-badge">2<\/span>/);
+  expect(quiet.html).not.toMatch(/Live agents<span class="rail-badge">/);
 
-  // Work and Sessions take the same scope.
+  // Work and Conversations take the same scope.
   const work = await page('/app/handoffs?team=v2-team&project=payments-api');
   expect(lit(work.html)).toEqual(['Work']);
   expect(work.html).toContain('<a href="/app/teams/v2-team/projects/payments-api">payments-api</a>');
   const sessions = await page('/app/sessions?team=v2-team&project=payments-api');
-  expect(lit(sessions.html)).toEqual(['Sessions']);
+  expect(lit(sessions.html)).toEqual(['Conversations']);
   expect(sessions.html).toContain('<a href="/app/teams/v2-team/projects/payments-api">payments-api</a>');
 
   // A project of another workspace is not a scope: the rail stays at workspace level.
   const stray = await page('/app/agents?team=v2-team&project=no-such-project');
-  expect(stray.html).toContain('class="rail-group later">What is happening</span>');
+  expect(stray.html).toMatch(/class="n">All projects</);
+});
+
+it('keeps settings, the account and help in the person\'s menu, not in the rail', async () => {
+  // The owner's rule, 2026-12-05: settings are not a place. They open from the
+  // person at the foot of the rail, with the account, help and sign out, and the
+  // menu at the top right of every page that used to hold half of them is gone.
+  const lit = (h: string) =>
+    [...h.matchAll(/class="rail-link active"[^>]*>([^<]*)/g)].map((m) => m[1]!.trim());
+  const html = (await page('/app/teams/v2-team')).html;
+  const rail = /<div class="rail-nav" id="rail-destinations">(.*?)<\/div><div class="rail-foot">/s.exec(html)?.[1] ?? '';
+  for (const label of ['Members and invites', 'Agent connections', 'Repositories', 'Docs', 'Account', 'Notifications']) {
+    expect(rail, label).not.toContain(`>${label}<`);
+  }
+  const menu = /<details class="rail-me[^"]*">(.*?)<\/details>/s.exec(html)?.[1] ?? '';
+  expect(menu).toContain('<summary title="Settings, account and help">');
+  for (const href of [
+    '/app/teams/v2-team?tab=people',
+    '/app/teams/v2-team/connections',
+    '/app/teams/v2-team/repositories',
+    '/app/teams/v2-team?tab=settings',
+    '/app/account',
+    '/app/notifications',
+    '/docs',
+    '/help',
+  ]) {
+    expect(menu, href).toContain(`href="${href}"`);
+  }
+  expect(menu).toContain('action="/logout"');
+  expect(html).not.toContain('class="scopebar"');
+  // On a page the menu holds, the menu's own line is lit rather than a section.
+  const members = (await page('/app/teams/v2-team?tab=people')).html;
+  expect(members).toContain('<details class="rail-me active">');
+  expect(lit(members)).toEqual([]);
+  // Inside a project, connecting from the menu keeps the connection in it.
+  const inside = (await page('/app/teams/v2-team/projects/payments-api')).html;
+  expect(inside).toContain('href="/app/teams/v2-team/projects/payments-api/connections"');
 });
 
 it('puts a project in the address of its own sections, and keeps the filter form answering', async () => {
@@ -409,14 +461,14 @@ it('puts a project in the address of its own sections, and keeps the filter form
   // quietly stops meaning what it said.
   const under = '/app/teams/v2-team/projects/payments-api';
   const sections: [string, string, string][] = [
-    ['governance', '/app/teams/v2-team/governance?project=payments-api', 'Governance'],
+    ['governance', '/app/teams/v2-team/governance?project=payments-api', 'Policy'],
     ['knowledge', '/app/teams/v2-team/knowledge?project=payments-api', 'Knowledge'],
-    ['delivery', '/app/teams/v2-team/delivery?project=payments-api', 'Delivery'],
+    ['delivery', '/app/teams/v2-team/delivery?project=payments-api', 'Delivery flow'],
     ['environments', '/app/teams/v2-team/compare?project=payments-api', 'Environments'],
     ['activity', '/app/teams/v2-team/activity?project=payments-api', 'Activity'],
     ['work', '/app/handoffs?team=v2-team&project=payments-api', 'Work'],
-    ['sessions', '/app/sessions?team=v2-team&project=payments-api', 'Sessions'],
-    ['agents', '/app/teams/v2-team/projects/payments-api/agents', 'Agents'],
+    ['sessions', '/app/sessions?team=v2-team&project=payments-api', 'Conversations'],
+    ['agents', '/app/teams/v2-team/projects/payments-api/agents', 'Live agents'],
   ];
   const lit = (html: string) =>
     [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)/g)].map((m) => m[1]!.trim());
@@ -556,11 +608,11 @@ it('splits the team page into tabs, and keeps the tab in the URL', async () => {
 
 it('offers the workspace switcher only when there is somewhere to switch to', async () => {
   // It lives at the top of the rail since 2026-09-23, which is the column that
-  // says place; the scope bar keeps the name as a crumb and switches nothing.
+  // says place; since 2026-12-05 there is no scope bar above the page at all.
   const one = await page('/app/teams/v2-team');
   // One workspace: a link to it, not a control that cannot do anything.
   expect(one.html).toContain('<a class="rail-ws" href="/app/teams/v2-team" title="This workspace">');
-  expect(one.html).toContain('<a class="scope-at" href="/app/teams/v2-team" title="This workspace">');
+  expect(one.html).not.toContain('class="scopebar"');
   expect(one.html).not.toContain('title="Switch workspace"');
 
   await form(`${srv.url}/app/teams`, { name: 'Second Team' }, { cookie });
@@ -580,7 +632,7 @@ it('offers the workspace switcher only when there is somewhere to switch to', as
   expect(firstTeam.html).not.toContain('Across workspaces');
   expect(firstTeam.html).toContain('href="/app/agents?team=v2-team"');
   expect(firstTeam.html).toContain(
-    'class="rail-link active" href="/app/teams/v2-team">Overview</a>',
+    'class="rail-link active" href="/app/teams/v2-team">Home</a>',
   );
   expect(firstTeam.html).toContain('href="/app/teams/v2-team/projects"');
   expect(firstTeam.html).toContain('href="/app/teams/v2-team/governance"');
@@ -706,7 +758,8 @@ it('names the walls people actually hit, in the words the product prints', async
     'invite code is invalid, expired or used up',
     'Run this in a regular interactive terminal',
     'This checkout already has local profile',
-    'Not confirmed yet',
+    'MCP initialization UNVERIFIED',
+    'stma connect --recover',
     'work_conflict',
     'stale_ground',
     'unknown_or_inactive_run',
@@ -820,4 +873,41 @@ it('reads the docs as a document with a table of contents beside it', async () =
     expect(docs.html, `#${id} must exist`).toContain(`id="${id}"`);
     expect(docs.html).toContain(`href="#${id}"`);
   }
+});
+
+it('lists every run with its evidence under Prove, in the workspace and in each project', async () => {
+  // 2026-12-05: a run had a page and no list, so last week's delivery was reached
+  // only by knowing its id. Evidence is the rail's Prove line, newest run first,
+  // each leading to the run's own page, which leads back here.
+  const lit = (html: string) =>
+    [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)/g)].map((m) => m[1]!.trim());
+  const workspace = await page('/app/teams/v2-team/runs');
+  expect(workspace.status).toBe(200);
+  expect(lit(workspace.html)).toEqual(['Evidence']);
+  expect(workspace.html).toContain('<h1>Evidence</h1>');
+  expect(workspace.html).toContain('PAY-2');
+  expect(workspace.html).toContain('Checkpoint (agent&#39;s report)');
+  expect(workspace.html).toContain('not linked');
+  const runLink = /href="(\/app\/teams\/v2-team\/runs\/[0-9a-f-]{36})"/.exec(workspace.html)?.[1];
+  expect(runLink).toBeTruthy();
+
+  const inProject = await page('/app/teams/v2-team/projects/payments-api/runs');
+  expect(inProject.status).toBe(200);
+  expect(lit(inProject.html)).toEqual(['Evidence']);
+  expect(inProject.html).toContain('<h1>Evidence in payments-api</h1>');
+  expect(inProject.html).toContain('PAY-2');
+  const quiet = await page('/app/teams/v2-team/projects/manual-api/runs');
+  expect(quiet.status).toBe(200);
+  expect(quiet.html).toContain('No runs in this project yet');
+  expect(quiet.html).not.toContain('PAY-2');
+  // In the path the project is the page's identity, so a name that matches none is a 404.
+  expect((await page('/app/teams/v2-team/projects/no-such-project/runs')).status).toBe(404);
+  expect((await page('/app/teams/no-such-team/runs')).status).toBe(404);
+
+  // The run's page is the list's detail: it lights Evidence and its trail leads back.
+  const run = await page(runLink!);
+  expect(run.status).toBe(200);
+  expect(lit(run.html)).toEqual(['Evidence']);
+  const trail = /<nav class="crumb" aria-label="Breadcrumb">(.*?)<\/nav>/s.exec(run.html)?.[1] ?? '';
+  expect(trail).toContain('/runs">Evidence</a>');
 });

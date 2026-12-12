@@ -152,6 +152,28 @@ it('redacts complete unquoted authorization and password values including whites
   }
 });
 
+it('redacts the rest of an Authorization line after a recognized token', () => {
+  const pat = `stma_${'a'.repeat(40)}`;
+  const expected = 'Authorization: [REDACTED]\r\nStatus: keep this line';
+  for (const quote of ['', "'", '"']) {
+    expect(redactSecrets(`Authorization: ${pat}${quote} opaque-suffix\r\nStatus: keep this line`)).toBe(expected);
+  }
+
+  expect(redactSecrets(expected)).toBe(expected);
+  expect(redactSecrets('{"Authorization": "FixtureScheme opaque value", "status": "keep"}'))
+    .toBe('{"Authorization": "[REDACTED]", "status": "keep"}');
+  const renderedIntent = JSON.stringify({ intent: 'Authorization: [REDACTED]', branch: 'keep' });
+  expect(redactSecrets(renderedIntent)).toBe(renderedIntent);
+  expect(redactSecrets(JSON.stringify({ intent: `Authorization: ${pat}' opaque-suffix`, branch: 'keep' })))
+    .toBe(renderedIntent);
+});
+
+it('redacts a quoted Authorization value inside a serialized message', () => {
+  const source = JSON.stringify({ message: 'Authorization: "fixture-secret"', status: 'keep' });
+
+  expect(JSON.parse(redactSecrets(source))).toEqual({ message: 'Authorization: "[REDACTED]"', status: 'keep' });
+});
+
 it('keeps structured logs valid while scrubbing serialized secrets', () => {
   const enrollmentCode = `stma_enroll_${'b'.repeat(40)}`;
   const pat = `stma_${'c'.repeat(40)}`;

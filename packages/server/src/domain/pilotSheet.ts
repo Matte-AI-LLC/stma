@@ -1,3 +1,4 @@
+import { AGENT_CLIENT_TYPES } from '@bridge/shared';
 import { and, count, desc, eq, gte, inArray, max, min, or, sql, sum } from 'drizzle-orm';
 import type { Db } from '../db';
 import {
@@ -19,7 +20,6 @@ import {
   workEvidence,
   workExternalRefs,
   workItems,
-  workRevisions,
 } from '../db/schema';
 import type { Env } from '../env';
 import { isAdminUser } from '../lib/admin';
@@ -35,6 +35,7 @@ import {
 } from './activation';
 import { providerFactsForCheckpoint } from './evidence';
 import { providerName } from './evidenceSummary';
+import { providerObservationSchema } from './providerEvidence';
 import { savingsLedger, type SavingsLedger } from './savings';
 
 /**
@@ -49,8 +50,8 @@ import { savingsLedger, type SavingsLedger } from './savings';
  * page a pilot is supposed to produce needed SQL, which in practice means it
  * would not be written.
  *
- * This is a reader over what is already stored, and it writes nothing. It keeps
- * three boundaries the pilot kit depends on:
+ * This operator view exposes activity dates, counts and classifications. Work
+ * content and identifiers belong in the authorized workspace views.
  *
  *   - The operator's own hand is marked. A handoff the operator dispatched, or
  *     a run on the operator's agent, is not the participant using the product,
@@ -76,7 +77,25 @@ const NATIVE_WORK_ROWS = 50;
 /** Decisions are read for the window's totals; a pilot of five teams does not reach this. */
 const NATIVE_DECISION_SCAN = 500;
 const RUN_SCAN = 2000;
-const LIVE = ['starting', 'active', 'waiting', 'blocked'];
+
+const operatorAccountColumns = {
+  id: users.id,
+  username: users.username,
+  email: users.email,
+  emailVerifiedAt: users.emailVerifiedAt,
+  reviewAccessUntil: users.reviewAccessUntil,
+  isTest: users.isTest,
+};
+
+const checkpointTestCount = (state: 'failed' | 'passed') => sql<number>`(
+  select count(*) from jsonb_array_elements(${runCheckpoints.tests}) as reported_test(value)
+  where reported_test.value ->> 'state' = ${state}
+)`.mapWith(Number);
+
+const decisionStanding = {
+  ownerOverride: sql<boolean>`(${workAcceptances.actorScopeSnapshot} ->> 'standing') is not distinct from 'owner_override'`,
+  selfReview: sql<boolean>`(${workAcceptances.actorScopeSnapshot} -> 'self_review') is not distinct from 'true'::jsonb`,
+};
 
 /**
  * `?since=YYYY-MM-DD` (the pilot's first day), clamped; otherwise the four
@@ -98,9 +117,7 @@ export function pilotWindow(since: string | undefined, now = new Date()): { sinc
 }
 
 export interface PilotWork {
-  sessionId: string;
   kind: string;
-  title: string;
   createdAt: Date;
   from: string;
   fromOperator: boolean;
@@ -111,21 +128,23 @@ export interface PilotWork {
   completedAt: Date | null;
   /** A code handoff that reached resume: STMA refused every resume not on its commit. */
   verifiedResume: boolean;
-  checkpoint: { sha: string; failed: string[]; reported: number } | null;
+  /**
+   * Minutes from the handoff to the resume STMA accepted on its commit; null
+   * when it was not resumed there. The agent lab and the plan's pilot measure
+   * this per handoff: did the receiver continue from the right commit, and how long did it take.
+   */
+  resumeMinutes: number | null;
+  checkpoint: { failed: number; reported: number } | null;
   /** Messages a person typed in the browser: help the participant or the operator gave. */
   browserReplies: number;
 }
 
 export interface PilotDelivery {
-  runId: string;
-  task: string | null;
-  agent: string;
   owner: string;
   operator: boolean;
   kind: string;
-  commitSha: string;
   clean: boolean;
-  failed: string[];
+  failed: number;
   passed: number;
   /** "GitHub workflow success", one per current provider subject at this exact commit. */
   provider: string[];
@@ -133,11 +152,8 @@ export interface PilotDelivery {
   at: Date;
 }
 
-/** One Native Work item, as a pilot reads it: what it is, where it stands and what reading it cost. */
+/** Lifecycle and context-use measurements for one Native Work item. */
 export interface PilotWorkItem {
-  key: string;
-  project: string;
-  title: string;
   state: string;
   archived: boolean;
   createdAt: Date;
@@ -156,7 +172,7 @@ export interface PilotWorkItem {
     decision: string;
     at: Date;
     byOperator: boolean;
-    standing: string | null;
+    ownerOverride: boolean;
     selfReview: boolean;
   } | null;
   /** Reads of its context package in the window, and the bytes they served. */
@@ -246,9 +262,7 @@ export interface PilotSheet {
   window: { since: Date; until: Date; days: number };
   people: { username: string; role: string; joinedAt: Date; operator: boolean }[];
   connections: {
-    name: string;
     client: string;
-    device: string | null;
     owner: string;
     operator: boolean;
     createdAt: Date;
@@ -257,7 +271,6 @@ export interface PilotSheet {
   }[];
   launches: {
     by: string;
-    intent: string;
     createdAt: Date;
     firstConnectedAt: Date | null;
     secondConnectedAt: Date | null;
@@ -271,17 +284,27 @@ export interface PilotSheet {
     byOperator: number;
     resumed: number;
     verifiedResumes: number;
+    /**
+     * Handoffs created in the window that carried a commit: the ones a
+     * receiver can be held to continuing from. `verifiedResumes` counts resumes
+     * of any handoff that moved in the window; this pair is the plan's figure,
+     * "continued from the right commit, out of the handoffs that could".
+     */
+    commitHandoffs: number;
+    commitHandoffsResumed: number;
+    /** The median minutes from handoff to that resume; null when none was resumed. */
+    medianResumeMinutes: number | null;
     completed: number;
     cancelledOrDeclined: number;
   };
   deliveries: PilotDelivery[];
   nativeWork: PilotNativeWork;
-  warnings: SavingsLedger;
+  warnings: Pick<SavingsLedger, 'observedTotal' | 'answered' | 'confirmed' | 'rejected' | 'minutesSaved'>;
   activation: PilotActivation;
   weeks: PilotWeek[];
   expansion: {
     access: { at: Date; action: string; who: string; role: string | null; source: string }[];
-    projects: { name: string; createdAt: Date }[];
+    projects: { createdAt: Date }[];
   };
   runsScanned: number;
   runsTruncated: boolean;
@@ -366,7 +389,7 @@ async function nativeWorkReading(
     .select({
       decision: workAcceptances.decision,
       actorUserId: workAcceptances.actorUserId,
-      scope: workAcceptances.actorScopeSnapshot,
+      ...decisionStanding,
     })
     .from(workAcceptances)
     .innerJoin(workItems, eq(workItems.id, workAcceptances.workId))
@@ -374,17 +397,11 @@ async function nativeWorkReading(
     .orderBy(desc(workAcceptances.createdAt))
     .limit(NATIVE_DECISION_SCAN);
   await isOperator(decisionRows.map((row) => row.actorUserId).filter((id): id is string => Boolean(id)));
-  const standingOf = (scope: unknown): string | null => {
-    const standing = scope && typeof scope === 'object' ? (scope as { standing?: unknown }).standing : undefined;
-    return typeof standing === 'string' ? standing : null;
-  };
-  const selfReviewOf = (scope: unknown) =>
-    Boolean(scope && typeof scope === 'object' && (scope as { self_review?: unknown }).self_review === true);
   const decisions = {
     accepted: decisionRows.filter((row) => row.decision === 'accept').length,
     changesRequested: decisionRows.filter((row) => row.decision === 'request_changes').length,
-    ownerOverrides: decisionRows.filter((row) => standingOf(row.scope) === 'owner_override').length,
-    selfReviews: decisionRows.filter((row) => selfReviewOf(row.scope)).length,
+    ownerOverrides: decisionRows.filter((row) => row.ownerOverride).length,
+    selfReviews: decisionRows.filter((row) => row.selfReview).length,
     byOperator: decisionRows.filter((row) => row.actorUserId && operatorIds.has(row.actorUserId)).length,
   };
 
@@ -420,19 +437,22 @@ async function nativeWorkReading(
 
   // The rows: everything filed in the window plus anything that moved in it.
   const itemRows = await db
-    .select({ item: workItems, title: workRevisions.title, project: projects.name })
+    .select({
+      id: workItems.id,
+      state: workItems.state,
+      archivedAt: workItems.archivedAt,
+      createdAt: workItems.createdAt,
+      createdByKind: workItems.createdByKind,
+      createdByUserId: workItems.createdByUserId,
+      origin: workItems.origin,
+    })
     .from(workItems)
-    .innerJoin(
-      workRevisions,
-      and(eq(workRevisions.workId, workItems.id), eq(workRevisions.revision, workItems.specRevision)),
-    )
-    .innerJoin(projects, eq(projects.id, workItems.projectId))
     .where(and(eq(workItems.teamId, teamId), or(gte(workItems.createdAt, since), gte(workItems.updatedAt, since))))
     .orderBy(desc(workItems.updatedAt))
     .limit(NATIVE_WORK_ROWS + 1);
   const rowsTruncated = itemRows.length > NATIVE_WORK_ROWS;
   const shown = itemRows.slice(0, NATIVE_WORK_ROWS);
-  const ids = shown.map((row) => row.item.id);
+  const ids = shown.map((row) => row.id);
   const [deliveryRows, trackerRows, decidedRows, readByWork] = ids.length
     ? await Promise.all([
         db
@@ -449,7 +469,7 @@ async function nativeWorkReading(
             workId: workAcceptances.workId,
             decision: workAcceptances.decision,
             actorUserId: workAcceptances.actorUserId,
-            scope: workAcceptances.actorScopeSnapshot,
+            ...decisionStanding,
             at: workAcceptances.createdAt,
           })
           .from(workAcceptances)
@@ -464,15 +484,12 @@ async function nativeWorkReading(
       ])
     : [[], [], [], []];
   await isOperator(decidedRows.map((row) => row.actorUserId).filter((id): id is string => Boolean(id)));
-  await isOperator(shown.map((row) => row.item.createdByUserId).filter((id): id is string => Boolean(id)));
-  const rows: PilotWorkItem[] = shown.map(({ item, title, project }) => {
+  await isOperator(shown.map((row) => row.createdByUserId).filter((id): id is string => Boolean(id)));
+  const rows: PilotWorkItem[] = shown.map((item) => {
     const first = deliveryRows.find((row) => row.workId === item.id);
     const decided = decidedRows.find((row) => row.workId === item.id);
     const read = readByWork.find((row) => row.workId === item.id);
     return {
-      key: item.displayKey,
-      project,
-      title,
       state: item.state,
       archived: item.archivedAt !== null,
       createdAt: item.createdAt,
@@ -487,8 +504,8 @@ async function nativeWorkReading(
             decision: decided.decision,
             at: decided.at,
             byOperator: Boolean(decided.actorUserId && operatorIds.has(decided.actorUserId)),
-            standing: standingOf(decided.scope),
-            selfReview: selfReviewOf(decided.scope),
+            ownerOverride: decided.ownerOverride,
+            selfReview: decided.selfReview,
           }
         : null,
       contextReads: read?.reads ?? 0,
@@ -537,12 +554,16 @@ export async function pilotSheet(
   window: { since: Date; days: number },
   now = new Date(),
 ): Promise<PilotSheet | null> {
-  const [team] = await db.select().from(teams).where(eq(teams.id, teamId)).limit(1);
+  const [team] = await db
+    .select({ id: teams.id, name: teams.name, slug: teams.slug, createdAt: teams.createdAt })
+    .from(teams)
+    .where(eq(teams.id, teamId))
+    .limit(1);
   if (!team) return null;
   const since = window.since;
 
   const memberRows = await db
-    .select({ user: users, role: memberships.role, joinedAt: memberships.createdAt })
+    .select({ user: operatorAccountColumns, role: memberships.role, joinedAt: memberships.createdAt })
     .from(memberships)
     .innerJoin(users, eq(users.id, memberships.userId))
     .where(eq(memberships.teamId, teamId))
@@ -555,17 +576,14 @@ export async function pilotSheet(
   const isOperator = async (ids: string[]) => {
     const unknown = [...new Set(ids)].filter((id) => !memberRows.some((row) => row.user.id === id));
     if (unknown.length > 0) {
-      const extra = await db.select().from(users).where(inArray(users.id, unknown));
+      const extra = await db.select(operatorAccountColumns).from(users).where(inArray(users.id, unknown));
       for (const user of extra) if (isAdminUser(env, user)) operatorIds.add(user.id);
     }
   };
 
   const connectionRows = await db
     .select({
-      name: tokens.name,
-      installationName: agentInstallations.name,
       client: agentInstallations.clientType,
-      device: agentInstallations.deviceLabel,
       owner: users.username,
       ownerId: users.id,
       createdAt: tokens.createdAt,
@@ -581,7 +599,14 @@ export async function pilotSheet(
     .limit(50);
 
   const launchRows = await db
-    .select({ launch: launchAttempts, by: users.username })
+    .select({
+      by: users.username,
+      createdAt: launchAttempts.createdAt,
+      firstConnectedAt: launchAttempts.firstConnectedAt,
+      secondConnectedAt: launchAttempts.secondConnectedAt,
+      exchangeConfirmedAt: launchAttempts.exchangeConfirmedAt,
+      firstRealResultAt: launchAttempts.firstRealResultAt,
+    })
     .from(launchAttempts)
     .innerJoin(users, eq(users.id, launchAttempts.userId))
     .where(eq(launchAttempts.teamId, teamId))
@@ -591,11 +616,21 @@ export async function pilotSheet(
   // Work: everything created in the window, plus anything that moved in it.
   const workRows = await db
     .select({
-      offer: handoffs,
-      title: debugSessions.title,
+      sessionId: handoffs.sessionId,
+      kind: handoffs.kind,
+      state: handoffs.state,
+      offeredBy: handoffs.offeredBy,
+      targetUserId: handoffs.targetUserId,
+      targetInstallationId: handoffs.targetInstallationId,
+      installationId: handoffs.installationId,
+      createdAt: handoffs.createdAt,
+      acceptedAt: handoffs.acceptedAt,
+      resumedAt: handoffs.resumedAt,
+      completedAt: handoffs.completedAt,
       from: users.username,
-      checkpointSha: runCheckpoints.commitSha,
-      checkpointTests: runCheckpoints.tests,
+      hasCheckpoint: sql<boolean>`${handoffs.checkpointId} is not null`,
+      checkpointFailed: checkpointTestCount('failed'),
+      checkpointReported: sql<number>`coalesce(jsonb_array_length(${runCheckpoints.tests}), 0)`.mapWith(Number),
     })
     .from(handoffs)
     .innerJoin(debugSessions, eq(debugSessions.id, handoffs.sessionId))
@@ -609,71 +644,59 @@ export async function pilotSheet(
     )
     .orderBy(desc(handoffs.createdAt))
     .limit(WORK_ROWS);
-  await isOperator(workRows.map((row) => row.offer.offeredBy));
-  const targetIds = [
-    ...new Set(
-      workRows.flatMap((row) => [row.offer.targetInstallationId, row.offer.installationId]).filter((id): id is string => Boolean(id)),
-    ),
-  ];
-  const targets = targetIds.length
-    ? await db
-        .select({ id: agentInstallations.id, name: agentInstallations.name, device: agentInstallations.deviceLabel })
-        .from(agentInstallations)
-        .where(inArray(agentInstallations.id, targetIds))
-    : [];
-  const targetName = new Map(targets.map((row) => [row.id, `${row.name}${row.device ? ` on ${row.device}` : ''}`]));
-  const targetUserIds = [...new Set(workRows.map((row) => row.offer.targetUserId).filter((id): id is string => Boolean(id)))];
+  await isOperator([...connectionRows.map((row) => row.ownerId), ...workRows.map((row) => row.offeredBy)]);
+  const targetUserIds = [...new Set(workRows.map((row) => row.targetUserId).filter((id): id is string => Boolean(id)))];
   const targetUsers = targetUserIds.length
     ? await db.select({ id: users.id, username: users.username }).from(users).where(inArray(users.id, targetUserIds))
     : [];
   const userName = new Map(targetUsers.map((row) => [row.id, row.username]));
-  const sessionIds = workRows.map((row) => row.offer.sessionId);
+  const sessionIds = workRows.map((row) => row.sessionId);
   const browserRows = sessionIds.length
     ? await db
-        .select({ sessionId: messages.sessionId })
+        .select({ sessionId: messages.sessionId, replies: count() })
         .from(messages)
         .where(and(inArray(messages.sessionId, sessionIds), eq(messages.via, 'web')))
+        .groupBy(messages.sessionId)
     : [];
-  const browserReplies = new Map<string, number>();
-  for (const row of browserRows) browserReplies.set(row.sessionId, (browserReplies.get(row.sessionId) ?? 0) + 1);
+  const browserReplies = new Map(browserRows.map((row) => [row.sessionId, row.replies]));
 
-  const work: PilotWork[] = workRows.map((row) => {
-    const tests = row.checkpointTests ?? [];
-    return {
-      sessionId: row.offer.sessionId,
-      kind: row.offer.kind,
-      title: row.title,
-      createdAt: row.offer.createdAt,
-      from: row.from,
-      fromOperator: operatorIds.has(row.offer.offeredBy),
-      to:
-        (row.offer.targetInstallationId && targetName.get(row.offer.targetInstallationId)) ??
-        (row.offer.installationId && targetName.get(row.offer.installationId)) ??
-        (row.offer.targetUserId && userName.get(row.offer.targetUserId)) ??
-        null,
-      state: row.offer.state,
-      acceptedAt: row.offer.acceptedAt,
-      resumedAt: row.offer.resumedAt,
-      completedAt: row.offer.completedAt,
-      verifiedResume: Boolean(row.offer.checkpointId && row.offer.resumedAt),
-      checkpoint: row.checkpointSha
-        ? {
-            sha: row.checkpointSha,
-            failed: tests.filter((test) => test.state === 'failed').map((test) => test.name),
-            reported: tests.length,
-          }
-        : null,
-      browserReplies: browserReplies.get(row.offer.sessionId) ?? 0,
-    };
-  });
+  const work: PilotWork[] = workRows.map((row) => ({
+    kind: row.kind,
+    createdAt: row.createdAt,
+    from: row.from,
+    fromOperator: operatorIds.has(row.offeredBy),
+    to: row.targetInstallationId || row.installationId
+      ? 'named agent'
+      : (row.targetUserId && userName.get(row.targetUserId)) ?? null,
+    state: row.state,
+    acceptedAt: row.acceptedAt,
+    resumedAt: row.resumedAt,
+    completedAt: row.completedAt,
+    verifiedResume: Boolean(row.hasCheckpoint && row.resumedAt),
+    resumeMinutes:
+      row.hasCheckpoint && row.resumedAt ? Math.max(0, Math.round((row.resumedAt.getTime() - row.createdAt.getTime()) / 60_000)) : null,
+    checkpoint: row.hasCheckpoint ? { failed: row.checkpointFailed, reported: row.checkpointReported } : null,
+    browserReplies: browserReplies.get(row.sessionId) ?? 0,
+  }));
   const inWindow = work.filter((row) => row.createdAt >= since);
+  // The plan's handoff figure: of the handoffs that carried a commit, how many
+  // the receiver resumed on that commit, and how long that took.
+  const commitHandoffs = inWindow.filter((row) => row.kind === 'handoff' && row.checkpoint !== null);
+  const commitResumes = commitHandoffs.flatMap((row) => (row.resumeMinutes === null ? [] : [row.resumeMinutes]));
 
   // Delivery: the newest delivery/tested checkpoint of each run that reported one in the window.
   const checkpointRows = await db
     .select({
-      checkpoint: runCheckpoints,
-      run: agentRuns,
-      agent: agentInstallations.name,
+      checkpoint: {
+        kind: runCheckpoints.kind,
+        repositoryIdentity: runCheckpoints.repositoryIdentity,
+        commitSha: runCheckpoints.commitSha,
+        worktreeClean: runCheckpoints.worktreeClean,
+        createdAt: runCheckpoints.createdAt,
+      },
+      run: { id: agentRuns.id, teamId: agentRuns.teamId, projectId: agentRuns.projectId },
+      failed: checkpointTestCount('failed'),
+      passed: checkpointTestCount('passed'),
       ownerId: agentInstallations.userId,
       owner: users.username,
       projectRepositoryIdentity: projects.repositoryIdentity,
@@ -699,19 +722,17 @@ export async function pilotSheet(
   for (const row of [...newestPerRun.values()].slice(0, DELIVERY_ROWS)) {
     const facts = await providerFactsForCheckpoint(db, row.run, row.projectRepositoryIdentity, row.checkpoint);
     deliveries.push({
-      runId: row.run.id,
-      task: row.run.taskKey ?? row.run.intent,
-      agent: row.agent,
       owner: row.owner,
       operator: operatorIds.has(row.ownerId),
       kind: row.checkpoint.kind,
-      commitSha: row.checkpoint.commitSha,
       clean: row.checkpoint.worktreeClean,
-      failed: row.checkpoint.tests.filter((test) => test.state === 'failed').map((test) => test.name),
-      passed: row.checkpoint.tests.filter((test) => test.state === 'passed').length,
-      provider: facts.facts.map(
-        (fact) => `${providerName(fact.provider)} ${fact.fact.kind === 'pull_request' ? 'pull request' : 'workflow'} ${fact.fact.state}`,
-      ),
+      failed: row.failed,
+      passed: row.passed,
+      provider: facts.facts.map(({ provider, fact }) => {
+        const verdict = providerObservationSchema.shape.state.safeParse(fact.state);
+        const name = provider === 'github' || provider === 'azure-devops' ? providerName(provider) : 'Provider';
+        return `${name} ${fact.kind === 'pull_request' ? 'pull request' : 'workflow'} ${verdict.success ? verdict.data : 'unknown'}`;
+      }),
       repositoryMatches: facts.repositoryMatches,
       at: row.checkpoint.createdAt,
     });
@@ -767,7 +788,7 @@ export async function pilotSheet(
       source: row.source,
     }));
   const newProjects = await db
-    .select({ name: projects.name, createdAt: projects.createdAt })
+    .select({ createdAt: projects.createdAt })
     .from(projects)
     .where(and(eq(projects.teamId, teamId), gte(projects.createdAt, since)))
     .orderBy(projects.createdAt);
@@ -788,9 +809,10 @@ export async function pilotSheet(
   };
 
   const nativeWork = await nativeWorkReading(db, teamId, since, operatorIds, isOperator);
+  const { observedTotal, answered, confirmed, rejected, minutesSaved } = await savingsLedger(db, teamId, window.days);
 
   return {
-    team: { id: team.id, name: team.name, slug: team.slug, createdAt: team.createdAt },
+    team,
     window: { since, until: now, days: window.days },
     people: memberRows.map((row) => ({
       username: row.user.username,
@@ -799,24 +821,14 @@ export async function pilotSheet(
       operator: operatorIds.has(row.user.id),
     })),
     connections: connectionRows.map((row) => ({
-      name: row.installationName ?? row.name,
-      client: row.client ?? 'credential',
-      device: row.device,
+      client: row.client === null ? 'credential' : AGENT_CLIENT_TYPES.find((client) => client === row.client) ?? 'other',
       owner: row.owner,
       operator: operatorIds.has(row.ownerId),
       createdAt: row.createdAt,
       lastUsedAt: row.lastUsedAt,
       revoked: Boolean(row.tokenRevokedAt || row.installationRevokedAt),
     })),
-    launches: launchRows.map((row) => ({
-      by: row.by,
-      intent: row.launch.intent,
-      createdAt: row.launch.createdAt,
-      firstConnectedAt: row.launch.firstConnectedAt,
-      secondConnectedAt: row.launch.secondConnectedAt,
-      exchangeConfirmedAt: row.launch.exchangeConfirmedAt,
-      firstRealResultAt: row.launch.firstRealResultAt,
-    })),
+    launches: launchRows,
     work,
     workTotals: {
       handoffs: inWindow.filter((row) => row.kind === 'handoff').length,
@@ -824,18 +836,45 @@ export async function pilotSheet(
       byOperator: inWindow.filter((row) => row.fromOperator).length,
       resumed: work.filter((row) => row.resumedAt && row.resumedAt >= since).length,
       verifiedResumes: work.filter((row) => row.verifiedResume && row.resumedAt! >= since).length,
+      commitHandoffs: commitHandoffs.length,
+      commitHandoffsResumed: commitResumes.length,
+      medianResumeMinutes: median(commitResumes),
       completed: work.filter((row) => row.completedAt && row.completedAt >= since).length,
       cancelledOrDeclined: inWindow.filter((row) => row.state === 'cancelled' || row.state === 'declined').length,
     },
     deliveries,
     nativeWork,
-    warnings: await savingsLedger(db, teamId, window.days),
+    warnings: { observedTotal, answered, confirmed, rejected, minutesSaved },
     activation,
     weeks,
     expansion: { access, projects: newProjects },
     runsScanned: runs.length,
     runsTruncated,
   };
+}
+
+/** The middle value, the mean of the two middle ones for an even count; null for none. */
+function median(values: readonly number[]): number | null {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid]! : Math.round((sorted[mid - 1]! + sorted[mid]!) / 2);
+}
+
+/** Minutes in the unit a person reads. */
+export const minutes = (value: number): string =>
+  value < 60 ? `${value} min` : value < 48 * 60 ? `${Math.round(value / 6) / 10} h` : `${Math.round(value / 144) / 10} d`;
+
+/**
+ * The plan's handoff figure in one sentence, for the page and the export: how
+ * many handoffs that carried a commit were resumed on it, out of how many, and
+ * the median time that took. A count beside its total, never a bare rate.
+ */
+export function resumeFigure(t: PilotSheet['workTotals']): string {
+  if (t.commitHandoffs === 0) return 'No handoff in the window carried a commit, so none could be resumed on one.';
+  return `${t.commitHandoffsResumed} of ${t.commitHandoffs} handoff(s) that carried a commit were resumed on it${
+    t.medianResumeMinutes === null ? '' : `; the median time from handoff to that resume was ${minutes(t.medianResumeMinutes)}`
+  }. STMA refuses a resume anywhere else, so a resume is the right commit; one not resumed yet may still be.`;
 }
 
 const day = (at: Date | null | undefined) => (at ? at.toISOString().slice(0, 10) : '-');
@@ -853,7 +892,7 @@ const bytesLabel = (value: number | null) =>
 export const decisionLabel = (decision: NonNullable<PilotWorkItem['decision']>): string =>
   `${decision.decision === 'accept' ? 'accepted' : 'changes requested'} ${stamp(decision.at)}${
     decision.byOperator ? ' (operator)' : ''
-  }${decision.standing === 'owner_override' ? ', owner override' : ''}${decision.selfReview ? ', the reviewer also produced the work' : ''}`;
+  }${decision.ownerOverride ? ', owner override' : ''}${decision.selfReview ? ', the reviewer also produced the work' : ''}`;
 
 /**
  * The Native Work part of the report, as Markdown lines. Counts of rows STMA
@@ -879,12 +918,12 @@ function nativeWorkMarkdown(native: PilotNativeWork): string[] {
   );
   out.push('');
   if (native.rows.length > 0) {
-    out.push('| Filed | Key | Title | Project | State | Filed by | Origin | Deliveries | First delivery | Decision | Context |');
-    out.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+    out.push('| Filed | State | Filed by | Origin | Deliveries | First delivery | Decision | Context |');
+    out.push('| --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const row of native.rows) {
       const hours = hoursToFirstDelivery(row);
       out.push(
-        `| ${stamp(row.createdAt)} | ${row.key} | ${cell(row.title)} | ${cell(row.project)} | ${row.state.replace('_', ' ')}${row.archived ? ' (archived)' : ''} | ${row.filedBy}${row.byOperator ? ' (operator)' : ''} | ${row.origin}${row.tracker ? `, GitHub ${row.tracker.replace('_', ' ')}` : ''} | ${row.deliveries} | ${row.firstDeliveryAt ? `${stamp(row.firstDeliveryAt)} (${hours} h after filing)` : '-'} | ${row.decision ? decisionLabel(row.decision) : '-'} | ${row.contextReads} read(s), ${bytesLabel(row.contextBytes)} |`,
+        `| ${stamp(row.createdAt)} | ${row.state.replace('_', ' ')}${row.archived ? ' (archived)' : ''} | ${row.filedBy}${row.byOperator ? ' (operator)' : ''} | ${row.origin}${row.tracker ? `, GitHub ${row.tracker.replace('_', ' ')}` : ''} | ${row.deliveries} | ${row.firstDeliveryAt ? `${stamp(row.firstDeliveryAt)} (${hours} h after filing)` : '-'} | ${row.decision ? decisionLabel(row.decision) : '-'} | ${row.contextReads} read(s), ${bytesLabel(row.contextBytes)} |`,
       );
     }
     if (native.rowsTruncated) out.push('Only the most recently changed work items are listed.');
@@ -915,11 +954,11 @@ export function pilotSheetMarkdown(sheet: PilotSheet, plan: string): string {
     out.push(`- ${person.username}: ${person.role}, joined ${day(person.joinedAt)}${person.operator ? ' · **operator**' : ''}`);
   for (const connection of sheet.connections)
     out.push(
-      `- Agent ${cell(connection.name)} (${cell(connection.client)}${connection.device ? `, ${cell(connection.device)}` : ''}) for ${connection.owner}${connection.operator ? ' (operator)' : ''}, connected ${day(connection.createdAt)}, last used ${day(connection.lastUsedAt)}${connection.revoked ? ', revoked' : ''}`,
+      `- Connection (${connection.client}) for ${connection.owner}${connection.operator ? ' (operator)' : ''}, created ${day(connection.createdAt)}, last used ${day(connection.lastUsedAt)}${connection.revoked ? ', revoked' : ''}`,
     );
   for (const launch of sheet.launches)
     out.push(
-      `- Connection test by ${launch.by} (${launch.intent}): opened ${day(launch.createdAt)}, second agent ${day(launch.secondConnectedAt)}, exchange ${day(launch.exchangeConfirmedAt)}, first real result ${day(launch.firstRealResultAt)}`,
+      `- Connection test by ${launch.by}: opened ${day(launch.createdAt)}, first agent ${day(launch.firstConnectedAt)}, second agent ${day(launch.secondConnectedAt)}, exchange ${day(launch.exchangeConfirmedAt)}, first real result ${day(launch.firstRealResultAt)}`,
     );
   out.push('');
   out.push('## Work handed over and assigned');
@@ -927,13 +966,14 @@ export function pilotSheetMarkdown(sheet: PilotSheet, plan: string): string {
   out.push(
     `In the window: ${t.handoffs} handoff(s), ${t.assignments} assignment(s) (${t.byOperator} dispatched by the operator); ${t.resumed} resumed, ${t.verifiedResumes} of them on the handed-over commit; ${t.completed} reported complete; ${t.cancelledOrDeclined} cancelled or declined.`,
   );
+  out.push(resumeFigure(t));
   out.push('');
   if (sheet.work.length > 0) {
-    out.push('| Created | Kind | Title | From | To | Commit | State | Resumed | Completed | Browser replies |');
+    out.push('| Created | Kind | From | To | Checkpoint | State | Resumed | To resume | Completed | Browser replies |');
     out.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
     for (const row of sheet.work)
       out.push(
-        `| ${stamp(row.createdAt)} | ${row.kind} | ${cell(row.title)} | ${cell(row.from)}${row.fromOperator ? ' (operator)' : ''} | ${cell(row.to)} | ${row.checkpoint ? `${row.checkpoint.sha.slice(0, 12)}${row.checkpoint.failed.length ? ` (failing: ${cell(row.checkpoint.failed.join(', '))})` : ''}` : '-'} | ${row.state} | ${row.resumedAt ? `${stamp(row.resumedAt)}${row.verifiedResume ? ' ✓ commit' : ''}` : '-'} | ${stamp(row.completedAt)} | ${row.browserReplies} |`,
+        `| ${stamp(row.createdAt)} | ${row.kind} | ${cell(row.from)}${row.fromOperator ? ' (operator)' : ''} | ${cell(row.to)} | ${row.checkpoint ? `${row.checkpoint.reported} test(s) reported, ${row.checkpoint.failed} failed` : '-'} | ${row.state} | ${row.resumedAt ? `${stamp(row.resumedAt)}${row.verifiedResume ? ' ✓ commit' : ''}` : '-'} | ${row.resumeMinutes === null ? '-' : minutes(row.resumeMinutes)} | ${stamp(row.completedAt)} | ${row.browserReplies} |`,
       );
     out.push('');
   }
@@ -941,7 +981,7 @@ export function pilotSheetMarkdown(sheet: PilotSheet, plan: string): string {
   if (sheet.deliveries.length === 0) out.push('- No delivery or tested checkpoint was reported in the window.');
   for (const row of sheet.deliveries)
     out.push(
-      `- ${stamp(row.at)} · ${cell(row.task ?? 'untitled run')} · ${row.agent} for ${row.owner}${row.operator ? ' (operator)' : ''} · ${row.kind} ${row.commitSha.slice(0, 12)}${row.clean ? '' : ' (dirty)'} · tests: ${row.failed.length ? `failing ${cell(row.failed.join(', '))}` : `${row.passed} passed`} (agent's report) · provider: ${row.provider.length ? row.provider.join(', ') : row.repositoryMatches ? 'no observation of this commit' : 'repository does not match the project'}`,
+      `- ${stamp(row.at)} · ${row.owner}${row.operator ? ' (operator)' : ''} · ${row.kind}${row.clean ? '' : ' (dirty)'} · tests: ${row.passed} passed, ${row.failed} failed (agent's report) · provider: ${row.provider.length ? row.provider.join(', ') : row.repositoryMatches ? 'no observation of this commit' : 'repository does not match the project'}`,
     );
   out.push('');
   out.push(...nativeWorkMarkdown(sheet.nativeWork));
@@ -990,7 +1030,7 @@ export function pilotSheetMarkdown(sheet: PilotSheet, plan: string): string {
     out.push('- None in the window.');
   for (const row of sheet.expansion.access)
     out.push(`- ${day(row.at)} · ${row.action} · ${row.who}${row.role ? ` (${row.role})` : ''} · ${row.source}`);
-  for (const row of sheet.expansion.projects) out.push(`- ${day(row.createdAt)} · project ${cell(row.name)} created`);
+  for (const row of sheet.expansion.projects) out.push(`- ${day(row.createdAt)} · project created`);
   out.push('');
   out.push('## Not recorded here: write these in the pilot record');
   for (const item of PILOT_NOT_RECORDED) out.push(`- ${item}`);

@@ -1,4 +1,4 @@
-import { parseContentRules } from '@bridge/shared';
+import { parseCommandRules, parseContentRules } from '@bridge/shared';
 import { and, desc, eq } from 'drizzle-orm';
 import type { Db } from '../db';
 import { agentEvents, agentInstallations, agentRuns, projects, teams, users } from '../db/schema';
@@ -34,6 +34,10 @@ import { effectivePolicy } from './policies';
  * What this is still not: proof that nothing landed another way. The scan runs
  * in one checkout at the end of one run; work done elsewhere, or after it, is
  * not in it, and the page says so.
+ *
+ * A `command:` rule (`shared/commandRules.ts`) is reported the same way with no
+ * path: the hook stopped a shell command, and what arrives is the rule's
+ * published words. The command itself stays on the machine, as content does.
  */
 
 /** Events are recorded when they change, not when they are seen — the rule collisions and quota follow. */
@@ -43,7 +47,8 @@ const LIVE = ['starting', 'active', 'waiting', 'blocked'];
 
 export interface ViolationInput {
   rule: string;
-  path: string;
+  /** The file, for a content rule. Null for a command rule: a shell command has no path. */
+  path: string | null;
   outcome: 'blocked' | 'present';
 }
 
@@ -69,10 +74,17 @@ export async function recordPolicyViolation(
     projectId: found.run.projectId,
   });
   if ('error' in policy) return { error: 'policy_unavailable' as const };
-  const rule = parseContentRules(policy.document.permissions.deny).find(
-    (candidate) => candidate.rule === input.rule.trim(),
-  );
+  const deny = policy.document.permissions.deny;
+  // A content rule names a file and a command rule never does; a report that
+  // mixes the two is not one the hook sends, and is refused like a rule the
+  // policy does not publish.
+  const rule = input.path === null
+    ? input.outcome === 'blocked'
+      ? parseCommandRules(deny).find((candidate) => candidate.rule === input.rule.trim())
+      : undefined
+    : parseContentRules(deny).find((candidate) => candidate.rule === input.rule.trim());
   if (!rule) return { error: 'unknown_rule' as const };
+  const kind = input.path === null ? 'command' : 'content';
 
   const [latest] = await db
     .select()
@@ -80,18 +92,19 @@ export async function recordPolicyViolation(
     .where(and(eq(agentEvents.runId, runId), eq(agentEvents.type, 'policy_violation')))
     .orderBy(desc(agentEvents.createdAt))
     .limit(1);
-  const previous = latest?.detail as { rule?: string; path?: string; outcome?: string } | null;
+  const previous = latest?.detail as { rule?: string; path?: string | null; outcome?: string } | null;
   const deduped = Boolean(
     latest &&
       previous?.rule === rule.rule &&
-      previous?.path === input.path &&
+      (previous?.path ?? null) === input.path &&
       previous?.outcome === input.outcome &&
       Date.now() - latest.createdAt.getTime() < VIOLATION_DEDUPE_MS,
   );
   if (!deduped) {
     await addAgentEvent(db, runId, 'policy_violation', {
       rule: rule.rule,
-      path: input.path,
+      kind,
+      ...(input.path === null ? {} : { path: input.path }),
       outcome: input.outcome,
       installationId: found.installation.id,
       policyHash: policy.hash,
@@ -111,6 +124,7 @@ export async function recordPolicyViolation(
     recorded: !deduped,
     deduped,
     rule: rule.rule,
+    kind,
     agentName: beside ? `${beside.name} (via its adapter ${found.installation.name})` : found.installation.name,
     owner: found.owner.username,
     scope: {

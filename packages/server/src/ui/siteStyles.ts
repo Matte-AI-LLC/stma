@@ -273,6 +273,12 @@ body.lx { background: #0f1214; color: #d6dadd; -webkit-font-smoothing: antialias
 }
 .lx-file small { font: 500 9px/1 var(--sans); letter-spacing: .1em; color: #e08f7a; }
 .lx-file code { font: 400 13px/1 var(--mono); color: #fff; }
+/* A commit handed over is ground that changes hands cleanly, not ground held twice: the green line, not the red one. */
+.lx-file.ok { background: rgba(0,195,122,.06); border-color: #00c37a; }
+.lx-file.ok small { color: #7fd7ae; }
+.lx-hands-note { display: flex; flex-direction: column; gap: 12px; font: 400 14.5px/1.65 var(--sans); color: #b9bec3; }
+.lx-hands-note p { margin: 0; }
+.lx-hands-note a { color: #7fd7ae; }
 .lx-pair { margin-top: 20px; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); gap: 20px; align-items: start; }
 .lx-ticks { margin-top: 32px; display: flex; flex-wrap: wrap; gap: 12px 36px; font: 400 14px/1.5 var(--sans); color: #a8adb2; }
 .lx-ticks span { display: inline-flex; gap: 9px; }
@@ -418,6 +424,9 @@ ${LX_TAB_KEYS.map((k) => `
 @media (max-width: 1080px) {
   .lx-app { grid-template-columns: 160px minmax(0, 1fr); }
   .lx-ins { display: none; }
+  .lx-flow { flex-direction: column; align-items: center; gap: 0; margin-top: 36px; }
+  .lx-wire { flex: none; min-width: 0; width: 2px; height: 22px; }
+  .lx-wire.dash { background: repeating-linear-gradient(180deg, #e08f7a 0 6px, transparent 6px 11px); }
 }
 @media (max-width: 960px) {
   .lx-strip .txt { display: none; }
@@ -453,10 +462,6 @@ ${LX_TAB_KEYS.map((k) => `
   .lx-sec, .lx-sec-pad, .lx-how { padding: 64px 0; }
   .lx-h2, .lx-h2.lg, .lx-h2.sm, .lx-coord .lx-h2 { font-size: 30px; }
   .lx-sub { font-size: 16px; }
-  .lx-flow { flex-direction: column; align-items: stretch; gap: 0; margin-top: 36px; }
-  .lx-flow .lx-who, .lx-flow .lx-file { align-self: center; }
-  .lx-wire { flex: none; width: 2px; height: 22px; align-self: center; }
-  .lx-wire.dash { background: repeating-linear-gradient(180deg, #e08f7a 0 6px, transparent 6px 11px); }
   .lx-sess-body { padding: 14px 14px 18px; }
   .lx-reply { margin-left: 0; }
   .lx-diff { grid-template-columns: 100px 70px minmax(0, 1fr); }

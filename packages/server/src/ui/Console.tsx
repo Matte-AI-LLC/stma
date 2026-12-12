@@ -1,7 +1,7 @@
 import type { Child } from 'hono/jsx';
 import { initials } from '../lib/format';
 import { EMPTY_RAIL, type RailCounts } from '../lib/rail';
-import { connectionsHref, sectionHref } from '../lib/scope';
+import { connectionsHref, sectionHref, type SectionKey } from '../lib/scope';
 import type { User } from '../types';
 
 /**
@@ -44,6 +44,8 @@ export type RailKey =
   | 'tokens'
   | 'account'
   | 'plan'
+  | 'settings'
+  | 'evidence'
   | 'docs'
   | 'admin';
 
@@ -124,108 +126,38 @@ const teamInitials = (name: string): string =>
     .map((w) => w[0]!.toUpperCase())
     .join('') || '?';
 
-/**
- * The scope bar: which workspace the page is in, which project inside it, and the
- * way to another. Two scopes below the account and no third — the cloud consoles'
- * shape, asked for by the owner on 2026-09-20 because the rail mixed scope with
- * function and nobody could tell a workspace page from a project page.
- *
- * Pickers are `details` elements, not scripted menus: the console must work with
- * no script at all. With nowhere to switch to, a picker is a plain link — a
- * control that cannot do anything is worse than no control.
- */
-export const ScopeBar = ({ user }: { user: User }) => {
-  const rail = user.rail ?? EMPTY_RAIL;
-  const current = rail.list.find((t) => t.slug === rail.team);
-  const workspace = current?.name ?? rail.team;
-  const inWorkspace = rail.scope !== 'account' && Boolean(rail.team);
-  return (
-    <div class="scopebar">
-      <nav class="scope-path" aria-label="Scope">
-        {inWorkspace ? (
-          <>
-            {/* A crumb, not a control: switching workspace is the rail's job
-                since 2026-09-23, and two pickers onto one question is how they
-                start answering it differently. */}
-            <a class="scope-at" href={`/app/teams/${rail.team}`} title="This workspace">
-              {workspace}
-            </a>
-            <span class="scope-sep">/</span>
-            <details class="scope-pick">
-              <summary class={`scope-at${rail.project ? ' in' : ' all'}`} title="Switch project">
-                {rail.project?.name ?? 'All projects'}
-                <span class="caret">▾</span>
-              </summary>
-              <div class="scope-menu">
-                <span class="scope-cap">Projects in {workspace}</span>
-                <a class={rail.project ? undefined : 'on'} href={`/app/teams/${rail.team}`}>
-                  All projects
-                </a>
-                {rail.projectList.map((p) => (
-                  <a
-                    class={p.slug === rail.project?.slug ? 'on' : undefined}
-                    href={`/app/teams/${rail.team}/projects/${encodeURIComponent(p.slug)}`}
-                  >
-                    <span class="grow">{p.name}</span>
-                  </a>
-                ))}
-                <span class="sep"></span>
-                <a href={`/app/teams/${rail.team}/projects`}>
-                  Every project{rail.projects > rail.projectList.length ? ` (${rail.projects})` : ''}
-                </a>
-              </div>
-            </details>
-          </>
-        ) : (
-          /* Outside a workspace the rail already lists every one of them by
-             name, so this is a crumb here too. */
-          <a class="scope-at all" href="/app">
-            All workspaces
-          </a>
-        )}
-      </nav>
-      {/* The account is a scope too, the outermost one, and it is not a place the
-          fleet lives: its pages sit behind the name, not in the rail. */}
-      <details class="scope-pick scope-me">
-        <summary class="scope-at" title="Your account">
-          <span class="avatar light">{initials(user.displayName || user.username)}</span>
-          {user.displayName || user.username}
-          <span class="caret">▾</span>
-        </summary>
-        <div class="scope-menu right">
-          <a href="/app/account">Account</a>
-          {user.plans ? <a href="/app/account#plan">Plan &amp; billing</a> : null}
-          <a href="/app/notifications">Notifications</a>
-          <a href="/docs">Docs</a>
-          {/* Beside Docs rather than in the rail: the rail lists the current
-              scope's sections, and "what went wrong" belongs to no scope. */}
-          <a href="/help">Help</a>
-          <span class="sep"></span>
-          <form method="post" action="/logout" class="m0">
-            <button class="scope-out" type="submit">
-              Sign out
-            </button>
-          </form>
-        </div>
-      </details>
-    </div>
-  );
+/** The agent map of a workspace, or of one project in it: a filter, as the map has always taken it. */
+const agentMapHref = (team: string, project?: string | null): string =>
+  `/app/agents?team=${encodeURIComponent(team)}${project ? `&project=${encodeURIComponent(project)}` : ''}`;
+
+/** The section a rail key belongs to, where that section has a project form. */
+const SECTION_OF: Partial<Record<RailKey, SectionKey>> = {
+  people: 'agents',
+  work: 'work',
+  sessions: 'sessions',
+  activity: 'activity',
+  knowledge: 'knowledge',
+  governance: 'governance',
+  delivery: 'delivery',
+  receipts: 'delivery',
+  environments: 'environments',
+  evidence: 'runs',
 };
 
-/** `?team=…&project=…` for the list pages that live outside a workspace path. */
-const scopeQuery = (team: string, project?: string | null): string =>
-  `?team=${encodeURIComponent(team)}${project ? `&project=${encodeURIComponent(project)}` : ''}`;
-
 /**
- * The rail lists the sections of the scope the page is in, and nothing else.
- *
- * It used to list three groups — "Current workspace", "Manage workspace",
- * "Across workspaces" — that mixed where you are with what you can do: the agent
- * map and the sessions list sat outside every workspace and poured all of them
- * into one ledger, agent connections hid under personal settings, and a project
- * had no sections at all, so everything about it was reached by leaving it.
- * Inside a project the rail is that project's; the way out is its first line.
+ * Where choosing a project in the rail takes you: the page you are on, in that
+ * project. The rail keeps its sections whatever the project, so the picker is a
+ * filter on the page rather than a door to a different console; a page with no
+ * project form (an account page, Needs attention) opens the project's home.
  */
+export const projectSwitchHref = (team: string, project: string | null, active?: RailKey): string => {
+  if (active === 'agents') return agentMapHref(team, project);
+  if (active === 'tokens') return connectionsHref(team, project);
+  const key = active ? SECTION_OF[active] : undefined;
+  if (key) return sectionHref(team, project, key);
+  return project ? `/app/teams/${team}/projects/${encodeURIComponent(project)}` : `/app/teams/${team}`;
+};
+
 /**
  * Which workspace this rail belongs to, and the way to another one.
  *
@@ -238,9 +170,7 @@ const scopeQuery = (team: string, project?: string | null): string =>
  *
  * A `details` element like every other picker here, so it works with no script,
  * and a plain link when there is nowhere to switch to: a control that cannot do
- * anything is worse than no control. That rule and this list moved here from
- * `ScopeBar`, which keeps the name as a crumb — one switch, in the column the
- * console gives to place.
+ * anything is worse than no control.
  */
 const RailWorkspace = ({ user, ws }: { user: User; ws: string }) => {
   const rail = user.rail ?? EMPTY_RAIL;
@@ -276,11 +206,252 @@ const RailWorkspace = ({ user, ws }: { user: User; ws: string }) => {
   );
 };
 
+/**
+ * The project the rail's sections are about, and the way to another
+ * (2026-12-05).
+ *
+ * Inside a project the rail used to become a different rail: a way back, the
+ * project's name as a header and nine sections of its own, so the same words
+ * ("Overview", "Agents") led to different pages depending on where you stood and
+ * the owner could not tell the hierarchy from the clutter. Now the sections stay
+ * put and this line says which project they are narrowed to, "All projects" when
+ * none. It sits under the workspace switcher because the two are the scope, and
+ * the scope bar that used to carry this picker above the page is gone: two
+ * pickers onto one question is how they start answering it differently.
+ */
+const RailProject = ({ user, ws, active }: { user: User; ws: string; active?: RailKey }) => {
+  const rail = user.rail ?? EMPTY_RAIL;
+  const current = rail.project;
+  const workspace = rail.list.find((t) => t.slug === ws)?.name ?? ws;
+  if (rail.projects === 0) {
+    return (
+      <a class="rail-ws rail-pj" href={`/app/teams/${ws}/projects`} title="Projects in this workspace">
+        <span class="cap">Project</span>
+        <span class="n">No projects yet</span>
+      </a>
+    );
+  }
+  return (
+    <details class="rail-ws rail-pj">
+      <summary title="Switch project">
+        <span class="cap">Project</span>
+        <span class={`n${current ? ' in' : ''}`}>{current?.name ?? 'All projects'}</span>
+        <span class="caret">▾</span>
+      </summary>
+      <div class="rail-ws-menu">
+        <span class="scope-cap">Projects in {workspace}</span>
+        <a class={current ? undefined : 'on'} href={projectSwitchHref(ws, null, active)}>
+          <span class="grow">All projects</span>
+        </a>
+        {rail.projectList.map((p) => (
+          <a class={p.slug === current?.slug ? 'on' : undefined} href={projectSwitchHref(ws, p.slug, active)}>
+            <span class="grow">{p.name}</span>
+          </a>
+        ))}
+        <span class="sep"></span>
+        <a href={`/app/teams/${ws}/projects`}>
+          Every project{rail.projects > rail.projectList.length ? ` (${rail.projects})` : ''}
+        </a>
+      </div>
+    </details>
+  );
+};
+
+/**
+ * The sections of a workspace, grouped by what the product does
+ * (owner's choice, 2026-12-05: alternative A of the rail canvas).
+ *
+ * The groups are the six jobs every public page names in the same order (see,
+ * coordinate, govern, dispatch, reproduce, prove), so the rail, the landing page
+ * and `/docs` describe one product with one set of words. The same list serves
+ * a workspace and a project: only the addresses and the counts narrow, which is
+ * what `sectionHref` is for. Settings, the account and help are not places and
+ * live in the user menu at the foot of the rail instead.
+ */
+const Pillars = ({
+  rail,
+  ws,
+  project,
+  active,
+}: {
+  rail: RailCounts;
+  ws: string;
+  project: string | null;
+  active?: RailKey;
+}) => {
+  const at = (key: SectionKey) => sectionHref(ws, project, key);
+  const home = project ? `/app/teams/${ws}/projects/${encodeURIComponent(project)}` : `/app/teams/${ws}`;
+  return (
+    <>
+      {/* Home holds the overview, the projects list and Needs attention, which
+          the overview links to: three ways into the same question. */}
+      <RailLink
+        href={home}
+        label="Home"
+        active={active === 'team' || active === 'projects' || active === 'attention'}
+      />
+      <span class="rail-group later">See</span>
+      {/* The map and the roster are one destination: who is working, and on what. */}
+      <RailLink
+        href={agentMapHref(ws, project)}
+        label="Live agents"
+        active={active === 'agents' || active === 'people'}
+        badge={rail.runs}
+      />
+      <RailLink href={at('activity')} label="Activity" active={active === 'activity'} />
+      <span class="rail-group later">Coordinate</span>
+      <RailLink href={at('sessions')} label="Conversations" active={active === 'sessions'} badge={rail.sessions} />
+      <span class="rail-group later">Govern</span>
+      {/* Drift is counted for the whole workspace (lib/rail.ts), so the badge is
+          shown only where the page behind it counts the same scope. */}
+      <RailLink
+        href={at('governance')}
+        label="Policy"
+        active={active === 'governance'}
+        badge={project ? undefined : rail.drift}
+      />
+      <RailLink href={at('knowledge')} label="Knowledge" active={active === 'knowledge'} />
+      <RailLink
+        href={at('delivery')}
+        label="Delivery flow"
+        active={active === 'delivery' || active === 'receipts'}
+      />
+      <span class="rail-group later">Dispatch</span>
+      <RailLink href={at('work')} label="Work" active={active === 'work'} badge={rail.work} />
+      <span class="rail-group later">Reproduce</span>
+      <RailLink href={at('environments')} label="Environments" active={active === 'environments'} />
+      <span class="rail-group later">Prove</span>
+      <RailLink href={at('runs')} label="Evidence" active={active === 'evidence'} />
+    </>
+  );
+};
+
+/** Pages the user menu holds: on any of them the menu's own line is lit. */
+const MENU_KEYS: readonly RailKey[] = [
+  'members',
+  'integrations',
+  'repositories',
+  'tokens',
+  'plan',
+  'settings',
+  'account',
+  'notifications',
+  'docs',
+  'admin',
+];
+
+const MenuLink = ({ href, label, on }: { href: string; label: string; on?: boolean }) => (
+  <a class={on ? 'on' : undefined} href={href}>
+    {label}
+  </a>
+);
+
+/**
+ * The person, and everything that is not a place (owner's rule, 2026-12-05).
+ *
+ * Workspace settings were five lines of the rail and the account, notifications,
+ * help and sign out were spread between the rail, its foot and a second menu at
+ * the top right of every page. They are one menu now, opened from the person's
+ * own name at the foot of the rail: a `details` element, so it needs no script,
+ * opening upwards because it sits at the bottom. Integrations stays owner-only,
+ * as on the page behind it; Plan & billing only where the hosted pages exist.
+ */
+const RailMe = ({
+  user,
+  active,
+  ws,
+  project,
+}: {
+  user: User;
+  active?: RailKey;
+  ws: string | null;
+  project: string | null;
+}) => {
+  const rail = user.rail ?? EMPTY_RAIL;
+  const name = user.displayName || user.username;
+  const workspace = ws ? (rail.list.find((t) => t.slug === ws)?.name ?? ws) : null;
+  const lit = active !== undefined && MENU_KEYS.includes(active);
+  const where = ws
+    ? `${rail.role ? `${rail.role} · ` : ''}${workspace}`
+    : rail.teams > 0
+      ? `${rail.teams} workspace${rail.teams === 1 ? '' : 's'}`
+      : 'no workspace yet';
+  return (
+    <div class="rail-foot">
+      <details class={`rail-me${lit ? ' active' : ''}`}>
+        <summary title="Settings, account and help">
+          <span class="avatar">{initials(name)}</span>
+          <span class="rail-who">
+            <span class="n">{name}</span>
+            <span class="r">Settings, account, help</span>
+          </span>
+          <span class="caret">▴</span>
+        </summary>
+        <div class="rail-me-menu">
+          <span class="rail-me-head">
+            <span class="n">{name}</span>
+            <span class="r">{where}</span>
+          </span>
+          {ws ? (
+            <>
+              <span class="scope-cap">Workspace settings</span>
+              <MenuLink href={teamHref(ws, '?tab=people')} label="Members and invites" on={active === 'members'} />
+              {/* Inside a project, connecting from here keeps the connection in it. */}
+              <MenuLink href={connectionsHref(ws, project)} label="Agent connections" on={active === 'tokens'} />
+              {rail.role === 'owner' ? (
+                <MenuLink href={teamHref(ws, '?tab=integrations')} label="Integrations" on={active === 'integrations'} />
+              ) : null}
+              <MenuLink href={teamHref(ws, '/repositories')} label="Repositories" on={active === 'repositories'} />
+              {user.plans === 'billing' ? (
+                <MenuLink href={teamHref(ws, '/plan')} label="Plan & billing" on={active === 'plan'} />
+              ) : null}
+              <MenuLink href={teamHref(ws, '?tab=settings')} label="General" on={active === 'settings'} />
+              <span class="sep"></span>
+            </>
+          ) : null}
+          <span class="scope-cap">Account</span>
+          <MenuLink href="/app/account" label="Account" on={active === 'account'} />
+          {/* Where the workspace has its own plan page the line above already
+              leads there; otherwise Account is where a plan is read. */}
+          {user.plans && !(ws && user.plans === 'billing') ? (
+            <MenuLink href="/app/account#plan" label="Plan & billing" />
+          ) : null}
+          <MenuLink href="/app/notifications" label="Notifications" on={active === 'notifications'} />
+          <span class="sep"></span>
+          <span class="scope-cap">Help</span>
+          <MenuLink href="/docs" label="Docs" on={active === 'docs'} />
+          <MenuLink href="/help" label="Help" />
+          {user.isAdmin ? (
+            <>
+              <span class="sep"></span>
+              <span class="scope-cap">Operator</span>
+              <MenuLink href="/admin" label="Admin" on={active === 'admin'} />
+            </>
+          ) : null}
+          <span class="sep"></span>
+          <form method="post" action="/logout" class="m0">
+            <button class="rail-out" type="submit">
+              Sign out
+            </button>
+          </form>
+        </div>
+      </details>
+    </div>
+  );
+};
+
+/**
+ * The rail: the scope (workspace, then project) at the top, the sections of
+ * that scope in the middle, the person at the foot.
+ *
+ * It lists the same sections in a workspace and in a project; outside any
+ * workspace (an account page, the guide) it lists the workspaces instead of
+ * pouring them together.
+ */
 export const Rail = ({ user, active }: { user: User; active?: RailKey }) => {
   const rail = user.rail ?? EMPTY_RAIL;
   const ws = rail.scope === 'account' ? null : rail.team;
-  const project = rail.project;
-  const owner = rail.role === 'owner';
+  const project = rail.project?.slug ?? null;
   return (
     <nav class="rail">
       <a class="rail-brand" href="/app">
@@ -288,6 +459,7 @@ export const Rail = ({ user, active }: { user: User; active?: RailKey }) => {
         <span class="name">STMA</span>
       </a>
       {ws ? <RailWorkspace user={user} ws={ws} /> : null}
+      {ws ? <RailProject user={user} ws={ws} active={active} /> : null}
       <button
         class="rail-nav-toggle"
         type="button"
@@ -297,160 +469,8 @@ export const Rail = ({ user, active }: { user: User; active?: RailKey }) => {
         Menu
       </button>
       <div class="rail-nav" id="rail-destinations">
-        {ws && project ? (
-          <>
-            {/* The switcher above already names the workspace, so this says
-                where it goes instead of repeating it. */}
-            <a class="rail-link rail-up" href={teamHref(ws, '/projects')}>
-              ← All projects
-            </a>
-            <span class="rail-group">{project.name}</span>
-            <RailLink
-              href={teamHref(ws, `/projects/${encodeURIComponent(project.slug)}`)}
-              label="Overview"
-              active={active === 'projects'}
-            />
-            {/* Every one of these is the project's own address: the person who
-                clicked into a project ends up with the hierarchy in the URL bar,
-                not with a filter on a workspace page. `sectionHref` owns both
-                spellings, so the rail cannot drift from the routes. */}
-            <RailLink
-              href={sectionHref(ws, project.slug, 'agents')}
-              label="Agents"
-              active={active === 'agents' || active === 'tokens'}
-              badge={rail.runs}
-            />
-            <RailLink
-              href={sectionHref(ws, project.slug, 'work')}
-              label="Work"
-              active={active === 'work'}
-              badge={rail.work}
-            />
-            <RailLink
-              href={sectionHref(ws, project.slug, 'sessions')}
-              label="Sessions"
-              active={active === 'sessions'}
-              badge={rail.sessions}
-            />
-            <RailLink
-              href={sectionHref(ws, project.slug, 'activity')}
-              label="Activity"
-              active={active === 'activity'}
-            />
-            {/* A baseline is an observation of a machine, not a rule somebody
-                published: `activeBaselines` joins `projects` on a NOT NULL
-                column, so there is no workspace-wide baseline and nothing
-                inherits. It belongs with what is happening, not with the three
-                documents a project can add to or replace. */}
-            <RailLink
-              href={sectionHref(ws, project.slug, 'environments')}
-              label="Environments"
-              active={active === 'environments'}
-            />
-            <span class="rail-group later">Rules in effect here</span>
-            <RailLink
-              href={sectionHref(ws, project.slug, 'knowledge')}
-              label="Knowledge"
-              active={active === 'knowledge'}
-            />
-            <RailLink
-              href={sectionHref(ws, project.slug, 'governance')}
-              label="Governance"
-              active={active === 'governance'}
-            />
-            <RailLink
-              href={sectionHref(ws, project.slug, 'delivery')}
-              label="Delivery"
-              active={active === 'delivery'}
-            />
-          </>
-        ) : ws ? (
-          <>
-            {/* Two groups, not one list of nine: a place and what is
-                happening in it. The project rail has the same split and reads
-                because it is shorter, which is a reason to name the split
-                rather than to rely on the length. The first group needs no
-                header of its own since the switcher above carries the word and
-                the workspace's name with it. */}
-            <RailLink href={teamHref(ws, '')} label="Overview" active={active === 'team'} />
-            <RailLink
-              href={teamHref(ws, '/projects')}
-              label="Projects"
-              active={active === 'projects'}
-              badge={rail.projects}
-            />
-            <RailLink href={sectionHref(ws, null, 'agents')} label="People and agents" active={active === 'people'} />
-            <span class="rail-group later">What is happening</span>
-            <RailLink
-              href={`/app/agents${scopeQuery(ws)}`}
-              label="Agent map"
-              active={active === 'agents'}
-              badge={rail.runs}
-            />
-            <RailLink href={sectionHref(ws, null, 'work')} label="Work" active={active === 'work'} badge={rail.work} />
-            <RailLink
-              href={sectionHref(ws, null, 'sessions')}
-              label="Sessions"
-              active={active === 'sessions'}
-              badge={rail.sessions}
-            />
-            <RailLink href={sectionHref(ws, null, 'activity')} label="Activity" active={active === 'activity'} />
-            <RailLink
-              href={sectionHref(ws, null, 'environments')}
-              label="Environments"
-              active={active === 'environments'}
-            />
-            <RailLink
-              href={teamHref(ws, '/attention')}
-              label="Needs attention"
-              active={active === 'attention'}
-            />
-            {/* Set here, in effect there. All three are scoped: a project adds
-                to Governance, addresses Knowledge to itself, and can replace the
-                Delivery flow outright. "for every project" said the opposite of
-                what the console does, which is the one thing a rail label must
-                not do. */}
-            <span class="rail-group later">Rules set here</span>
-            <RailLink href={sectionHref(ws, null, 'knowledge')} label="Knowledge" active={active === 'knowledge'} />
-            <RailLink
-              href={sectionHref(ws, null, 'governance')}
-              label="Governance"
-              active={active === 'governance'}
-              badge={rail.drift}
-            />
-            <RailLink
-              href={sectionHref(ws, null, 'delivery')}
-              label="Delivery"
-              active={active === 'delivery' || active === 'receipts'}
-            />
-            <span class="rail-group later">Workspace settings</span>
-            <RailLink href={teamHref(ws, '?tab=people')} label="Members and invites" active={active === 'members'} />
-            {owner ? (
-              <RailLink
-                href={teamHref(ws, '?tab=integrations')}
-                label="Integrations"
-                active={active === 'integrations'}
-              />
-            ) : null}
-            <RailLink
-              href={teamHref(ws, '/repositories')}
-              label="Repositories"
-              active={active === 'repositories'}
-            />
-            {/* One page connects, tests and lists (2026-09-27): it was two, and
-                the first was an account page reached through a `?team=` filter. */}
-            <RailLink
-              href={connectionsHref(ws)}
-              label="Agent connections"
-              active={active === 'tokens'}
-            />
-            {/* A plan is the workspace's, so its page is a workspace setting. Only
-                where the pages exist: a metered server without them has nothing
-                behind the link, and Account says which plan each workspace is on. */}
-            {user.plans === 'billing' ? (
-              <RailLink href={teamHref(ws, '/plan')} label="Plan & billing" active={active === 'plan'} />
-            ) : null}
-          </>
+        {ws ? (
+          <Pillars rail={rail} ws={ws} project={project} active={active} />
         ) : (
           <>
             <span class="rail-group">Workspaces</span>
@@ -464,55 +484,17 @@ export const Rail = ({ user, active }: { user: User; active?: RailKey }) => {
                 active === 'teams' ||
                 active === 'agents' ||
                 active === 'work' ||
-                active === 'sessions' ||
-                active === 'tokens'
+                active === 'sessions'
               }
               badge={rail.teams > 1 ? rail.teams : undefined}
             />
             {rail.list.map((t) => (
               <RailLink href={`/app/teams/${t.slug}`} label={t.name} active={false} />
             ))}
-            <span class="rail-group later">Account</span>
-            <RailLink href="/app/account" label="Account" active={active === 'account'} />
-            <RailLink
-              href="/app/notifications"
-              label="Notifications"
-              active={active === 'notifications'}
-            />
           </>
         )}
-        <span class="rail-group later">Help</span>
-        <RailLink href="/docs" label="Docs" active={active === 'docs'} />
-        {user.isAdmin ? (
-          <>
-            <span class="rail-group later">Operator</span>
-            <RailLink href="/admin" label="Admin" active={active === 'admin'} />
-          </>
-        ) : null}
       </div>
-      <div class="rail-foot">
-        {/* Your own name is the way to your own settings: an account is not a
-            place the fleet lives. The role under it is where you check your own
-            authority in the workspace on screen. */}
-        <a class="railme" href="/app/account" title="Account">
-          <span class="avatar">{initials(user.displayName || user.username)}</span>
-          <div class="rail-who">
-            <div class="n">{user.displayName || user.username}</div>
-            <div class="r">
-              {rail.scope === 'account'
-                ? rail.teams > 0
-                  ? `${rail.teams} workspace${rail.teams === 1 ? '' : 's'}`
-                  : 'no workspace yet'
-                : `${rail.role ? `${rail.role} · ` : ''}${rail.list.find((team) => team.slug === rail.team)?.name ?? rail.team ?? 'no workspace yet'}`}
-            </div>
-          </div>
-        </a>
-        <form method="post" action="/logout" class="m0">
-          <button class="rail-out" type="submit" title="Sign out">
-            out
-          </button>
-        </form>
-      </div>
+      <RailMe user={user} active={active} ws={ws} project={project} />
     </nav>
   );
 };
@@ -847,7 +829,6 @@ export const ConsoleShell = ({
   <div class="console">
     <Rail user={user} active={active} />
     <div class="frame">
-      <ScopeBar user={user} />
       {/*
        * Above the page's own band, because it is about the account rather than
        * about this page, and because the page below it may be a redirect target

@@ -135,6 +135,13 @@ export interface Env {
    */
   privacyEmail: string;
   /**
+   * The token OpenAI's plugin portal asks a server to serve, as plain text, at
+   * `/.well-known/openai-apps-challenge`, to show the MCP host belongs to the
+   * submitter (2026-12-01). Not a secret: the portal shows it and anybody can
+   * read it once it is served. Empty, the path answers 404.
+   */
+  openaiAppsChallenge: string;
+  /**
    * Demo credentials printed on the sign-in page, for a throwaway environment
    * where hunting for them is the friction.
    *
@@ -334,6 +341,21 @@ export function parseProxyCidrs(raw: string | undefined): string[] {
   return [...new Set(entries)];
 }
 
+/**
+ * A domain-verification token as it may be served: printable ASCII with no
+ * whitespace, at most 512 characters. Anything else stops the boot with the
+ * variable's name, as an unparsable proxy list does, rather than being served
+ * wrong and failing verification with nothing to say why.
+ */
+export function challengeToken(name: string, raw: string | undefined): string {
+  const value = (raw ?? '').trim();
+  if (!value) return '';
+  if (!/^[\x21-\x7e]{1,512}$/.test(value)) {
+    throw new Error(`${name} must be the token exactly as the portal shows it: printable characters, no spaces, at most 512.`);
+  }
+  return value;
+}
+
 export function loadEnv(overrides: Partial<Env> = {}): Env {
   const e = process.env;
   // Read once, before the object is built: two fields below key off it, and an
@@ -387,6 +409,7 @@ export function loadEnv(overrides: Partial<Env> = {}): Env {
     trustedProxyCidrs: parseProxyCidrs(e.TRUSTED_PROXY_CIDRS),
     supportEmail: (e.SUPPORT_EMAIL ?? (hostedInstance ? 'support@stma.ai' : '')).trim(),
     privacyEmail: (e.PRIVACY_EMAIL ?? (hostedInstance ? 'gdpr@matteai.com' : '')).trim(),
+    openaiAppsChallenge: challengeToken('OPENAI_APPS_CHALLENGE', e.OPENAI_APPS_CHALLENGE),
     // Never on the hosted service, whatever the variable says. The panel exists
     // for a throwaway environment where hunting for the test credentials is the
     // friction; on the service people actually sign in to, a list of example

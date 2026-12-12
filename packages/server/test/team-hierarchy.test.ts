@@ -604,8 +604,8 @@ it('11. the person page shows a slice of that same list, and the same brief only
     const end = html.indexOf('<div class="card-title">', start + 1);
     return html.slice(start, end === -1 ? undefined : end);
   };
-  const sessions = cardOf(aboutMember, 'Sessions');
-  expect(sessions, 'Sessions card').toBeTruthy();
+  const sessions = cardOf(aboutMember, 'Conversations');
+  expect(sessions, 'Conversations card').toBeTruthy();
   expect(sessions).toContain(`/app/sessions/${memberOpened}`);
   expect(sessions).toContain(`/app/sessions/${memberRepliedIn}`);
   expect(sessions).not.toContain(`/app/sessions/${leadOnly}`);

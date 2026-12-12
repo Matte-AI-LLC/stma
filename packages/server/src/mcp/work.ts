@@ -332,7 +332,7 @@ export function registerWorkTools(
     {
       title: 'File a draft work item',
       description:
-        'Returns the new work item (id, key such as WORK-12, version, contract revision 1 and the operations this connection may take next) after filing it as a draft in an existing project: a contract (title, goal, non-goals, scope, risk tier, artifact kind, context pointers) and acceptance criteria. An agent files drafts only; a person with authority over the work makes it ready. The same request_id returns the first result.',
+        'Returns the new work item (id, key such as WORK-12, version, contract revision 1 and the operations this connection may take next) after filing it as a draft in an existing project: a contract (title, goal, non-goals, scope, risk tier, artifact kind, context pointers) and acceptance criteria. owner names the responsible teammate by username; acceptor names the person who decides. A current workspace owner\'s standard personal/team agent may move only its own complete draft to ready with update_work when project planning is authorized. Other agents need a person with authority to make it ready. Filing or making ready starts no agent. The same request_id returns the first result.',
       inputSchema: {
         request_id: requestIdParam,
         team: teamParam,
@@ -363,7 +363,7 @@ export function registerWorkTools(
     {
       title: 'Change a work item',
       description:
-        `Returns the work item's new version, contract revision, state and next operations after one typed operation: ${WORK_OPERATIONS.join(', ')}. Each operation has its own payload and authority; an agent changes only its own draft, records a blocker of kind contract_change_request to ask for a change to anything else, and has no accept operation. assign answers execution_requested false: it records an assignment and starts nothing.`,
+        `Returns the work item's new version, contract revision, state and next operations after one typed operation: ${WORK_OPERATIONS.join(', ')}. Each operation has its own payload and authority; an agent edits only its own draft. A current workspace owner's standard personal/team connection with project-planning authority may transition its own complete draft to ready; project, analyst and managed-execution credentials cannot. Other contract or lifecycle changes require a person; an agent asks for them with a blocker of kind contract_change_request and has no accept operation. assign answers execution_requested false: it records an assignment and starts nothing.`,
       inputSchema: {
         request_id: requestIdParam,
         work_id: workIdParam,

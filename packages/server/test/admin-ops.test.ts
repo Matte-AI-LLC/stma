@@ -153,8 +153,8 @@ it('persists a 500 into the error log and shows it, with secrets redacted', asyn
   expect(html).toContain('>http<'); // kind pill
   expect(html).toContain('>500<'); // status column
   expect(html).toContain('ada'); // the signed-in user is resolved from the stored id
-  // The underlying database error is kept, not just drizzle's "Failed query: …" wrapper.
-  expect(html).toContain('invalid input syntax for type uuid');
+  // Keep the diagnostic code without SQL, bound values or driver prose.
+  expect(html).toContain('Database operation failed (22P02)');
 
   // Redaction: neither the message nor the stored path may leak the token.
   expect(html).not.toContain(FAKE_PAT);

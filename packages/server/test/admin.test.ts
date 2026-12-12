@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { loadEnv } from '../src/env';
 import { startServer, type StartedServer } from '../src/server';
-import { agentInstallations, projects, tokens } from '../src/db/schema';
+import { activity, agentInstallations, memberships, projects, teams, tokens, users } from '../src/db/schema';
 
 /** Server booted WITHOUT ADMIN_USERNAMES — the /admin area must not exist. */
 let plain: StartedServer;
@@ -141,8 +141,8 @@ it('shows the overview with instance stats to an admin', async () => {
     'Teams',
     'Projects',
     'Snapshots',
-    'Open sessions',
-    'Resolved sessions',
+    'Open conversations',
+    'Resolved conversations',
     'Messages',
     'Agent installations',
     'Active agent runs',
@@ -229,7 +229,7 @@ it('renders filterable users with clickable workspace-plan memberships', async (
   expect(noWorkspace).toContain('No matching workspaces');
 });
 
-it('drills into workspace hierarchy and manages a user membership without losing the last owner', async () => {
+it('shows workspace metadata without work contents and manages membership without losing the last owner', async () => {
   const [project] = await srv.db
     .insert(projects)
     .values({
@@ -267,10 +267,11 @@ it('drills into workspace hierarchy and manages a user membership without losing
   expect(workspace).toContain('Applies to this workspace, not directly to a user');
   expect(workspace).toContain(`/admin/users/${rootId}`);
   expect(workspace).toContain('Agent connections');
-  expect(workspace).toContain('Checkout Service');
-  expect(workspace).toContain('github.com/acme/checkout-service');
-  expect(workspace).toContain('checkout-agent');
-  expect(workspace).toContain('qa-laptop');
+  for (const content of ['Checkout Service', 'github.com/acme/checkout-service', 'checkout-agent', 'qa-laptop']) {
+    expect(workspace).not.toContain(content);
+  }
+  expect(workspace).toContain('claude-code');
+  expect(workspace).toContain('Counts by client only');
   expect(workspace).toContain('name="return_to" value="detail"');
 
   const before = await (
@@ -343,6 +344,44 @@ it('drills into workspace hierarchy and manages a user membership without losing
   expect(decodeURIComponent(overCapacity.headers.get('location') ?? '')).toContain(
     'free plan member limit',
   );
+});
+
+it('keeps work explanations out of operator pages and distinguishes sign-in from retained activity', async () => {
+  const privateDetail = 'CUSTOMER-WORK-CONTENT-ONLY-123';
+  await srv.db.insert(activity).values({ teamId, userId: rootId, action: 'custom-private-work-action', detail: privateDetail });
+  for (const route of ['/admin', '/admin/users?window=7&sort=signin', `/admin/users/${rootId}?window=7`, `/admin/teams/${teamId}`]) {
+    const res = await fetch(srv.url + route, { headers: root.header() });
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).not.toContain(privateDetail);
+    expect(html).not.toContain('custom-private-work-action');
+    if (route.startsWith('/admin/users')) {
+      expect(html).toContain('sign-in');
+      expect(html).toContain('datetime=');
+    }
+  }
+  const unknown = await (await fetch(`${srv.url}/admin/users?signin=never&q=root`, { headers: root.header() })).text();
+  expect(unknown).toContain('No matching users');
+  expect(unknown).not.toContain('data-user-row="root"');
+});
+
+it('displays a service membership without an editable role control', async () => {
+  const operator = await devLogin(srv, 'root');
+  const [account] = await srv.db.insert(users)
+    .values({ username: 'svc-admin-fixture', passwordHash: '!service:admin-fixture' })
+    .returning({ id: users.id });
+  const [workspace] = await srv.db.insert(teams)
+    .values({ name: 'Service role fixture', slug: 'service-role-fixture' })
+    .returning({ id: teams.id });
+  await srv.db.insert(memberships).values({ userId: account!.id, teamId: workspace!.id, role: 'service' });
+
+  const path = `/admin/users/${account!.id}`;
+  const response = await fetch(`${srv.url}${path}`, { headers: operator.header() });
+  expect(response.status).toBe(200);
+  const html = await response.text();
+  expect(html).toContain('>service</span>');
+  expect(html).toContain('Managed by the organization identity administrator');
+  expect(html).not.toContain(`action="${path}/memberships/${workspace!.id}/role"`);
 });
 
 it('creates a CRM contact and persists a status change', async () => {

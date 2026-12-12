@@ -1,3 +1,4 @@
+import { uuidParams } from '../lib/uuidParams';
 import {
   areAttemptSiblings,
   describeHolder,
@@ -30,6 +31,7 @@ import { EvidenceChecks, EvidenceNext, ProviderStatus } from '../ui/Evidence';
 import { cheapestWith, effectiveLimits, evidenceAllowed } from '../lib/entitlements';
 import { teamsOf } from '../mcp/shared';
 import { initials, timeAgo } from '../lib/format';
+import { sectionHref } from '../lib/scope';
 import { track } from '../lib/track';
 import type { AppEnv } from '../types';
 import { Band, Inspector, InspectorEmpty, Lead, PageHead, teamTrail, Vr } from '../ui/Console';
@@ -116,6 +118,7 @@ agentsRoutes.get('/app/agents', async (c) => {
   // unscoped address still works and still shows everything.
   const scopeTeam = (c.req.query('team') ?? '').trim() || undefined;
   const scopeProject = scopeTeam && user.rail?.team === scopeTeam ? (user.rail.project ?? undefined) : undefined;
+  if (scopeTeam && c.req.query('project') && !scopeProject) return c.notFound();
   const scopeName = user.rail?.list.find((entry) => entry.slug === scopeTeam)?.name ?? scopeTeam;
   const rows = await activeRunsForMember(db, user.id, scopeTeam, scopeProject?.id);
   // The map remembers a little: agents with no live run keep their newest ended
@@ -123,7 +126,8 @@ agentsRoutes.get('/app/agents', async (c) => {
   // alone forgot both the moment work was done (asked for 2026-09-19).
   const recent = await recentRunsForMember(db, user.id, rows.map((row) => row.installation.id), scopeTeam, scopeProject?.id);
   const pastGround = await pastGroundForRuns(db, [...rows, ...recent].map((row) => row.run.id));
-  const installations = await installationsForMember(db, user.id);
+  const installations = await installationsForMember(db, user.id, scopeTeam, scopeProject?.id);
+  const inventoryScope = scopeProject ? `in ${scopeProject.name}` : scopeTeam ? `in ${scopeName}` : 'across your workspaces';
   // Inventory is an operations surface, not a registration ledger. Put agents
   // that are holding live work first, then keep every group newest-first. The
   // domain query happens to return lastSeen order today, but shared/owned IDs
@@ -462,7 +466,7 @@ agentsRoutes.get('/app/agents', async (c) => {
       </span>
       <span class="dim">·</span>
       <span>
-        {installations.length} {installations.length === 1 ? 'agent identity' : 'agent identities'}
+        {installations.length} {installations.length === 1 ? 'agent identity' : 'agent identities'} {inventoryScope}
       </span>
       {critical.length > 0 ? (
         <>
@@ -528,8 +532,15 @@ agentsRoutes.get('/app/agents', async (c) => {
           >
             Freeze view
           </button>
+          {/* The map and the roster are one rail line, Live agents (2026-12-05):
+              this is the way from who is running now to who has which agent. */}
+          {scopeTeam ? (
+            <a class="btn btn-sm" href={sectionHref(scopeTeam, scopeProject?.slug, 'agents')}>
+              People and agents
+            </a>
+          ) : null}
           <a class="btn btn-sm" href="/app/sessions">
-            Open a session
+            Open a conversation
           </a>
         </>
       }
@@ -678,7 +689,7 @@ agentsRoutes.get('/app/agents', async (c) => {
           </div>
           <div class="ins-acts">
             <a class="btn btn-sm" href={`/app/teams/${selected.team.slug}/governance`}>
-              Governance
+              Policy
             </a>
             <a class="btn btn-sm" href={`/app/teams/${selected.team.slug}/activity`}>
               Activity
@@ -697,7 +708,7 @@ agentsRoutes.get('/app/agents', async (c) => {
               </a>
             ) : (
               <a class="btn btn-sm" href="/app/sessions">
-                Sessions
+                Conversations
               </a>
             )}
           </div>
@@ -708,7 +719,7 @@ agentsRoutes.get('/app/agents', async (c) => {
               <span class="muted small">
                 This run ended {timeAgo(selected.run.endedAt ?? selected.run.lastHeartbeatAt)} and holds
                 nothing. It stays on the map for {RECENT_RUN_HOURS} hours; its trail is below and on
-                Governance.
+                Policy.
               </span>
             ) : held.length === 0 ? (
               <span class="muted small">
@@ -938,7 +949,7 @@ agentsRoutes.get('/app/agents', async (c) => {
                 <a href={runHref(missingRunTeam, wanted!.toLowerCase())}>its run page</a>.
               </>
             ) : (
-              'Its retained history remains in the workspace Activity and Governance pages.'
+              'Its retained history remains in the workspace Activity and Policy pages.'
             )}
           </span>
         </div>
@@ -980,7 +991,7 @@ agentsRoutes.get('/app/agents', async (c) => {
           )}
           <p class="m0 small muted">
             The map is presence, not history: a run leaves it a few minutes after its last
-            heartbeat. What it did is still in Activity and on the governance timeline.
+            heartbeat. What it did is still in Activity and on the Policy page's run timeline.
           </p>
         </div>
       ) : visibleRows.length === 0 && criticalOnly ? (
@@ -1146,14 +1157,16 @@ agentsRoutes.get('/app/agents', async (c) => {
         </div>
       )}
 
+      {tab === 'identities' && installations.length === 0 ? (
+        <div class="empty"><h2>No agent identities {inventoryScope}</h2><p>Connect a checkout or start a run to see its identity here.</p></div>
+      ) : null}
       {tab === 'identities' && installations.length > 0 ? (
         <div class="card scroll-x" style="margin:16px">
           <div class="card-head">
             <div>
               <div class="card-title">Agent inventory</div>
               <div class="card-note">
-                Durable identities across your teams. An agent with no active run stays visible after
-                its run leaves the live map; only an identity you own can be disabled here.
+                Agent identities {inventoryScope}. An agent stays visible here after its run ends.
               </div>
             </div>
             <span class="mono muted">{installations.length}</span>
@@ -1249,7 +1262,7 @@ agentsRoutes.get('/app/agents', async (c) => {
   );
 });
 
-agentsRoutes.post('/app/agents/installations/:id/revoke', async (c) => {
+agentsRoutes.post('/app/agents/installations/:id/revoke', uuidParams('id'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const result = await revokeAgentInstallation(c.get('db'), user.id, c.req.param('id'));

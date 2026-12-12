@@ -256,9 +256,9 @@ it('redeems one project enrollment once and enforces it at the MCP boundary', as
     { headers: owner.header() },
   );
   const pickerHtml = await picker.text();
-  // The scope bar says which workspace and project this connection is being made in.
-  expect(pickerHtml).toMatch(/class="scope-at"[^>]*>\s*Scope Alpha/);
-  expect(pickerHtml).toMatch(/class="scope-at in"[^>]*>\s*payments-api/);
+  // The rail says which workspace and project this connection is being made in.
+  expect(pickerHtml).toMatch(/class="rail-ws"[^>]*>.*?<span class="n">Scope Alpha<\/span>/s);
+  expect(pickerHtml).toMatch(/class="n in">payments-api</);
   expect(pickerHtml).toContain('single-use 30-minute enrollment code');
   const access = /<option value="(project:[0-9a-f-]{36})" selected="">Project only · payments-api<\/option>/.exec(
     pickerHtml,
@@ -910,4 +910,78 @@ it('bounds legacy session reads on request and reports omitted records', async (
   const list = parsed(await callTool(token, 'list_sessions', { team: 'bounded-session-lab', project: 'alpha', limit: 1 }));
   expect(list.sessions).toHaveLength(1);
   expect(list.truncated).toMatch(/most recent sessions/);
+});
+
+it('advertises and dispatches the list_sessions repo alias without broadening project scope', async () => {
+  const owner = await devLogin('session-repo-alias-owner');
+  await createTeam(owner, 'Session Repo Alias Lab');
+  const [team] = await srv.db.select().from(teams).where(eq(teams.slug, 'session-repo-alias-lab'));
+  const token = await legacyToken(owner, 'session-repo-alias-bootstrap');
+
+  for (const repo of ['alpha', 'beta']) {
+    const opened = await callTool(token, 'open_session', {
+      team: team!.slug,
+      repo,
+      title: `${repo} session`,
+    });
+    expect(opened.isError).toBeFalsy();
+  }
+
+  const catalogResponse = await fetch(`${srv.url}/mcp`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${token}`,
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: rpcId++, method: 'tools/list', params: {} }),
+  });
+  const catalog = await catalogResponse.json() as {
+    result: { tools: Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }> };
+  };
+  const listSessions = catalog.result.tools.find((tool) => tool.name === 'list_sessions');
+  expect(listSessions?.inputSchema?.properties).toHaveProperty('repo');
+  expect(listSessions?.inputSchema?.properties).toHaveProperty('project');
+
+  const byRepo = parsed(await callTool(token, 'list_sessions', {
+    team: team!.slug,
+    repo: 'beta',
+  }));
+  expect(byRepo.sessions.map((session: { title: string }) => session.title)).toEqual(['beta session']);
+
+  const conflict = await callTool(token, 'list_sessions', {
+    team: team!.slug,
+    project: 'alpha',
+    repo: 'beta',
+  });
+  expect(conflict.isError).toBe(true);
+  expect(conflict.content[0]!.text).toContain('identify different projects');
+
+  const picker = await fetch(
+    `${srv.url}/app/tokens?team=${team!.slug}&project=alpha`,
+    { headers: owner.header() },
+  );
+  const pickerHtml = await picker.text();
+  const access = /<option value="(project:[0-9a-f-]{36})" selected="">Project only · alpha<\/option>/.exec(
+    pickerHtml,
+  )?.[1];
+  expect(access).toBeTruthy();
+  const enrollment = await createEnrollment(owner, {
+    name: 'alpha-session-reader',
+    device: 'session-reader-device',
+    access: access!,
+  });
+  const activation = await redeem(enrollment.code);
+  expect(activation.status).toBe(200);
+  const redemption = await activation.json() as { token: string };
+  expect((await callTool(redemption.token, 'whoami')).isError).toBeFalsy();
+  const scopedList = parsed(await callTool(redemption.token, 'list_sessions', {
+    repo: 'alpha',
+  }));
+  expect(scopedList.sessions.map((session: { title: string }) => session.title)).toEqual(['alpha session']);
+  const outsideScope = await callTool(redemption.token, 'list_sessions', {
+    repo: 'beta',
+  });
+  expect(outsideScope.isError).toBe(true);
+  expect(outsideScope.content[0]!.text).toMatch(/cannot access repo "beta"/i);
 });

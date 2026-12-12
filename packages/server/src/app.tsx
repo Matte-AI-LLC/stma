@@ -2,6 +2,7 @@ import { sql } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
+import { HTTPException } from 'hono/http-exception';
 import type { Db } from './db';
 import type { Env } from './env';
 import { sessionUser } from './auth/session';
@@ -12,7 +13,7 @@ import { metrics } from './lib/metrics';
 import { setHosted, setUnmetered, withEntitlements } from './lib/entitlements';
 import { SecurityRefusal, withSecurityHooks } from './lib/securityHooks';
 import { ensureRail } from './lib/rail';
-import { clientIp, fromAnthropic, rateLimit } from './lib/ratelimit';
+import { clientIp, fromHostedConnector, rateLimit } from './lib/ratelimit';
 import { activityRoutes } from './routes/activity';
 import { adminRoutes } from './routes/admin';
 import { agentsRoutes } from './routes/agents';
@@ -37,8 +38,10 @@ import { governanceRoutes } from './routes/governance';
 import { mcpRoutes } from './routes/mcp';
 import { notificationsRoutes } from './routes/notifications';
 import { oauthRoutes } from './routes/oauth';
+import { wellKnownRoutes } from './routes/wellKnown';
 import { policyEditorRoutes } from './routes/policyEditor';
 import { projectsRoutes } from './routes/projects';
+import { projectNotesRoutes } from './routes/projectNotes';
 import { rosterRoutes } from './routes/roster';
 import { sessionsRoutes } from './routes/sessions';
 import { workRoutes } from './routes/work';
@@ -170,21 +173,6 @@ export function createApp(
       }
     }
   });
-  app.use('/mcp', bodyLimit({ maxSize: 1024 * 1024 }));
-  const formLimit = bodyLimit({ maxSize: 256 * 1024 });
-  app.use('*', (c, next) => (c.req.path.startsWith('/mcp') ? next() : formLimit(c, next)));
-  app.use('/auth/*', rateLimit({ windowMs: 60_000, max: 30, key: clientIp }));
-  app.use('/api/invites/*', rateLimit({ windowMs: 60_000, max: 20, key: clientIp }));
-  app.use('/api/agent-enrollments/*', rateLimit({ windowMs: 60_000, max: 20, key: clientIp }));
-  // Ten times the ceiling for Anthropic's egress block, which carries every
-  // claude.ai user's registrations and refreshes (`ANTHROPIC_EGRESS`).
-  app.use('/oauth/*', rateLimit({ windowMs: 60_000, max: (c) => (fromAnthropic(c) ? 600 : 60), key: clientIp }));
-  app.use('/api/hooks/*', rateLimit({ windowMs: 60_000, max: 120, key: clientIp }));
-  app.use('/api/agent/*', rateLimit({ windowMs: 60_000, max: 600, key: clientIp }));
-  app.use('/api/control/*', rateLimit({ windowMs: 60_000, max: 120, key: clientIp }));
-  app.use('*', originGuard);
-  app.use('*', sessionUser);
-
   /**
    * A signed-in page is live state, not a document.
    *
@@ -272,6 +260,22 @@ export function createApp(
     }
   });
 
+  app.use('/mcp', bodyLimit({ maxSize: 1024 * 1024 }));
+  const formLimit = bodyLimit({ maxSize: 256 * 1024 });
+  app.use('*', (c, next) => (c.req.path.startsWith('/mcp') ? next() : formLimit(c, next)));
+  app.use('/auth/*', rateLimit({ windowMs: 60_000, max: 30, key: clientIp }));
+  app.use('/api/invites/*', rateLimit({ windowMs: 60_000, max: 20, key: clientIp }));
+  app.use('/api/agent-enrollments/*', rateLimit({ windowMs: 60_000, max: 20, key: clientIp }));
+  // Ten times the ceiling for the hosted connectors whose every user shares a
+  // few addresses: Anthropic's egress block (`ANTHROPIC_EGRESS`) and the
+  // backend Grok Bot connects through (`CURSOR_CONNECTOR_EGRESS`).
+  app.use('/oauth/*', rateLimit({ windowMs: 60_000, max: (c) => (fromHostedConnector(c) ? 600 : 60), key: clientIp }));
+  app.use('/api/hooks/*', rateLimit({ windowMs: 60_000, max: 120, key: clientIp }));
+  app.use('/api/agent/*', rateLimit({ windowMs: 60_000, max: 600, key: clientIp }));
+  app.use('/api/control/*', rateLimit({ windowMs: 60_000, max: 120, key: clientIp }));
+  app.use('*', originGuard);
+  app.use('*', sessionUser);
+
   app.use('*', withDoctype);
 
   // Hashed URLs are what pages link to; the plain ones stay for HTML that was
@@ -324,8 +328,10 @@ export function createApp(
   app.route('/', streamRoutes);
   app.route('/', notificationsRoutes);
   app.route('/', oauthRoutes);
+  app.route('/', wellKnownRoutes);
   app.route('/', policyEditorRoutes);
   app.route('/', projectsRoutes);
+  app.route('/', projectNotesRoutes);
   app.route('/', rosterRoutes);
   app.route('/', compareRoutes);
   app.route('/', activityRoutes);
@@ -359,6 +365,7 @@ export function createApp(
   });
 
   app.onError(async (err, c) => {
+    if (err instanceof HTTPException) return err.getResponse();
     if (err instanceof SecurityRefusal) return c.text(err.message, 403);
     const { message, stack } = errorFields(err);
     const safePath = safeErrorPath(c.req.path);

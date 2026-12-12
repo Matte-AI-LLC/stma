@@ -41,8 +41,10 @@ import {
   createdWork,
   hasContractAuthority,
   isOwnDraft,
+  mayReadyOwnDraft,
   workAccess,
 } from './workAccess';
+import { hiddenItemIds } from './knowledgeAccess';
 import { NO_EVIDENCE, evidenceState, evidenceValidity } from './workEvidence';
 import { NO_EXTERNAL, describeExternalRef, externalState } from './workExternal';
 import { NOT_BLOCKED, blockedWorkSql, blockingState } from './workGraph';
@@ -201,6 +203,8 @@ export async function currentDeliveryReviewable(db: Db, work: WorkItemRow): Prom
 /** What `nextActionsFor` needs to know beyond the row itself. */
 export interface WorkActionFacts {
   linked: boolean;
+  /** Narrow owner-delegated planning, checked through the composition. */
+  mayReadyOwnDraft?: boolean;
   /** `currentDeliveryReviewable`: what `transition:in_review` needs. */
   reviewableDelivery: boolean;
   needsDecision: boolean;
@@ -257,6 +261,7 @@ export function nextActionsFor(
   }
   if (work.archivedAt) return [];
   if (isOwnDraft(principal, work)) actions.push('patch');
+  if (facts.mayReadyOwnDraft) actions.push('transition:ready');
   if (ASSIGNABLE.includes(state)) actions.push('assign');
   if (!CLOSED.includes(state)) {
     actions.push('link');
@@ -275,6 +280,7 @@ export async function nextActionsForWork(
 ): Promise<string[]> {
   return nextActionsFor(principal, access, work, {
     linked: principal.kind === 'agent' ? await agentLinkedToWork(db, work.id, principal) : false,
+    mayReadyOwnDraft: await mayReadyOwnDraft(db, principal, access, work),
     reviewableDelivery: await currentDeliveryReviewable(db, work),
     needsDecision: (await decisionPending(db, [work])).has(work.id),
   });
@@ -399,7 +405,7 @@ export async function getWork(
     const limit = Math.min(Math.max(options.sectionLimit ?? SECTION_DEFAULT, 1), SECTION_MAX);
     const sections: Record<string, unknown> = {};
     for (const section of requested) {
-      sections[section] = await readSection(db, row, section, limit, options.cursors?.[section]);
+      sections[section] = await readSection(db, row, section, limit, options.cursors?.[section], principal.userId);
     }
     return { ...compact, view: 'detail', sections };
   } catch (error) {
@@ -435,6 +441,7 @@ async function compactWork(db: Db, principal: WorkPrincipal, access: WorkAccess,
 
   const nextActions = nextActionsFor(principal, access, row, {
     linked: principal.kind === 'agent' ? await agentLinkedToWork(db, row.id, principal) : false,
+    mayReadyOwnDraft: await mayReadyOwnDraft(db, principal, access, row),
     reviewableDelivery: await currentDeliveryReviewable(db, row),
     needsDecision: pending,
   });
@@ -529,6 +536,7 @@ async function readSection(
   section: WorkDetailSection,
   limit: number,
   cursor: string | undefined,
+  readerId: string,
 ): Promise<unknown> {
   const offset = decodeOffset(cursor, `cursors.${section}`);
   const names = new Names();
@@ -605,11 +613,14 @@ async function readSection(
         .offset(offset);
       for (const link of rows) names.actor(link.createdByKind, link.createdById);
       await names.load(db);
+      // A link to a Knowledge record restricted from this reader keeps its row
+      // (it is the work's history) and loses the record's id.
+      const hidden = await hiddenItemIds(db, readerId, rows.map((link) => link.knowledgeItemId ?? '').filter(Boolean));
       return page(
         rows.map((link) => ({
           id: link.id,
           kind: link.kind,
-          target_id: link.runId ?? link.handoffId ?? link.knowledgeItemId,
+          target_id: link.runId ?? link.handoffId ?? (link.knowledgeItemId && !hidden.has(link.knowledgeItemId) ? link.knowledgeItemId : null),
           spec_revision: link.specRevision,
           created_by: names.label(link.createdByKind, link.createdById),
           created_at: link.createdAt.toISOString(),

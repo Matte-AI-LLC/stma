@@ -241,7 +241,7 @@ describe('a read against a write', () => {
     const told = await call('update_run', { run_id: build.runId, scope: [{ type: 'path', key: 'src/carrier.mjs', access: 'write' }] }, builder.token);
     expect(told.isError, told.text).toBe(false);
     expect(told.data.conflicts[0]).toMatchObject({ rightOfWay: 'yours', yourAccess: 'write', theirAccess: 'read' });
-    expect(told.data.conflictAdvice).toContain('also being read by lab-a2');
+    expect(told.data.conflictAdvice).toContain('also being read by "lab-a2');
     expect(told.data.conflictAdvice).not.toContain('leave alone');
 
     // The guard: the edit goes ahead, and the reviewer is not a run "waiting" for it.

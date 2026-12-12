@@ -147,8 +147,23 @@ describe('describeConnection', () => {
     }
   });
 
-  it('a connection made by stma connect says hooks were installed then, and that local files are not checked', () => {
-    const state = describeConnection(
+  it('terminal setup redemption and initialize never claim local hooks were installed', () => {
+    const interrupted = describeConnection(
+      base(
+        { refresh: null },
+        { audience: null, activatedAt: null, setupExpiresAt: hoursAhead(1), lastUsedAt: null },
+        { capabilities: ['mcp', 'scoped-enrollment', 'terminal-connect'], createdAt: hoursAgo(6) },
+      ),
+      NOW,
+    );
+    expect(interrupted.authorization.state).toBe('awaiting_client');
+    expect(interrupted.adapter.state).toBe('setup_redeemed');
+    expect(interrupted.adapter.note).toContain('terminal setup code was redeemed');
+    expect(interrupted.adapter.note).toContain('has not verified installation in the checkout');
+    expect(interrupted.adapter.note).toContain('native hook loading or trust');
+    expect(interrupted.adapter.note).toContain('hook execution');
+
+    const initialized = describeConnection(
       base(
         { refresh: null },
         { audience: null, expiresAt: null },
@@ -156,10 +171,10 @@ describe('describeConnection', () => {
       ),
       NOW,
     );
-    expect(state.authorization.source).toBe('terminal_initialize');
-    expect(state.adapter.state).toBe('installed_by_connect');
-    expect(state.adapter.note).toContain('local files are not checked from here');
-    expect(state.unknown).toEqual(
+    expect(initialized.authorization.source).toBe('terminal_initialize');
+    expect(initialized.adapter.state).toBe('setup_redeemed');
+    expect(initialized.adapter.note).toContain('has not verified installation in the checkout');
+    expect(initialized.unknown).toEqual(
       expect.arrayContaining([expect.stringContaining('hooks'), expect.stringContaining('client is open')]),
     );
     // With a lapsed run the next step is the doctor, at the checkout root.
@@ -310,6 +325,48 @@ describe('describeConnection', () => {
       expect(state.nextStep.command, clientType).toBeUndefined();
       expect(state.nextStep.kind).toBe('none');
     }
+  });
+
+  it('a ChatGPT console is named as ChatGPT, never as Claude, in every state', () => {
+    const chatgpt = { clientType: 'chatgpt-app', capabilities: ['mcp', 'oauth'] };
+    const cases = [
+      describeConnection(base({ refresh: { createdAt: hoursAgo(1), live: true } }, { scope: 'personal' }, chatgpt), NOW),
+      describeConnection(base({}, { revokedAt: minutesAgo(5) }, chatgpt), NOW),
+      describeConnection(base({ refresh: { createdAt: hoursAgo(3), live: false } }, { expiresAt: minutesAgo(10) }, chatgpt), NOW),
+    ];
+    for (const state of cases) {
+      expect(state).toMatchObject({ kind: 'console', console: 'chatgpt-app' });
+      expect(state.unknown).toEqual(['whether ChatGPT is open right now']);
+      expect(state.nextStep.text).toMatch(/ChatGPT/);
+      expect(everyWord(state)).not.toMatch(/Claude/);
+      expect(everyWord(state)).not.toMatch(BANNED);
+    }
+    expect(cases[1]!.nextStep.href).toBe('#chatgpt');
+    expect(cases[2]!.nextStep.href).toBe('#chatgpt');
+    // The Claude app keeps exactly the words it had.
+    const claude = describeConnection(base({}, { revokedAt: minutesAgo(5) }, { clientType: 'claude-app', capabilities: ['mcp', 'oauth'] }), NOW);
+    expect(claude.console).toBe('claude-app');
+    expect(claude.nextStep.text).toBe('Add STMA to Claude again: the earlier connection was revoked and is not restored.');
+    expect(claude.unknown).toEqual(['whether the Claude app is open right now']);
+  });
+
+  it('a Grok Bot console is named as Grok Bot, never as Claude or ChatGPT, in every state', () => {
+    const grok = { clientType: 'grok-bot', capabilities: ['mcp', 'oauth'] };
+    const cases = [
+      describeConnection(base({ refresh: { createdAt: hoursAgo(1), live: true } }, { scope: 'personal' }, grok), NOW),
+      describeConnection(base({}, { revokedAt: minutesAgo(5) }, grok), NOW),
+      describeConnection(base({ refresh: { createdAt: hoursAgo(3), live: false } }, { expiresAt: minutesAgo(10) }, grok), NOW),
+    ];
+    for (const state of cases) {
+      expect(state).toMatchObject({ kind: 'console', console: 'grok-bot' });
+      expect(state.unknown).toEqual(['whether Grok Bot is open right now']);
+      expect(state.nextStep.text).toMatch(/Grok Bot/);
+      expect(everyWord(state)).not.toMatch(/Claude|ChatGPT/);
+      expect(everyWord(state)).not.toMatch(BANNED);
+    }
+    expect(cases[1]!.nextStep.href).toBe('#grok-bot');
+    expect(cases[2]!.nextStep.href).toBe('#grok-bot');
+    expect(cases[1]!.nextStep.text).toBe('Add STMA to Grok Bot again: the earlier connection was revoked and is not restored.');
   });
 
   it('a console that is revoked, expired or must sign in again is pointed at the Claude app, never a terminal', () => {
@@ -609,8 +666,11 @@ describe('the pages', () => {
     expect(text(rowOf(page, 'seed-ok'))).toContain('last OAuth token issue');
     expect(text(rowOf(page, 'seed-signin'))).toContain('sign in again');
     expect(text(rowOf(page, 'seed-signin'))).toContain('claude mcp login NAME or codex mcp login NAME');
-    expect(text(rowOf(page, 'seed-terminal'))).toContain('installed by stma connect');
-    expect(text(rowOf(page, 'seed-terminal'))).toContain('local files are not checked from here');
+    expect(text(rowOf(page, 'seed-terminal'))).toContain('terminal setup code redeemed');
+    expect(text(rowOf(page, 'seed-terminal'))).toContain('terminal setup code was redeemed');
+    expect(text(rowOf(page, 'seed-terminal'))).toContain('has not verified installation in the checkout');
+    expect(text(rowOf(page, 'seed-terminal'))).toContain('native hook loading or trust');
+    expect(text(rowOf(page, 'seed-terminal'))).toContain('hook execution');
     // What STMA cannot see is listed, in every row that has a checkout.
     expect(text(rowOf(page, 'seed-terminal'))).toContain('Unknown: whether hooks are present and trusted in the checkout');
     expect(text(rowOf(page, 'seed-terminal'))).toContain('Unknown: whether the client is open right now');

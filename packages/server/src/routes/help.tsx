@@ -489,7 +489,8 @@ export function helpSections(
           ),
           todo: (
             <>
-              Open the workspace and choose <b>Members and invites</b> in the rail, or{' '}
+              Open the workspace and choose <b>Members and invites</b> in the menu under your name at
+              the foot of the rail, or{' '}
               <b>Invite people</b> on its Overview or on People and agents. Type their addresses and
               press <b>Send invitations</b>: each person gets an email with an invitation that works
               for their address alone. Or create a link to pass on yourself, and choose how many
@@ -612,7 +613,7 @@ export function helpSections(
     {
       id: 'connect',
       title: 'Connecting an agent',
-      blurb: 'stma connect, browser approval, 401s, Windows and Codex',
+      blurb: 'stma connect, browser approval, 401s, Windows, Codex and Grok Bot',
       console: true,
       intro: (
         <>
@@ -620,8 +621,8 @@ export function helpSections(
           prints — server, workspace, project, agent and device, and the checkout path. Two of the
           most common problems on this list are visible there and nowhere else. If a checkout is
           already half-connected and you are not sure what state it is in,{' '}
-          <code>stma adapter doctor</code> says so before you change anything. The CLI prints its
-          refusals after <code>stma: </code>; the quotes below leave that prefix off.
+          <code>stma adapter doctor</code> shows which local checks passed and which native checks
+          still need review. Some refusals start with <code>stma: </code>. The quotes below omit that prefix.
         </>
       ),
       entries: [
@@ -658,10 +659,6 @@ export function helpSections(
               from: 'cli/src/index.ts',
             },
             {
-              text: 'The code could not be redeemed. Create a new command under Agent connections.',
-              from: 'cli/src/index.ts',
-            },
-            {
               text: 'This code was created for another client. stma connect supports Claude Code and Codex.',
               from: 'cli/src/index.ts',
             },
@@ -673,12 +670,9 @@ export function helpSections(
           where: 'Terminal · stma connect',
           means: (
             <>
-              A connect code is project-only, one use and ten minutes. The second message means it
-              ran out, or was used elsewhere, while you were reading the preview; a code made on
-              another server than the one after <code>--server</code> reads as invalid too. The last
-              two are a code made for a different client, or with workspace or personal access:
-              hooks live in one checkout, so a terminal connection is always one client in one
-              project.
+              A connect code gives one client access to one project. It expires after ten minutes
+              or on first use. A code from a different server also reads as invalid. Use the server
+              printed with the command.
             </>
           ),
           todo: (
@@ -688,6 +682,31 @@ export function helpSections(
               Codex and one project, and run it within ten minutes, with the <code>--server</code>{' '}
               it was printed with. Any other client, or wider access, connects through the browser
               instead.
+            </>
+          ),
+        },
+        {
+          quotes: [
+            {
+              text: 'Setup stopped at enrollment redemption.',
+              find: 'Setup stopped at ',
+              from: 'cli/src/index.ts',
+            },
+            {
+              text: 'Local cleanup is UNCONFIRMED. Run stma connect --recover from the same checkout and client configuration profile.',
+              from: 'cli/src/index.ts',
+            },
+          ],
+          where: 'Terminal · stma connect',
+          means: (
+            <>Setup stopped before confirmation. A lost redemption reply can leave a server credential even if the CLI could not read the reply.</>
+          ),
+          todo: (
+            <>
+              Check <a href="/app/tokens">Agent connections</a> and revoke the affected connection if present.
+              Run <code>stma connect --recover</code> in the original checkout with the same client configuration.
+              Review any resources it preserves before requesting a fresh project-only command. If endpoint protection
+              interrupted setup, keep it active and retain the detection details for review.
             </>
           ),
         },
@@ -723,7 +742,7 @@ export function helpSections(
         {
           quotes: [
             {
-              text: 'Run this at the root of the Git checkout the agent works in. Nothing was connected.',
+              text: 'Run this at the root of the Git checkout the agent works in.',
               from: 'cli/src/index.ts',
             },
           ],
@@ -815,8 +834,8 @@ export function helpSections(
         {
           quotes: [
             {
-              text: 'Not confirmed yet: start Claude Code in this folder within 15 minutes so it loads the entry, or the pending credential expires.',
-              find: 'in this folder within 15 minutes so it loads the entry, or the pending credential expires.',
+              text: 'MCP initialization UNVERIFIED. Start Claude Code here within 15 minutes so it can load the entry before the pending credential expires.',
+              find: 'here within 15 minutes so it can load the entry before the pending credential expires.',
               from: 'cli/src/index.ts',
             },
             {
@@ -831,17 +850,18 @@ export function helpSections(
           where: 'Terminal · agent',
           means: (
             <>
-              <b>Not a failure.</b> The credential stays pending until the client itself reaches
-              STMA once, and until then it can confirm itself and nothing else. Unconfirmed after
-              fifteen minutes, it expires.
+              A pending credential can confirm its connection when the client reaches STMA.
+              If the credential remains pending after fifteen minutes, it expires. The active
+              native session and its project hooks still need their own checks.
             </>
           ),
           todo: (
             <>
-              Start the client in that same folder and check its MCP list; the row named{' '}
-              <code>stma-FOLDER-XXXX</code> should read connected. On Codex, also open{' '}
-              <code>/hooks</code> and trust this project's hooks — until you do, nothing is tracked
-              or guarded. If it expired, create a new connection.
+              Start the intended client in the same folder and check the MCP entry named{' '}
+              <code>stma-FOLDER-XXXX</code>. Use STMA <code>whoami</code> in that session to verify
+              the installation and project scope. Review Codex project hooks with <code>/hooks</code>{' '}
+              in CLI or <b>Settings &gt; Hooks</b> in desktop, then test a supported hook event in
+              that session. If the credential expired, create a new connection.
             </>
           ),
         },
@@ -960,7 +980,8 @@ export function helpSections(
           ),
           quotes: [
             {
-              text: 'Remote OAuth revocation is UNCONFIRMED. Revoke this installation in STMA Agent connections.',
+              text: 'Disconnect UNCONFIRMED (revocation_unconfirmed). Remote revocation is unconfirmed. Private retry state was retained. Retry the same command or review Agent connections.',
+              find: 'Private retry state was retained. Retry the same command or review Agent connections.',
               from: 'cli/src/index.ts',
             },
             {
@@ -971,8 +992,9 @@ export function helpSections(
           where: 'Terminal · disconnect',
           means: (
             <>
-              The local half ran but the server was never told, or the stored credential could not
-              be unlocked at all. Measured once, on this project's own Windows desktop: Kaspersky's
+              Remote revocation or local cleanup could not be confirmed, so private state is kept
+              for the same command to retry; the stored credential may also be impossible to
+              unlock. Measured once, on this project's own Windows desktop: Kaspersky's
               behaviour monitor flagged the published CLI running from the npx cache while it started
               PowerShell to unlock a stored credential, and the process died before it sent
               anything. Both Windows helper scripts were rewritten to avoid the shape that was
@@ -982,10 +1004,11 @@ export function helpSections(
           ),
           todo: (
             <>
-              <b>Revoke the connection in the browser</b>, on{' '}
-              <a href="/app/tokens">Agent connections</a> — that is the half that actually stops
-              access — then remove the client's entry and the checkout's hooks by hand if the CLI
-              still cannot.
+              For an ordinary network failure, restore access and retry the same disconnect
+              command. Review any modified or shared files it preserves. If endpoint protection
+              stops the CLI, <b>revoke the connection in the browser</b>, on{' '}
+              <a href="/app/tokens">Agent connections</a>, and keep the blocked artifact untouched;
+              do not disable protection. Review remaining local configuration separately.
             </>
           ),
         },
@@ -1012,6 +1035,33 @@ export function helpSections(
               Use interactive Codex, approve the calls, and trust the hooks in <code>/hooks</code>.
               To replace the existing entry, delete its <code>[mcp_servers.NAME]</code> table from{' '}
               <code>~/.codex/config.toml</code> first, or keep using it.
+            </>
+          ),
+        },
+        {
+          quotes: [
+            {
+              text: "This MCP server's network blocked Cursor's backend. It can still run in local environments.",
+              by: 'Grok Bot',
+            },
+          ],
+          where: 'Grok Bot · Authenticate',
+          means: (
+            <>
+              Grok Bot does not connect from your computer. Cursor's connector backend does, from
+              Cursor's published addresses, and something in front of the server refused it before
+              STMA saw a request: a CDN's bot protection or a firewall. Nothing about the connection
+              reaches the server's own log. Measured on stma.ai on 2026-12-03: Cloudflare's Bot Fight
+              Mode let Claude's connector through and stopped Cursor's.
+            </>
+          ),
+          todo: (
+            <>
+              On a server of your own, let <code>/mcp</code>, the <code>/.well-known/oauth-</code>{' '}
+              documents and <code>/oauth/register</code>, <code>/oauth/token</code> and{' '}
+              <code>/oauth/revoke</code> through the protection, then choose <b>Authenticate</b> in
+              Grok Bot again. Those are the addresses a connector calls; the console pages and the
+              consent page can stay behind it. On the hosted service, write to support.
             </>
           ),
         },
@@ -1210,7 +1260,7 @@ export function helpSections(
     {
       id: 'coordinate',
       title: 'Collisions and handoffs',
-      blurb: 'work_conflict, stale_ground, right of way, accept → resume → complete',
+      blurb: 'work_conflict, stale_ground, the branch guard, right of way, accept → resume → complete',
       console: true,
       entries: [
         {
@@ -1260,6 +1310,32 @@ export function helpSections(
         {
           quotes: [
             {
+              text: 'STMA branch guard: this checkout commits on "feature/a" (set 2026-12-01 09:00 UTC), but HEAD is on "main". Nothing was committed.',
+              find: 'STMA branch guard: this checkout commits on',
+              from: 'cli/src/branchGuard.ts',
+            },
+          ],
+          where: 'Terminal or agent · git commit',
+          means: (
+            <>
+              The checkout has the opt-in branch guard, and the commit was about to land on another branch
+              than the one it is held to. Nothing was committed. Parallel sessions switching a checkout's
+              branch under each other is the usual cause.
+            </>
+          ),
+          todo: (
+            <>
+              If the switch was a mistake, switch back and commit again. If it was intended, run{' '}
+              <code>stma branch allow BRANCH</code> (or <code>--current</code>) and commit again;{' '}
+              <code>stma branch guard status</code> shows what the checkout expects. The guard is a local
+              git hook, not a lock: <code>git commit --no-verify</code> skips it, so an agent should not be
+              told to use that.
+            </>
+          ),
+        },
+        {
+          quotes: [
+            {
               text: 'STMA stopped this file edit: stale_ground. Another run finished on this ground after yours started, so what you read may be gone.',
               find: 'Another run finished on this ground after yours started, so what you read may be gone.',
               from: 'cli/src/index.ts',
@@ -1288,7 +1364,7 @@ export function helpSections(
             <>
               Your workspace published a <code>content:</code> rule and the text this edit would add
               matches it. The text never left the machine; only the rule, the path and the outcome
-              are recorded, on <b>Governance</b>.
+              are recorded, on <b>Policy</b>.
             </>
           ),
           todo: <>Make a change that does not contain it, or ask the owner who published the rule.</>,
@@ -1296,8 +1372,36 @@ export function helpSections(
         {
           quotes: [
             {
+              text: "STMA stopped this shell command: your team's published policy denies it. Rule: …",
+              find: "STMA stopped this shell command: your team's published policy denies it. Rule: ",
+              from: 'cli/src/index.ts',
+            },
+          ],
+          where: 'Agent · shell command',
+          means: (
+            <>
+              Your workspace published a <code>command:</code> rule and this command contains its
+              words in order. The command never left the machine; only the rule and the outcome
+              are recorded, on <b>Policy</b>.
+            </>
+          ),
+          todo: (
+            <>
+              Do it another way your team allows, or ask the owner who published the rule. Running
+              the same command spelled differently is exactly what the rule asks you not to do.
+            </>
+          ),
+        },
+        {
+          quotes: [
+            {
               text: 'Cannot complete an accepted handoff. It is accepted but not resumed: send action "resume" first, which records that the work began, then "complete".',
               find: 'It is accepted but not resumed: send action "resume" first, which records that the work began, then "complete".',
+              from: 'server/src/domain/collaboration.ts',
+            },
+            {
+              text: 'Cannot complete a needs attention handoff. It was marked as needing attention: once that is resolved, send action "resume" to continue, then "complete".',
+              find: 'It was marked as needing attention: once that is resolved, send action "resume" to continue, then "complete".',
               from: 'server/src/domain/collaboration.ts',
             },
             {
@@ -1312,7 +1416,8 @@ export function helpSections(
               The order is <b>accept → resume → complete</b>, and <code>complete</code> before{' '}
               <code>resume</code> is refused. Every reply carries a <code>next</code> field with the
               exact call to make — agents used to find the order by being refused, 48 times in one
-              lab round. A cancelled handoff is over: the sender withdrew it.
+              lab round. Work marked as needing attention goes back through <code>resume</code>{' '}
+              before <code>complete</code>. A cancelled handoff is over: the sender withdrew it.
             </>
           ),
           todo: (
@@ -1345,7 +1450,10 @@ export function helpSections(
               worktree, reported together. Resume belongs <i>before</i> the agent changes anything;
               after its own first commit it still works, because the run's start checkpoint is
               accepted as the proof. What stays refused is a run that began in a different
-              repository, or a dirty worktree — and the refusal names the way out.
+              repository, or a dirty worktree — and the refusal names the way out. The commit is
+              compared once, on the resume that begins the work: the way back from needs attention
+              after that is not compared again, so a new client session that began on the agent's
+              own commit resumes too.
             </>
           ),
           todo: (
@@ -1846,6 +1954,35 @@ export function helpSections(
         {
           quotes: [
             {
+              text: 'This connection is not allowed to manage access. A workspace owner turns that on for one of their own connections on the Agent connections page in the browser; no tool can turn it on.',
+              from: 'server/src/domain/accessManagement.ts',
+            },
+            {
+              text: 'Access in this workspace changed since the preview. Read it again and preview a fresh change; nothing was changed.',
+              from: 'server/src/domain/accessManagement.ts',
+            },
+          ],
+          where: 'Agent · get_access, preview_access_change or apply_access_change',
+          means: (
+            <>
+              Reading your own access needs nothing, but reading a workspace's access and changing
+              it needs a workspace owner's connection that the owner allowed to manage access. Every
+              connection starts with that off. A plan is applied only to the workspace it was
+              previewed against: if anybody changed access in between, it is refused whole.
+            </>
+          ),
+          todo: (
+            <>
+              An owner turns <b>Allow to manage access</b> on for their own connection on{' '}
+              <a href="/app/tokens">Agent connections</a>. For a stale plan, ask the agent to read
+              access again and preview the change once more. See{' '}
+              <a href="/docs#access">Who can read what</a>.
+            </>
+          ),
+        },
+        {
+          quotes: [
+            {
               text: 'This credential is acme / payments-api scoped and cannot access team invitations. Nothing was written. Ask your human to create a separate connection with the required scope.',
               find: 'Nothing was written. Ask your human to create a separate connection with the required scope.',
               from: 'server/src/lib/grants.ts',
@@ -2067,7 +2204,7 @@ export function helpSections(
             <>
               A workspace owner records a baseline from a machine that works — with{' '}
               <code>stma env baseline --team TEAM --project PROJECT</code>, or by promoting a
-              snapshot on <b>Governance</b>. For the variable check, send the names of the variables
+              snapshot on <b>Policy</b>. For the variable check, send the names of the variables
               (never their values); committed templates such as <code>.env.example</code> do not
               count.
             </>
@@ -2287,8 +2424,8 @@ export function helpSections(
               from: 'server/src/routes/dashboard.tsx',
             },
             {
-              text: 'Project limit reached (10 on the free plan). Reuse an existing project name or upgrade the plan.',
-              find: '. Reuse an existing project name or upgrade the plan.',
+              text: 'Project limit reached (10 on free). To connect an existing name-only project, open it in Projects and choose Set Git origin. For an additional project, review your workspace plan.',
+              find: 'To connect an existing name-only project, open it in Projects and choose Set Git origin.',
               from: 'server/src/lib/projects.ts',
             },
           ],

@@ -2,7 +2,7 @@ import { and, desc, eq, gt, isNull, ne, or, sql } from 'drizzle-orm';
 import type { Context, MiddlewareHandler } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { Db } from '../db';
-import { mfaChallenges, users, webSessions } from '../db/schema';
+import { authCodes, mfaChallenges, users, webSessions } from '../db/schema';
 import { isAdminUser } from '../lib/admin';
 import { testAccountAvailable } from '../lib/testAccounts';
 import { liveCodeExpiry } from './codes';
@@ -100,6 +100,8 @@ export async function markSessionMfa(c: Context<AppEnv>, completed: boolean): Pr
  */
 export async function endPendingSignIns(db: Db, userId: string): Promise<void> {
   const now = new Date();
+  await db.update(authCodes).set({ expiresAt: now })
+    .where(and(eq(authCodes.userId, userId), eq(authCodes.purpose, 'login'), gt(authCodes.expiresAt, now)));
   await db
     .update(mfaChallenges)
     .set({ expiresAt: now })

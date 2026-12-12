@@ -1,13 +1,17 @@
+import { uuidParams } from '../lib/uuidParams';
 import { randomUUID } from 'node:crypto';
-import { accountDeleted, membershipUser } from '../lib/securityHooks';
+import { accountDeleted, beforeAccountDeletion, membershipUser } from '../lib/securityHooks';
 import { ACTIVE_AGENT_RUN_STATUSES } from '@bridge/shared';
-import { and, count, countDistinct, desc, eq, gt, inArray, isNull, lt, max, or } from 'drizzle-orm';
+import { and, count, countDistinct, desc, eq, gt, inArray, isNull, lt, max, or, sql } from 'drizzle-orm';
+import { mutateWorkspaceMembership } from '../domain/membershipMutation';
+import { azureRepositories, githubRepositories, repositoryIdentities } from '../domain/formOptions';
 import { Hono } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { Context } from 'hono';
 import type { Db } from '../db';
 import {
   activity,
+  authCodes,
   agentEvents,
   agentInstallations,
   agentRuns,
@@ -15,6 +19,9 @@ import {
   deliveryFlows,
   environmentBaselines,
   invites,
+  membershipChanges,
+  accessChanges,
+  knowledgeReadGrants,
   memberships,
   mfaChallenges,
   policyBundles,
@@ -99,7 +106,7 @@ import {
   loginGate,
   recordLoginFailure,
 } from '../auth/attempts';
- import { emailIsFree, isEmail, normalizeEmail } from '../lib/email';
+ import { addressesIn, emailIsFree, isEmail, normalizeEmail } from '../lib/email';
 import {
   githubForTeam,
   adoForTeam,
@@ -109,6 +116,7 @@ import {
   clickupForTeam,
   integrationFor,
   jiraForTeam,
+  linearForTeam,
   recordClickupCheck,
   removeClickupBinding,
   removeGithubIntegration,
@@ -133,6 +141,7 @@ import {
 } from '../domain/invites';
 import { adoHealth, adoLocator, describeAdoFailure, parseAdoLocator } from '../lib/azureDevops';
 import { checkJiraConnection, describeJiraFailure, normalizeJiraSite } from '../lib/jira';
+import { checkLinearConnection, describeLinearFailure, normalizeLinearTeamKey } from '../lib/linear';
 import { AdoTokenHelp, JiraTokenHelp } from '../ui/TokenHelp';
 import { listOpenIssues } from '../lib/github';
 import {
@@ -427,7 +436,7 @@ const InviteCard = ({
                   id="invite-emails"
                   label="Email addresses"
                   required
-                  help={`Up to ${MAX_INVITE_ADDRESSES}, separated by commas or new lines. Each person gets their own invitation: it works for ${INVITE_TTL_DAYS} days, once, and only for an account with that address.`}
+                  help={`Up to ${MAX_INVITE_ADDRESSES}, separated by commas or new lines; a list copied from your mail app works as it is. Each person gets their own invitation: it works for ${INVITE_TTL_DAYS} days, once, and only for an account with that address.`}
                 >
                   <textarea
                     class="in"
@@ -675,7 +684,7 @@ dashboardRoutes.get('/app', async (c) => {
               <th>Projects</th>
               <th title="Agent runs that are live right now">Working now</th>
               <th title="Assigned or handed-over work nobody has finished">Dispatched open</th>
-              <th title="Open sessions holding a message you have not read">Unread</th>
+              <th title="Open conversations holding a message you have not read">Unread</th>
               <th class="hide-sm">Last snapshot</th>
               <th></th>
             </tr>
@@ -739,7 +748,7 @@ dashboardRoutes.get('/app', async (c) => {
         <p class="dlgsub">
           A workspace is not a subscription. It can be just you and your agents.
           Only the name is needed; optional settings can wait.
-          Members can see each other's shared runs, snapshots and sessions.
+          Members can see each other's shared runs, snapshots and conversations.
         </p>
         <form method="post" action="/app/teams">
           {entry ? <input type="hidden" name="entry" value={entry} /> : null}
@@ -875,6 +884,7 @@ dashboardRoutes.post('/app/teams', async (c) => {
       slug,
       createdBy: user.id,
       inboundToken: randomCode(16),
+      githubHookSecret: randomCode(32),
       webhookUrl: webhookUrl || null,
     })
     .returning();
@@ -1052,6 +1062,7 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
   const github = role === 'owner' ? await githubForTeam(db, team.id) : undefined;
   const ado = role === 'owner' ? await adoForTeam(db, team.id) : undefined;
   const jira = role === 'owner' ? await jiraForTeam(db, team.id) : undefined;
+  const linear = role === 'owner' ? await linearForTeam(db, team.id) : undefined;
   const clickup = role === 'owner' ? await clickupConnectionForTeam(db, team.id) : undefined;
   // A paused connection is not called at all, which includes drawing its List
   // picker: a pause somebody set because the token is misbehaving must not keep
@@ -1064,15 +1075,28 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
     clickup && tab === 'integrations'
       ? await clickupBindingsForTeam(db, team.id, clickup.bindings)
       : [];
+  // The repositories this workspace's projects are bound to, offered on the
+  // GitHub and Azure DevOps forms in the spelling each connection takes.
+  const boundRepositories = role === 'owner' && tab === 'integrations' ? await repositoryIdentities(db, team.id) : [];
+  const githubRepos = githubRepositories(boundRepositories);
+  const adoRepos = azureRepositories(boundRepositories);
 
   const machines = [...devicesByUser.values()].reduce((n, list) => n + list.length, 0);
 
   return c.html(
     <AppLayout
       user={user}
-      // The rail lists Members and Integrations as destinations of their own; they are
-      // tabs of this page, so the tab decides which rail line is lit.
-      active={tab === 'people' ? 'members' : tab === 'integrations' ? 'integrations' : 'team'}
+      // Members, Integrations and General are lines of the person's menu; they are
+      // tabs of this page, so the tab decides which line is lit.
+      active={
+        tab === 'people'
+          ? 'members'
+          : tab === 'integrations'
+            ? 'integrations'
+            : tab === 'settings'
+              ? 'settings'
+              : 'team'
+      }
       title={team.name}
       strip={
         <>
@@ -1112,7 +1136,7 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
         <PageHead
           trail={[{ label: 'All workspaces', href: '/app' }, { label: team.name }]}
           title={team.name}
-          sub="Your workspace for agent connections, shared sessions and projects."
+          sub="Your workspace for agent connections, shared conversations and projects."
           actions={
             <>
               <a class={`btn btn-sm${members.length === 1 ? ' btn-primary' : ''}`} href={connectionsHref(team.slug)}>
@@ -1122,7 +1146,12 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
                 Compare environments
               </a>
               <a class="btn btn-sm" href={`/app/teams/${team.slug}/governance`}>
-                Governance
+                Policy
+              </a>
+              {/* Home holds the overview, the projects and Needs attention
+                  (the rail since 2026-12-05), so this is the way there. */}
+              <a class="btn btn-sm" href={`/app/teams/${team.slug}/attention`}>
+                Needs attention
               </a>
               {/* The invitations live on People, so the action goes there
                   rather than at an anchor this tab no longer has. */}
@@ -1193,21 +1222,21 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
               <div>
                 <div class="card-title">Projects</div>
                 <div class="card-note">
-                  Click one — policy, environment, flow and sessions live on its page.
+                  Click one — policy, environment, flow and conversations live on its page.
                 </div>
               </div>
               <span class="mono muted">{teamProjects.length}</span>
             </div>
             {teamProjects.length === 0 ? (
               <div class="card-pad muted small">
-                No projects yet — they appear when an agent pushes a snapshot or opens a session
+                No projects yet — they appear when an agent pushes a snapshot or opens a conversation
                 with a repo name.
               </div>
             ) : (
               <table class="tbl">
                 <tr>
                   <th>Project</th>
-                  <th>Open sessions</th>
+                  <th>Open conversations</th>
                   <th>Agents (7d)</th>
                   <th>Last snapshot</th>
                 </tr>
@@ -1387,7 +1416,7 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
               <span class="y">✓</span>
               <span>
                 {openSessionCount} open {openSessionCount === 1 ? 'thread' : 'threads'} —{' '}
-                <a href="/app/sessions">sessions</a>
+                <a href="/app/sessions">conversations</a>
               </span>
             </div>
           </div>
@@ -1435,7 +1464,7 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
               </div>
               <div>
                 <div class="card-note">
-                  Optional Slack or Discord incoming-webhook URL. New and resolved sessions ping it
+                  Optional Slack or Discord incoming-webhook URL. New and resolved conversations ping it
                   — message bodies are never sent.
                 </div>
               </div>
@@ -1460,8 +1489,8 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
                   </div>
                   <div class="card-note">
                     POST here from CI or a GitHub webhook (push events) to announce to the team.
-                    For GitHub, also paste the token as the webhook <b>Secret</b> — signed
-                    requests are verified, and a bad signature is rejected.
+                    For GitHub, paste the separate signing secret below into its webhook Secret field.
+                    Regenerating replaces both hook URLs and the signing secret; update every sender afterward.
                   </div>
                 </div>
                 {team.inboundToken ? (
@@ -1472,6 +1501,9 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
                     <div class="cmd inner">
                       <code>{`${env.baseUrl}/api/hooks/github/${team.inboundToken}`}</code>
                     </div>
+                    <div class="small muted">GitHub signing secret</div>
+                    <div class="cmd inner"><code data-github-hook-secret>{team.githubHookSecret ?? team.inboundToken}</code></div>
+                    {!team.githubHookSecret ? <p class="small">This legacy hook shares its URL token and signing secret. Regenerate it, then update GitHub and your CI senders.</p> : null}
                   </>
                 ) : (
                   <p class="m0 small muted">No inbound token yet.</p>
@@ -1528,8 +1560,17 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
                     name="repo"
                     aria-label="GitHub repository, as owner/name"
                     value={github?.repo ?? ''}
-                    placeholder="owner/name"
+                    placeholder={githubRepos.length ? "owner/name, or pick a project's repository" : 'owner/name'}
+                    autocomplete="off"
+                    list={githubRepos.length ? 'github-repos' : undefined}
                   />
+                  {githubRepos.length ? (
+                    <datalist id="github-repos">
+                      {githubRepos.map((repo) => (
+                        <option value={repo}></option>
+                      ))}
+                    </datalist>
+                  ) : null}
                 </label>
                 <label class="ifield">
                   <span>Access token</span>
@@ -1620,7 +1661,16 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
                     aria-label="Azure DevOps repository, as organization/project/repo"
                     value={ado ? `${ado.organization}/${ado.project}/${ado.repo}` : ''}
                     placeholder="organization/project/repo — or paste the repo URL"
+                    autocomplete="off"
+                    list={adoRepos.length ? 'ado-repos' : undefined}
                   />
+                  {adoRepos.length ? (
+                    <datalist id="ado-repos">
+                      {adoRepos.map((repo) => (
+                        <option value={repo}></option>
+                      ))}
+                    </datalist>
+                  ) : null}
                 </label>
                 <label class="ifield">
                   <span>Personal access token</span>
@@ -1726,6 +1776,79 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
                     </button>
                   ) : null}
                   {jira ? (
+                    <button class="btn btn-sm" type="submit" name="action" value="remove">
+                      Disconnect
+                    </button>
+                  ) : null}
+                </div>
+              </form>
+            </div>
+          ) : null}
+
+          {role === 'owner' ? (
+            <div class="card card-pad" style="display:flex;flex-direction:column;gap:12px" id="linear">
+              <div class="integ-head">
+                <span class="integ-mark" aria-hidden="true">LI</span>
+                <div class="integ-title">
+                  <div class="card-title">Linear</div>
+                  {linear ? <span class="pill pill-active">Connected</span> : <span class="pill pill-muted">Not connected</span>}
+                </div>
+              </div>
+              <div>
+                <div class="card-note">
+                  For assigning work from Linear issues: a lead can browse and search open issues on a
+                  project's Assign work form, and STMA reads the issue's title into the brief. It never
+                  writes to Linear. Needs a personal API key from Linear's Settings → Account → Security
+                  &amp; access; it reads what that person can see, so a team key narrows it to one team.
+                </div>
+              </div>
+              {linear ? (
+                <div class="factrow">
+                  <span class="y">✓</span>
+                  <span>
+                    Connected to the <b class="mono">{linear.urlKey}</b> workspace
+                    {linear.teamKey ? <>, team <b class="mono">{linear.teamKey}</b></> : ', every team the key can see'}
+                  </span>
+                </div>
+              ) : null}
+              <form
+                method="post"
+                action={`/app/teams/${team.slug}/integrations/linear`}
+                style="display:flex;flex-direction:column;gap:10px"
+              >
+                <label class="ifield">
+                  <span>API key</span>
+                  <input
+                    class="in"
+                    type="password"
+                    name="token"
+                    autocomplete="off"
+                    aria-label="Linear personal API key"
+                    placeholder={linear ? 'Stored. Type a new key only to replace it' : 'lin_api_…'}
+                  />
+                </label>
+                <label class="ifield">
+                  <span>Team key (optional)</span>
+                  <input
+                    class="in"
+                    type="text"
+                    name="team_key"
+                    aria-label="Linear team key, like ENG"
+                    value={linear?.teamKey ?? ''}
+                    placeholder="ENG"
+                    maxlength={10}
+                  />
+                </label>
+                <div style="display:flex;gap:8px;flex-wrap:wrap">
+                  <button class="btn btn-sm btn-primary" type="submit" name="action" value="save">
+                    {linear ? 'Update connection' : 'Connect Linear'}
+                  </button>
+                  {linear ? (
+                    <button class="btn btn-sm" type="submit" name="action" value="test">
+                      Test access
+                    </button>
+                  ) : null}
+                  {linear ? (
                     <button class="btn btn-sm" type="submit" name="action" value="remove">
                       Disconnect
                     </button>
@@ -1946,7 +2069,7 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
                   method="post"
                   action={`/app/teams/${team.slug}/delete`}
                   class="m0"
-                  data-confirm={`Every project, session, snapshot and the activity trail of ${team.name} is permanently deleted for all members. Personal tokens are not touched. This cannot be undone.`}
+                  data-confirm={`Every project, conversation, snapshot and the activity trail of ${team.name} is permanently deleted for all members. Personal tokens are not touched. This cannot be undone.`}
                   data-confirm-title={`Delete ${team.name}?`}
                   data-confirm-action="Delete workspace"
                 >
@@ -1982,9 +2105,8 @@ dashboardRoutes.post('/app/teams/:slug/leave', async (c) => {
       )}`,
     );
   }
-  await db
-    .delete(memberships)
-    .where(and(eq(memberships.teamId, found.team.id), eq(memberships.userId, user.id)));
+  const mutation = await mutateWorkspaceMembership(db, { teamId: found.team.id, actorId: user.id, targetId: user.id, nextRole: null });
+  if (!mutation.ok) return c.redirect(`/app/teams/${found.team.slug}?tab=settings&error=${encodeURIComponent('The membership changed, or you are the last owner. Refresh and try again.')}`);
   await recordMembershipChange(db, {
     teamId: found.team.id,
     teamSlug: found.team.slug,
@@ -2049,10 +2171,9 @@ dashboardRoutes.post('/app/teams/:slug/members/:userId/role', async (c) => {
       )}`,
     );
   }
-  await db
-    .update(memberships)
-    .set({ role })
-    .where(and(eq(memberships.teamId, found.team.id), eq(memberships.userId, targetId)));
+  const mutation = await mutateWorkspaceMembership(db, { teamId: found.team.id, actorId: user.id, targetId, nextRole: role });
+  if (!mutation.ok) return c.redirect(`${back}&error=${encodeURIComponent('The membership changed, or this would remove the last owner. Refresh and try again.')}`);
+  target.role = mutation.previousRole;
   const self = targetId === user.id;
   await recordMembershipChange(db, {
     teamId: found.team.id,
@@ -2111,9 +2232,9 @@ dashboardRoutes.post('/app/teams/:slug/members/:userId/remove', async (c) => {
     .limit(1);
   const target = targetRows[0];
   if (!target) return c.notFound();
-  await db
-    .delete(memberships)
-    .where(and(eq(memberships.teamId, found.team.id), eq(memberships.userId, targetId)));
+  const mutation = await mutateWorkspaceMembership(db, { teamId: found.team.id, actorId: user.id, targetId, nextRole: null });
+  if (!mutation.ok) return c.redirect(`/app/teams/${found.team.slug}?tab=people&error=${encodeURIComponent('The membership changed, or this would remove the last owner. Refresh and try again.')}`);
+  target.role = mutation.previousRole;
   await recordMembershipChange(db, {
     teamId: found.team.id,
     teamSlug: found.team.slug,
@@ -2284,7 +2405,7 @@ async function integrationRoomFor(
   hosted: boolean,
   teamId: string,
   plan: string | null,
-  provider: 'azure-devops' | 'jira' | 'clickup',
+  provider: 'azure-devops' | 'jira' | 'clickup' | 'linear',
 ): Promise<string | null> {
   const existing = await integrationFor(db, teamId, provider);
   if ((await effectiveLimits(db, { id: teamId, plan }, hosted)).readOnly) return 'Evaluation ended. Existing integrations remain readable; new paid work requires an explicit upgrade.';
@@ -2763,6 +2884,76 @@ dashboardRoutes.post('/app/teams/:slug/integrations/azure-devops', async (c) => 
   );
 });
 
+/**
+ * Linear, same shape as Jira: owner-only, verified at the form, an empty key
+ * keeps the stored one, and the key never renders back. One connection per
+ * workspace, stored under the Linear workspace the key opens.
+ */
+dashboardRoutes.post('/app/teams/:slug/integrations/linear', async (c) => {
+  const user = c.get('user');
+  if (!user) return loginRedirect(c);
+  const db = c.get('db');
+  const env = c.get('env');
+  const found = await teamForMember(db, c.req.param('slug'), user.id);
+  if (!found || found.role !== 'owner') return c.notFound();
+  const body = await c.req.parseBody();
+  const action = typeof body.action === 'string' ? body.action : 'save';
+  const back = (query: string) => c.redirect(`/app/teams/${found.team.slug}?tab=integrations&${query}#linear`);
+  const existing = await linearForTeam(db, found.team.id);
+
+  if (action === 'remove') {
+    await removeIntegration(db, found.team.id, 'linear', undefined, { actorId: user.id, action: 'integration_disconnected' });
+    void track(db, { teamId: found.team.id, userId: user.id, action: 'integration_removed', detail: 'linear' });
+    return back(`ok=${encodeURIComponent('Linear disconnected.')}`);
+  }
+  if (action === 'test') {
+    if (!existing) return back(`error=${encodeURIComponent('Connect Linear first.')}`);
+    const check = await checkLinearConnection(env, existing.token);
+    await saveIntegration(db, {
+      teamId: found.team.id,
+      userId: user.id,
+      provider: 'linear',
+      locator: existing.urlKey,
+      token: existing.token,
+      config: { teamKey: existing.teamKey, lastCheck: { ok: check.ok, at: new Date().toISOString(), ...(check.ok ? {} : { error: check.error }) } },
+    });
+    return check.ok
+      ? back(`ok=${encodeURIComponent(`Linear answered: the key belongs to ${check.value.viewer} in ${check.value.organization}.`)}`)
+      : back(`error=${encodeURIComponent(describeLinearFailure(check.error))}`);
+  }
+
+  const typedTeam = typeof body.team_key === 'string' ? body.team_key : '';
+  const teamKey = normalizeLinearTeamKey(typedTeam);
+  if (typedTeam.trim() && !teamKey) {
+    return back(`error=${encodeURIComponent('A Linear team key is letters and digits, starting with a letter, like ENG.')}`);
+  }
+  const typed = typeof body.token === 'string' ? body.token.trim() : '';
+  const token = typed || existing?.token || '';
+  if (!token) return back(`error=${encodeURIComponent('A Linear API key is required.')}`);
+  const full = await integrationRoomFor(db, env.hosted, found.team.id, found.team.plan, 'linear');
+  if (full) return back(`error=${encodeURIComponent(full)}`);
+  // Verified while the person is still at the form, and the workspace the key
+  // opens is what the connection is stored under, so it cannot be typed wrong.
+  const check = await checkLinearConnection(env, token);
+  if (!check.ok) return back(`error=${encodeURIComponent(`Not saved. ${describeLinearFailure(check.error)}`)}`);
+  if (existing && existing.urlKey !== check.value.urlKey) {
+    await removeIntegration(db, found.team.id, 'linear', existing.urlKey, { actorId: user.id, action: 'integration_disconnected' });
+  }
+  await saveIntegration(db, {
+    teamId: found.team.id,
+    userId: user.id,
+    provider: 'linear',
+    locator: check.value.urlKey,
+    token,
+    config: { teamKey, lastCheck: { ok: true, at: new Date().toISOString() } },
+    audit: { actorId: user.id, action: existing ? 'integration_scope_changed' : 'integration_connected' },
+  });
+  void track(db, { teamId: found.team.id, userId: user.id, action: 'integration_saved', detail: `linear: ${check.value.urlKey}${teamKey ? ` (${teamKey})` : ''}` });
+  return back(
+    `ok=${encodeURIComponent(`Connected to the ${check.value.organization} Linear workspace as ${check.value.viewer}${teamKey ? `, reading the ${teamKey} team` : ''}.`)}`,
+  );
+});
+
 dashboardRoutes.post('/app/teams/:slug/integrations/jira', async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
@@ -2865,7 +3056,7 @@ dashboardRoutes.post('/app/teams/:slug/inbound-token', async (c) => {
   if (!found || found.role !== 'owner') return c.notFound();
   await db
     .update(teams)
-    .set({ inboundToken: randomCode(16) })
+    .set({ inboundToken: randomCode(16), githubHookSecret: randomCode(32) })
     .where(eq(teams.id, found.team.id));
   return c.redirect(`/app/teams/${found.team.slug}?tab=integrations`);
 });
@@ -2974,12 +3165,14 @@ dashboardRoutes.post('/app/teams/:slug/invites/email', async (c) => {
       'Confirm your own email address first: invitations go out in your name. The band at the top of this page takes the code.',
     );
   }
-  const emails = [...new Set(typed.split(/[\s,;]+/).map(normalizeEmail).filter(Boolean))];
-  if (emails.length === 0) return refuse('Enter at least one email address.');
-  if (emails.length > MAX_INVITE_ADDRESSES) {
-    return refuse(`Up to ${MAX_INVITE_ADDRESSES} addresses at a time, and this was ${emails.length}. Nothing was sent.`);
+  // A list copied from a mail app (`Ana <ana@example.com>, ...`) is taken as
+  // it is: the display names are dropped, a word meant as an address is not.
+  const { addresses: emails, notAddresses: bad } = addressesIn(typed);
+  const asked = emails.length + bad.length;
+  if (asked === 0) return refuse('Enter at least one email address.');
+  if (asked > MAX_INVITE_ADDRESSES) {
+    return refuse(`Up to ${MAX_INVITE_ADDRESSES} addresses at a time, and this was ${asked}. Nothing was sent.`);
   }
-  const bad = emails.filter((email) => !isEmail(email));
   if (bad.length) {
     return refuse(
       `Nothing was sent: ${bad.map((email) => `"${email}"`).join(', ')} ${bad.length === 1 ? 'is not an email address' : 'are not email addresses'}.`,
@@ -3081,7 +3274,7 @@ dashboardRoutes.post('/app/teams/:slug/invites/:id/resend', async (c) => {
   return invitesBack(c, slug, { ok: `Sent again. It works for another ${INVITE_TTL_DAYS} days.` });
 });
 
-dashboardRoutes.post('/app/teams/:slug/invites/:id/revoke', async (c) => {
+dashboardRoutes.post('/app/teams/:slug/invites/:id/revoke', uuidParams('id'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const db = c.get('db');
@@ -3294,14 +3487,14 @@ dashboardRoutes.get('/join/:code', async (c) => {
           {row.invite.role === 'owner' ? (
             <>
               an <b style="color:var(--ink)">owner</b>. As well as seeing the workspace's agent map,
-              work and sessions and connecting your own agents, you will be able to publish the
+              work and conversations and connecting your own agents, you will be able to publish the
               rules every agent in it is given, connect providers, change the plan and remove
               people.
             </>
           ) : (
             <>
               a <b style="color:var(--ink)">member</b>. You'll see the workspace's agent map, work
-              and sessions, and connect your own agents to it.
+              and conversations, and connect your own agents to it.
             </>
           )}
         </p>
@@ -4604,8 +4797,25 @@ dashboardRoutes.post('/app/account/delete', async (c) => {
   // debug_sessions.opened_by and teams/projects/invites.created_by reference
   // users without a cascade, and snapshots would be cascade-deleted. Scrubbing
   // keeps every authored row and page join intact.
-  await db.transaction(async (tx) => {
+  const deletionBlockers = await db.transaction(async (tx) => {
+    // Match the composition's organization -> workspace order. The account
+    // lock must remain compatible with FK key-share locks taken by invitations.
+    await beforeAccountDeletion(tx as unknown as Db, user.id);
+    await tx.execute(sql`select ${users.id} from ${users} where ${users.id}=${user.id} for no key update`);
+    await tx.execute(sql`select ${teams.id} from ${teams} where ${teams.id} in
+      (select ${memberships.teamId} from ${memberships} where ${memberships.userId}=${user.id}) order by ${teams.id} for update`);
+    await tx.execute(sql`select ${agentInstallations.id} from ${agentInstallations} where ${agentInstallations.userId}=${user.id} order by ${agentInstallations.id} for update`);
+    const currentTeams = await tx.select({ teamId: memberships.teamId, teamSlug: teams.slug, role: memberships.role, name: teams.name })
+      .from(memberships).innerJoin(teams, eq(memberships.teamId, teams.id)).where(eq(memberships.userId, user.id));
+    const blockers: string[] = [];
+    for (const current of currentTeams) if (current.role === 'owner' && (await ownerCount(tx as unknown as Db, current.teamId)) <= 1) blockers.push(current.name);
+    const [running] = await tx.select({ n: count() }).from(agentRuns).innerJoin(agentInstallations, eq(agentRuns.installationId, agentInstallations.id))
+      .where(and(eq(agentInstallations.userId, user.id), inArray(agentRuns.status, [...ACTIVE_AGENT_RUN_STATUSES])));
+    if (running?.n) blockers.push('active agent runs');
+    if (blockers.length) return blockers;
+    affectedTeams.splice(0, affectedTeams.length, ...currentTeams);
     await tx.delete(webSessions).where(eq(webSessions.userId, user.id));
+    await tx.delete(authCodes).where(eq(authCodes.userId, user.id));
     // The sealed authenticator secret and the recovery-code digests go with
     // the account: a scrubbed row keeps nothing that could sign anybody in.
     await tx.delete(userAuthenticators).where(eq(userAuthenticators.userId, user.id));
@@ -4616,6 +4826,10 @@ dashboardRoutes.post('/app/account/delete', async (c) => {
       .set({ revokedAt: new Date() })
       .where(and(eq(tokens.userId, user.id), isNull(tokens.revokedAt)));
     await tx.delete(readState).where(eq(readState.userId, user.id));
+    await tx.update(membershipChanges).set({ subjectLabel: null, detail: null }).where(eq(membershipChanges.subjectId, user.id));
+    await tx.update(membershipChanges).set({ actorLabel: null }).where(eq(membershipChanges.actorId, user.id));
+    await tx.update(accessChanges).set({ actorLabel: null }).where(eq(accessChanges.actorId, user.id));
+    await tx.delete(knowledgeReadGrants).where(eq(knowledgeReadGrants.userId, user.id));
     await tx.delete(memberships).where(eq(memberships.userId, user.id));
     const myInstallIds = tx
       .select({ id: agentInstallations.id })
@@ -4639,10 +4853,13 @@ dashboardRoutes.post('/app/account/delete', async (c) => {
         displayName: null,
         email: null,
         avatarUrl: null,
+        lastSignedInAt: null,
       })
       .where(eq(users.id, user.id));
     await accountDeleted(tx as unknown as Db, user.id);
+    return [] as string[];
   });
+  if (deletionBlockers.length) return back(`Account state changed. Resolve ownership or active runs first: ${deletionBlockers.join(', ')}.`);
   // Every workspace above just lost a member, and until now that left no trace
   // anywhere: no feed row (nobody in those workspaces did anything), no audit.
   // The subject is deliberately **unnamed** — `users.username` was scrubbed

@@ -35,7 +35,7 @@ import { membershipUser } from '../lib/securityHooks';
 import { publishChange } from '../lib/stream';
 import { track } from '../lib/track';
 import { memberByUsername, projectForTeam } from './access';
-import { hasContractAuthority, isOwnDraft, workAccess } from './workAccess';
+import { hasContractAuthority, isOwnDraft, mayReadyOwnDraft, workAccess } from './workAccess';
 import {
   EXTERNALLY_OWNED_FIELDS,
   assertLocallyOwned,
@@ -1058,11 +1058,12 @@ async function transitionWork(
     });
   }
   if (to === 'ready' || to === 'draft' || to === 'cancelled') {
-    if (!hasContractAuthority(principal, access, work)) {
+    const delegatedReady = to === 'ready' && from === 'draft' && await mayReadyOwnDraft(tx, principal, access, work);
+    if (!hasContractAuthority(principal, access, work) && !delegatedReady) {
       throw refuse(
         'FORBIDDEN',
         principal.kind === 'agent'
-          ? `An agent cannot move work to ${to}; the work's owner, its acceptor or a workspace owner does that.`
+          ? `An agent may move only its own draft to ready through a standard personal or team connection of a current workspace owner with project-planning authority; other lifecycle changes require the work's owner, its acceptor or a workspace owner.`
           : `Only the work's owner, its acceptor or a workspace owner may move it to ${to}.`,
       );
     }

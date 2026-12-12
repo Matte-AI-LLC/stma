@@ -247,6 +247,7 @@ it('announces an assignment from a work item with its run and its delivery, and 
   const plain = renderNews([{ ...base, resume: { reclaim } }], 0, undefined, { runId })!;
   expect(plain).toBe(renderNews([{ ...base, resume: { reclaim } }], 0)!);
   expect(plain).toContain('"complete" when the work is done');
+  expect(plain).toContain('the branch this checkout is already on');
   expect(plain).not.toContain('submit_work');
 
   const work = { id: workId, key: 'WORK-3', specRevision: 2 };
@@ -259,10 +260,16 @@ it('announces an assignment from a work item with its run and its delivery, and 
   // Every field submit_work refuses without, and the complete is update_handoff
   // by name: "the same call" read as submit_work with "complete".
   expect(text).toContain('request_id (a new uuid, reused on a retry), expected_version (the version get_work answers)');
-  expect(text).toContain(`then update_handoff {"session_id":"${base.sessionId}","action":"complete"}`);
+  const complete = `Then update_handoff {"session_id":"${base.sessionId}","action":"complete"}`;
+  expect(text).toContain(complete);
+  expect(text.indexOf(complete)).toBeGreaterThan(text.indexOf('submit_work'));
   expect(text).not.toContain('then the same call with "complete"');
   expect(text).not.toContain('"complete" when the work is done');
   expect(text).not.toContain('unless native tracking already owns a run');
+  expect(text).toContain('For run_mode read_only, keep the work read-only and omit run_id.');
+  expect(text).toContain('For run_mode unavailable, report needs_attention before editing.');
+  expect(text).toContain('Before choosing a checkout, read the pinned contract and criteria');
+  expect(text).not.toContain('the branch this checkout is already on');
   // With no run in the session there is no run id to send.
   expect(renderNews([{ ...base, resume: { reclaim, work } }], 0)!).toContain(`update_handoff {"session_id":"${base.sessionId}","action":"accept"}.`);
   // Taken already, it still says how it ends.

@@ -21,6 +21,9 @@ import {
 } from '../db/schema';
 import { projectForTeam, teamForUser } from '../domain/access';
 import { assignableAgents } from '../domain/assignments';
+import { dependencyChoices, linkChoices, providerSubjects, suggestedHandoffLinks, workLabels } from '../domain/formOptions';
+import { isCanonicalUuid } from '../lib/ids';
+import { readHarnessView } from '../domain/harnessView';
 import { TERMINAL_CONNECT_CAPABILITY } from '../domain/enrollments';
 import { createWork, updateWork } from '../domain/work';
 import { OPEN_HANDOFF_STATES } from '../domain/workAccess';
@@ -28,6 +31,7 @@ import { recordDecision } from '../domain/workAcceptance';
 import { NO_EVIDENCE, evidenceState, readEvidence, type WorkEvidenceState } from '../domain/workEvidence';
 import { blockingState, type WorkBlockingState } from '../domain/workGraph';
 import { getWork, listWork } from '../domain/workRead';
+import { knowledgeReadableBy } from '../domain/knowledgeAccess';
 import { loadRevision } from '../domain/workRevisions';
 import { humanPrincipal, type WorkRefusalError } from '../domain/workTypes';
 import { timeAgo } from '../lib/format';
@@ -62,6 +66,7 @@ import {
   type Member,
   type Refused,
   type RowExtras,
+  type WorkFormOptions,
 } from '../ui/WorkPages';
 import { dispatchedLedger } from './sessions';
 import { runHref } from './runs';
@@ -519,7 +524,14 @@ async function renderNew(c: Context<AppEnv>, f: Scope, refused?: Refused) {
   const db = c.get('db');
   await ensureRail(db, f.user, f.team.slug, f.project.slug);
   return c.html(
-    <NewWorkPage user={f.user} team={f.team} project={f.project} members={await membersOf(db, f.team.id)} refused={refused} />,
+    <NewWorkPage
+      user={f.user}
+      team={f.team}
+      project={f.project}
+      members={await membersOf(db, f.team.id)}
+      options={{ subjects: await providerSubjects(db, f.project.id), labels: await workLabels(db, f.project.id) }}
+      refused={refused}
+    />,
     refused ? statusOf(refused.code) : 200,
   );
 }
@@ -694,7 +706,7 @@ const offerPhrase = (o: { kind: string; state: string; target: string | null; ta
 };
 
 /** The links of one work, each with what its target says about itself now. */
-async function executionRows(db: Db, teamSlug: string, links: Rec[]): Promise<ExecutionRow[]> {
+async function executionRows(db: Db, teamSlug: string, links: Rec[], readerId: string): Promise<ExecutionRow[]> {
   const live = links.filter((link) => !link.superseded_at).slice(0, 20);
   const old = links.filter((link) => link.superseded_at).slice(0, 5);
   const chosen = [...live, ...old];
@@ -742,7 +754,7 @@ async function executionRows(db: Db, teamSlug: string, links: Rec[]): Promise<Ex
     ? await db
         .select({ id: knowledgeItems.id, key: knowledgeItems.stableKey })
         .from(knowledgeItems)
-        .where(inArray(knowledgeItems.id, knowledgeIds))
+        .where(and(inArray(knowledgeItems.id, knowledgeIds), knowledgeReadableBy(readerId)))
     : [];
 
   return chosen.map((link): ExecutionRow => {
@@ -769,7 +781,8 @@ async function executionRows(db: Db, teamSlug: string, links: Rec[]): Promise<Ex
     }
     if (link.kind === 'knowledge') {
       const item = knowledge.find((row) => row.id === link.target_id);
-      return { ...base, title: item ? `Knowledge: ${item.key}` : 'A Knowledge item that no longer exists', lines: [], href: null };
+      // A record restricted from this reader reads like one that is gone.
+      return { ...base, title: item ? `Knowledge: ${item.key}` : 'A Knowledge record that no longer exists or that you cannot open', lines: [], href: null };
     }
     const offer = offers.find((row) => row.id === link.target_id);
     if (!offer) return { ...base, title: 'A handoff that no longer exists', lines: [], href: null };
@@ -820,11 +833,42 @@ async function renderDetail(
   }
 
   await ensureRail(db, f.user, f.team.slug, f.project.slug);
-  const execution = await executionRows(db, f.team.slug, links);
+  const execution = await executionRows(db, f.team.slug, links, f.user.id);
   const managedExecution = await workExecutions(db, f.user.id, {
     teamId: f.team.id, projectId: f.project.id, workId: detail.id,
   }, c.req.query('execution'));
   const members = await membersOf(db, f.team.id);
+  // Start here, each criterion's next step and the handoff view: reads made
+  // with this person's access, and never an agent's read of its package
+  // (domain/harnessView.ts says why that matters to a pilot's figures).
+  const harness = revision
+    ? await readHarnessView(db, {
+        viewer: { userId: f.user.id, username: f.user.username, workspaceOwner: f.role === 'owner' },
+        team: { id: f.team.id, slug: f.team.slug },
+        project: { id: f.project.id, slug: f.project.slug, name: f.project.name },
+        work: detail,
+        evidence: evidence as Rec,
+        revision,
+      })
+    : undefined;
+  // What the forms offer instead of a typed value, each list read only when
+  // its form is drawn for this viewer (domain/formOptions.ts).
+  const wantedHandoff = c.req.query('handoff');
+  const formOptions: WorkFormOptions = {
+    subjects: await providerSubjects(db, f.project.id),
+    labels: await workLabels(db, f.project.id),
+    ...(isAuthority && actions.includes('add_dependency')
+      ? { dependencies: await dependencyChoices(db, { projectId: f.project.id, workId: detail.id as string }) }
+      : {}),
+    ...(actions.includes('link')
+      ? {
+          linkable: await linkChoices(db, { teamId: f.team.id, projectId: f.project.id, workId: detail.id as string, readerId: f.user.id }),
+          suggestedHandoffs: await suggestedHandoffLinks(db, f.team.id, f.project.id, {
+            workId: detail.id as string, handoffId: isCanonicalUuid(wantedHandoff) ? wantedHandoff : undefined,
+          }),
+        }
+      : {}),
+  };
   const page = (refused: Refused | undefined) => (
     <WorkDetailPage
       user={f.user}
@@ -846,8 +890,10 @@ async function renderDetail(
       members={members}
       agents={agents}
       isAuthority={isAuthority}
+      options={formOptions}
       scopePaths={(revision?.scope.paths ?? []).join('\n')}
       independent={revision?.acceptancePolicy.require_independent_acceptor === true}
+      harness={harness}
       refused={refused}
       ok={options.ok}
     />
@@ -914,7 +960,10 @@ function okWord(operation: string, formId: string, payload: Rec, result: Rec, as
       return 'blocker_set';
     case 'resolve_blocker':
       return 'blocker_resolved';
+    case 'link':
+      return 'linked';
     case 'assign':
+      if (result.brief_redacted === true) return 'assigned_redacted';
       return result.hook_will_announce ? 'assigned' : assigned.ownHook ? 'assigned_own_hook' : 'assigned_quiet';
     case 'reconcile_external':
       return externalWord(String(payload.action), String(result.external?.outcome ?? ''), result.state_moved?.from === 'in_review');

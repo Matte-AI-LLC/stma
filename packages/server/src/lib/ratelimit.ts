@@ -96,6 +96,22 @@ export function fromAnthropic(c: Context<AppEnv>): boolean {
 }
 
 /**
+ * Where Cursor's hosted connector backend, which Grok Bot connects through,
+ * reaches STMA from (`gitEgressProxy` in cursor.com/docs/ips.json; Grok Bot's
+ * MCP support page names that file as the source of its outbound requests).
+ * Measured on production on 2026-12-03, the first time Grok Bot connected:
+ * registration and MCP calls from 52.44.113.131, the token exchange from
+ * 3.209.66.12. Every Grok Bot user arrives from these three addresses, the
+ * same shape as Anthropic's block.
+ */
+export const CURSOR_CONNECTOR_EGRESS = ['3.209.66.12/32', '52.44.113.131/32', '184.73.225.134/32'] as const;
+
+/** Whether this request comes from a hosted connector that every one of its users shares. */
+export function fromHostedConnector(c: Context<AppEnv>): boolean {
+  return fromAnthropic(c) || isTrustedAddress(clientIp(c), trustedProxies(CURSOR_CONNECTOR_EGRESS)!);
+}
+
+/**
  * Fixed-window in-memory rate limiter. Good enough for a single instance;
  * swap for a shared store when scaling horizontally. `max` may depend on the
  * request, for a caller that speaks for many people from one address.

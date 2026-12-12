@@ -6,10 +6,10 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { installWorkerHookRuntime, superviseWorker, workerAssignmentPrompt, workerSettings, type WorkerRequest } from '../../cli/src/worker';
+import { installWorkerHookRuntime, refreshingWorkerRequest, superviseWorker, workerAssignmentPrompt, workerSettings, type WorkerRequest } from '../../cli/src/worker';
 import { launchWorkerRuntime, parseWorkerRuntimeLine, verifyWorkerApiAuth, workerChildEnvironment, workerRuntimeArguments, type RuntimeLaunch, type RuntimeObservation } from '../../cli/src/workerRuntime';
 import { acquireWorkerLock, canonicalCheckout, checkoutFingerprint, readWorkerJson, signalWorker, writeWorkerJson, type WorkerConfig, type WorkerJournal } from '../../cli/src/workerState';
-import { acquireWorkerHookLock, workerFileClaims, workerStartRequest } from '../../cli/src/workerHook';
+import { acquireWorkerHookLock, workerAttemptRequest, WorkerRequestError, workerFileClaims, workerStartRequest } from '../../cli/src/workerHook';
 
 const directories: string[] = [];
 const temporary = () => { const directory = mkdtempSync(path.join(os.tmpdir(), 'stma-worker-')); directories.push(directory); return directory; };
@@ -271,6 +271,86 @@ describe('durable worker checkout ownership', () => {
     expect(launches).toBe(0);
     expect(fixture.events).toEqual([]);
     expect(readWorkerJson<WorkerJournal>(path.join(fixture.directory, 'journal.json'))?.phase).toBe('idle');
+  });
+  // Found on the Mac on 2026-12-01: any failed claim (a server restarting, a 429, a timeout)
+  // quarantined the checkout for good, although no attempt or process existed.
+  it('polls again after a failed claim instead of quarantining a checkout that started nothing', async () => {
+    const fixture = setup();
+    const failures: unknown[] = [new TypeError('fetch failed'), new WorkerRequestError(503), new WorkerRequestError(429)];
+    let claims = 0; let launches = 0;
+    const delays: number[] = []; const lines: string[] = []; const reasons: (string | undefined)[] = [];
+    const request: WorkerRequest = async <T>(endpoint: string): Promise<T> => {
+      expect(endpoint).toBe('/api/agent/worker/claim');
+      claims++;
+      const failure = failures.shift();
+      if (failure) throw failure;
+      return { job: null } as T;
+    };
+    await superviseWorker(fixture.config, fixture.directory, {
+      request, apiKey: 'synthetic-provider-unused', pollMs: 5_000, random: () => 0.5, log: (line) => lines.push(line),
+      wait: async (ms) => {
+        delays.push(ms);
+        reasons.push(readWorkerJson<WorkerJournal>(path.join(fixture.directory, 'journal.json'))?.reason);
+        if (delays.length === 5) signalWorker(fixture.directory, 'stop');
+      },
+      launch: () => { launches++; throw new Error('must not launch'); },
+    });
+    expect(claims).toBe(5);
+    // Failures back off on their own count; the first answered poll starts the empty-queue backoff afresh.
+    expect(delays).toEqual([5_250, 10_250, 20_250, 5_250, 10_250]);
+    expect(reasons).toEqual(['claim_unavailable', 'claim_unavailable', 'claim_unavailable', undefined, undefined]);
+    expect(lines).toEqual(['Claim request failed (no answer). No execution started; polling again with backoff.', 'Claim requests are answered again; polling resumed.']);
+    expect(launches).toBe(0);
+    expect(fixture.events).toEqual([]);
+    expect(readWorkerJson<WorkerJournal>(path.join(fixture.directory, 'journal.json'))?.phase).toBe('idle');
+    expect(existsSync(path.join(fixture.directory, 'owner.lock'))).toBe(false);
+  });
+  it('stops on a refused claim with the checkout usable, so the same checkout starts and claims again', async () => {
+    for (const [status, message] of [[401, /no longer accepts this worker's connection \(HTTP 401\)/], [403, /refused this worker's claim \(HTTP 403\)/], [409, /refused this worker's claim \(HTTP 409\)/]] as const) {
+      const fixture = setup(); let launches = 0; let waits = 0;
+      const refuse: WorkerRequest = async <T>(): Promise<T> => { throw new WorkerRequestError(status); };
+      await expect(superviseWorker(fixture.config, fixture.directory, { request: refuse, apiKey: 'synthetic-provider-unused', log: () => {},
+        wait: async () => { waits++; }, launch: () => { launches++; throw new Error('must not launch'); } })).rejects.toThrow(message);
+      expect(readWorkerJson<WorkerJournal>(path.join(fixture.directory, 'journal.json'))).toMatchObject({ phase: 'idle', reason: 'claim_refused' });
+      expect(existsSync(path.join(fixture.directory, 'owner.lock'))).toBe(false);
+      expect(waits).toBe(0); expect(launches).toBe(0);
+      let claims = 0;
+      await superviseWorker(fixture.config, fixture.directory, { request: async <T>(): Promise<T> => { claims++; return { job: null } as T; }, apiKey: 'synthetic-provider-unused',
+        wait: async () => { signalWorker(fixture.directory, 'stop'); } });
+      expect(claims).toBe(1);
+    }
+  });
+  it('resumes a journal left in claiming, which carries no attempt, and still refuses a quarantined one', async () => {
+    const fixture = setup(); let claims = 0;
+    const dependencies = { request: (async <T>(): Promise<T> => { claims++; return { job: null } as T; }) as WorkerRequest, apiKey: 'synthetic-provider-unused',
+      wait: async () => { signalWorker(fixture.directory, 'stop'); } };
+    writeWorkerJson(path.join(fixture.directory, 'journal.json'), { schema: 1, workerId: randomUUID(), phase: 'claiming', updatedAt: new Date().toISOString() });
+    await superviseWorker(fixture.config, fixture.directory, dependencies);
+    expect(claims).toBe(1);
+    writeWorkerJson(path.join(fixture.directory, 'journal.json'), { schema: 1, workerId: randomUUID(), phase: 'quarantined', updatedAt: new Date().toISOString(), reason: 'spawn_or_event_unknown' });
+    await expect(superviseWorker(fixture.config, fixture.directory, dependencies)).rejects.toThrow(/quarantined/);
+    expect(claims).toBe(1);
+  });
+  it('sends a request refused with 401 once more with a freshly resolved credential, and nothing else', async () => {
+    const sent: string[] = [];
+    const send = (async <T>(credential: { server: string; token: string }, endpoint: string): Promise<T> => {
+      sent.push(`${credential.token} ${endpoint}`);
+      if (credential.token === 'stale') throw new WorkerRequestError(401);
+      if (endpoint === '/busy') throw new WorkerRequestError(503);
+      return { ok: true } as T;
+    }) as typeof workerAttemptRequest;
+    const server = 'https://stma.example';
+    let resolves = 0;
+    const request = refreshingWorkerRequest({ server, token: 'stale' }, async () => { resolves++; return { server, token: 'fresh' }; }, send);
+    await expect(request('/claim')).resolves.toEqual({ ok: true });
+    await expect(request('/claim')).resolves.toEqual({ ok: true });
+    expect(sent).toEqual(['stale /claim', 'fresh /claim', 'fresh /claim']);
+    await expect(request('/busy')).rejects.toMatchObject({ status: 503 });
+    expect(resolves).toBe(1);
+    // A revoked static credential resolves to itself, and a failed refresh keeps the original refusal.
+    await expect(refreshingWorkerRequest({ server, token: 'stale' }, async () => ({ server, token: 'stale' }), send)('/claim')).rejects.toMatchObject({ status: 401 });
+    await expect(refreshingWorkerRequest({ server, token: 'stale' }, async () => { throw new Error('refresh grant revoked'); }, send)('/claim')).rejects.toMatchObject({ status: 401 });
+    await expect(refreshingWorkerRequest({ server, token: 'stale' }, async () => ({ server: 'https://elsewhere.example', token: 'fresh' }), send)('/claim')).rejects.toThrow(/server changed/);
   });
   it('drives the entire foreground supervisor through a real fake auth process and real coding child, never a provider', async () => {
     const fixture = setup(); const program = path.join(fixture.directory, 'fake-provider.cjs');

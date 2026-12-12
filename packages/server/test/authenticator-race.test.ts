@@ -25,11 +25,17 @@ vi.mock('../src/auth/secondFactor', async (original) => {
 
 let srv: StartedServer;
 let dir: string;
+let refusedUserId: string | undefined;
 
 beforeAll(async () => {
   dir = mkdtempSync(path.join(tmpdir(), 'stma-authenticator-race-'));
   srv = await startServer(
     loadEnv({ port: 0, host: '127.0.0.1', nodeEnv: 'test', databaseUrl: undefined, pgliteDir: dir, devMode: true, twoFactor: false }),
+    { lifecycle: {
+      async authorize(_db, principal, operation) {
+        return operation === 'browser' && principal.userId === refusedUserId ? 'Browser sign-in refused.' : null;
+      },
+    } },
   );
 }, 120_000);
 
@@ -49,6 +55,9 @@ const devLogin = (username: string) =>
 it('takes back a session written after an authenticator was turned on, and asks for the code', async () => {
   expect((await devLogin('race-user')).status).toBe(302);
   const [account] = await srv.db.select().from(users).where(eq(users.username, 'race-user'));
+  expect(account!.lastSignedInAt).toBeInstanceOf(Date);
+  const previousSignIn = new Date('2000-01-01T00:00:00Z');
+  await srv.db.update(users).set({ lastSignedInAt: previousSignIn }).where(eq(users.id, account!.id));
   const sessionsBefore = (await srv.db.select().from(webSessions).where(eq(webSessions.userId, account!.id))).length;
   expect(sessionsBefore).toBe(1);
 
@@ -65,6 +74,8 @@ it('takes back a session written after an authenticator was turned on, and asks 
 
   const sessionsAfter = await srv.db.select().from(webSessions).where(eq(webSessions.userId, account!.id));
   expect(sessionsAfter).toHaveLength(sessionsBefore);
+  const [after] = await srv.db.select().from(users).where(eq(users.id, account!.id));
+  expect(after!.lastSignedInAt).toEqual(previousSignIn);
   const challenges = await srv.db.select().from(mfaChallenges).where(eq(mfaChallenges.userId, account!.id));
   expect(challenges).toHaveLength(1);
   expect(challenges[0]!.method).toBe('dev');
@@ -75,6 +86,22 @@ it('writes the session as before when both reads agree there is none', async () 
   const res = await devLogin('race-plain');
   expect(res.headers.get('location')).toBe('/app');
   const [account] = await srv.db.select().from(users).where(eq(users.username, 'race-plain'));
+  expect(account!.lastSignedInAt).toBeInstanceOf(Date);
   expect(await srv.db.select().from(webSessions).where(eq(webSessions.userId, account!.id))).toHaveLength(1);
   expect(await srv.db.select().from(mfaChallenges).where(eq(mfaChallenges.userId, account!.id))).toHaveLength(0);
+});
+
+it('keeps sign-in history empty when browser authorization refuses the new session', async () => {
+  const [account] = await srv.db.insert(users).values({ username: 'race-refused' }).returning();
+  refusedUserId = account!.id;
+  try {
+    const attempted = await devLogin(account!.username);
+    const cookie = attempted.headers.getSetCookie().find((line) => line.startsWith('sid='))?.split(';')[0];
+    expect(cookie).toBeTruthy();
+    expect((await fetch(`${srv.url}/app`, { headers: { cookie: cookie! } })).status).toBe(403);
+    const [after] = await srv.db.select().from(users).where(eq(users.id, account!.id));
+    expect(after!.lastSignedInAt).toBeNull();
+  } finally {
+    refusedUserId = undefined;
+  }
 });

@@ -7,6 +7,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   agentInstallations,
   agentRuns,
+  messages,
+  memberships,
   projects,
   rateCounters,
   teams,
@@ -16,22 +18,26 @@ import {
   workContextReads,
   workDeliveries,
   workEvidence,
+  workEvents,
   workItems,
   workLinks,
   workProjectCounters,
   workRevisions,
 } from '../src/db/schema';
 import { loadEnv, type Env } from '../src/env';
+import type { Db } from '../src/db';
 import { startServer, type StartedServer } from '../src/server';
 import { isTokenScope, type AgentGrant } from '../src/lib/grants';
 import { WORK_ERROR_STATUS, WORK_LIMITS } from '@bridge/shared';
 import { proposeKnowledge, publishKnowledge } from '../src/domain/knowledge';
 import { WORK_HOSTED_MAX_ITEMS_PER_PROJECT, createWork, updateWork } from '../src/domain/work';
-import { WORK_HOSTED_MAX_DELIVERIES, WORK_HOSTED_MAX_EVIDENCE_PER_DELIVERY } from '../src/domain/workEvidence';
+import { recordDecision } from '../src/domain/workAcceptance';
+import { readEvidence, WORK_HOSTED_MAX_DELIVERIES, WORK_HOSTED_MAX_EVIDENCE_PER_DELIVERY } from '../src/domain/workEvidence';
 import { getWorkContext } from '../src/domain/workContext';
 import { agentPrincipal, humanPrincipal, type WorkPrincipal, type WorkResult } from '../src/domain/workTypes';
 import { TOOL_PARAMS } from '../src/routes/mcp';
 import { WORK_TOOL_PARAMS } from '../src/mcp/work';
+import { setSecurityPrincipal, withSecurityHooks } from '../src/lib/securityHooks';
 
 /**
  * Native Work's agent doors (W05): the eight MCP tools and their REST twins.
@@ -275,6 +281,196 @@ beforeAll(async () => {
 afterAll(async () => {
   await srv?.close();
   rmSync(dataDir, { recursive: true, force: true });
+});
+
+describe('owner delegated project planning', () => {
+  const input = () => ({
+    request_id: randomUUID(),
+    team: 'work-doors',
+    project: 'alpha',
+    contract: { title: 'Plan a backend correction', goal: 'Correct the backend behavior described in the project scope.', artifact_kind: 'code' },
+    criteria: [{ text: 'The backend regression passes.' }],
+    owner: 'bob',
+    acceptor: 'lead',
+  });
+  const readyCommand = (workId: string) => ({
+    request_id: randomUUID(), work_id: workId, expected_version: '1',
+    operation: 'transition', payload: { to: 'ready' },
+  });
+
+  it('files a teammate-owned task, makes its own draft ready, replays once and assigns without starting execution', async () => {
+    const agent = agents.team!;
+    const created = await call('create_work', input(), agent.token);
+    expect(created.isError, created.text).toBe(false);
+    expect(created.data.next_actions).toContain('transition:ready');
+    const read = await call('get_work', { work_id: created.data.work_id }, agent.token);
+    expect(read.data).toMatchObject({ owner: 'bob', acceptor: 'lead', state: 'draft' });
+    expect(read.data.next_actions).toContain('transition:ready');
+    const command = readyCommand(created.data.work_id);
+    const ready = await call('update_work', command, agent.token);
+    expect(ready.isError, ready.text).toBe(false);
+    expect(ready.data).toMatchObject({ state: 'ready', version: '2', spec_revision: 1, replayed: false });
+    expect(ready.data.next_actions).toContain('assign');
+    expect(ready.data.next_actions).not.toContain('patch');
+    const replay = await call('update_work', command, agent.token);
+    expect(replay.data).toMatchObject({ state: 'ready', version: '2', replayed: true });
+    const events = await srv.db.select().from(workEvents).where(eq(workEvents.workId, created.data.work_id));
+    expect(events.filter((event) => event.type === 'work_state_changed')).toHaveLength(1);
+    expect(events.find((event) => event.type === 'work_state_changed')).toMatchObject({
+      actorKind: 'agent', actorId: agent.installationId, actorUserId: agent.principal.userId,
+    });
+    const assigned = await call('update_work', {
+      request_id: randomUUID(), work_id: created.data.work_id, expected_version: '2',
+      operation: 'assign', payload: { to_agent: 'Codex Alpha', expected_spec_revision: 1 },
+    }, agent.token);
+    expect(assigned.isError, assigned.text).toBe(false);
+    expect(assigned.data).toMatchObject({ execution_requested: false, assigned_to: { agent: 'Codex Alpha', owner: 'lead' } });
+    const links = await srv.db.select().from(workLinks).where(eq(workLinks.workId, created.data.work_id));
+    expect(links.filter((link) => link.kind === 'assignment')).toHaveLength(1);
+    expect(links.filter((link) => link.kind === 'run')).toHaveLength(0);
+  });
+
+  it('supports an owner personal connection without granting later contract, lifecycle or acceptance authority', async () => {
+    const agent = await connectAgent('Codex Planner Personal', 'planner-personal', 'personal');
+    const created = await call('create_work', input(), agent.token);
+    expect(created.isError, created.text).toBe(false);
+    const ready = await call('update_work', readyCommand(created.data.work_id), agent.token);
+    expect(ready.data).toMatchObject({ state: 'ready', version: '2' });
+    for (const change of [
+      { operation: 'patch', payload: { owner: 'lead' } },
+      { operation: 'transition', payload: { to: 'draft' } },
+      { operation: 'transition', payload: { to: 'cancelled', reason: 'An agent is not a human approver.' } },
+    ]) {
+      const denied = await call('update_work', {
+        request_id: randomUUID(), work_id: created.data.work_id, expected_version: '2', ...change,
+      }, agent.token);
+      expect(denied.data.error.code).toBe('FORBIDDEN');
+    }
+    const decision = await recordDecision(srv.db, agent.principal, created.data.work_id, {});
+    expect(decision).toMatchObject({ error: { code: 'FORBIDDEN' } });
+    expect((await srv.db.select().from(workItems).where(eq(workItems.id, created.data.work_id)))[0]).toMatchObject({ state: 'ready', version: 2n });
+  });
+
+  it('does not give project credentials or another installation the owner planning capability', async () => {
+    const created = await call('create_work', input(), agents.alpha!.token);
+    expect(created.isError, created.text).toBe(false);
+    expect(created.data.next_actions).not.toContain('transition:ready');
+    for (const agent of [agents.alpha!, agents.team!]) {
+      const denied = await call('update_work', readyCommand(created.data.work_id), agent.token);
+      expect(denied.data.error.code).toBe('FORBIDDEN');
+    }
+    expect((await srv.db.select().from(workItems).where(eq(workItems.id, created.data.work_id)))[0]).toMatchObject({ state: 'draft', version: 1n });
+  });
+
+  it('rechecks current owner membership after the draft was created', async () => {
+    const agent = agents.team!;
+    const created = await call('create_work', input(), agent.token);
+    await srv.db.update(memberships).set({ role: 'member' }).where(and(eq(memberships.teamId, teamId), eq(memberships.userId, agent.principal.userId)));
+    try {
+      const read = await call('get_work', { work_id: created.data.work_id }, agent.token);
+      expect(read.data.next_actions).not.toContain('transition:ready');
+      const denied = await call('update_work', readyCommand(created.data.work_id), agent.token);
+      expect(denied.data.error.code).toBe('FORBIDDEN');
+      expect((await srv.db.select().from(workItems).where(eq(workItems.id, created.data.work_id)))[0]).toMatchObject({ state: 'draft', version: 1n });
+    } finally {
+      await srv.db.update(memberships).set({ role: 'owner' }).where(and(eq(memberships.teamId, teamId), eq(memberships.userId, agent.principal.userId)));
+    }
+  });
+
+  it('keeps completeness and stale-version checks on owner-created drafts', async () => {
+    const created = await call('create_work', { ...input(), contract: { title: 'Incomplete owner plan' }, criteria: [] }, agents.team!.token);
+    const denied = await call('update_work', readyCommand(created.data.work_id), agents.team!.token);
+    expect(denied.data.error).toMatchObject({ code: 'CONTRACT_INCOMPLETE' });
+    expect(denied.data.error.fields).toEqual(expect.arrayContaining(['contract.goal', 'contract.artifact_kind', 'criteria']));
+    const stale = await call('update_work', { ...readyCommand(created.data.work_id), expected_version: '0' }, agents.team!.token);
+    expect(stale.data.error).toMatchObject({ code: 'VERSION_CONFLICT', current_version: '1' });
+    expect((await srv.db.select().from(workItems).where(eq(workItems.id, created.data.work_id)))[0]).toMatchObject({ state: 'draft', version: 1n });
+  });
+
+  it('refuses analyst and managed-execution grants even when the same installation created the draft', async () => {
+    const created = await call('create_work', input(), agents.team!.token);
+    const ordinary = agents.team!.principal as Extract<WorkPrincipal, { kind: 'agent' }>;
+    const execution = {
+      targetId: randomUUID(), jobId: randomUUID(), attemptId: randomUUID(), grantId: randomUUID(),
+      sessionId: randomUUID(), workId: created.data.work_id, specRevision: 1,
+      fence: 1, grantVersion: 1, readonlyChild: false,
+    };
+    for (const grant of [{ ...ordinary.grant, accessMode: 'analyst' as const }, { ...ordinary.grant, execution }]) {
+      const principal = agentPrincipal(ordinary.userId, grant);
+      const read = ok(await getWorkContext(srv.db, principal, created.data.work_id, { sections: ['scope'] }));
+      expect(JSON.stringify(read)).not.toContain('transition:ready');
+      const denied = await updateWork(srv.db, principal, readyCommand(created.data.work_id), { env });
+      expect(denied).toMatchObject({ error: { code: 'FORBIDDEN' } });
+    }
+  });
+
+  it('uses the project planning composition check for hints and the locked mutation', async () => {
+    const agent = agents.team!;
+    const created = await call('create_work', input(), agent.token);
+    const checks: Record<string, unknown>[] = [];
+    await withSecurityHooks({
+      authorize: async (_db, _principal, operation, args) => {
+        if (operation !== 'project_plan') return null;
+        checks.push(args ?? {});
+        return 'Project planning is not available to this identity.';
+      },
+    }, async () => {
+      setSecurityPrincipal({ userId: agent.principal.userId, tokenId: (agent.principal as Extract<WorkPrincipal, { kind: 'agent' }>).grant.tokenId, teamId, path: '/mcp', method: 'POST' });
+      const read = ok(await getWorkContext(srv.db, agent.principal, created.data.work_id, { sections: ['scope'] }));
+      expect(JSON.stringify(read)).not.toContain('transition:ready');
+      const denied = await updateWork(srv.db, agent.principal, readyCommand(created.data.work_id), { env });
+      expect(denied).toMatchObject({ error: { code: 'FORBIDDEN' } });
+    });
+    expect(checks.length).toBeGreaterThanOrEqual(2);
+    expect(checks).toEqual(expect.arrayContaining([{ team_id: teamId, project_id: alphaId, user_id: agent.principal.userId }]));
+    expect((await srv.db.select().from(workItems).where(eq(workItems.id, created.data.work_id)))[0]).toMatchObject({ state: 'draft', version: 1n });
+  });
+
+  it('rejects a remembered owner principal after persisted scope or setup authority changes', async () => {
+    const agent = agents.team!;
+    const principal = agent.principal as Extract<WorkPrincipal, { kind: 'agent' }>;
+    const created = await call('create_work', input(), agent.token);
+    const [credential] = await srv.db.select().from(tokens).where(eq(tokens.id, principal.grant.tokenId));
+    expect(credential).toBeTruthy();
+    for (const changed of [
+      { scope: 'project', projectId: alphaId },
+      { scope: 'personal', teamId: null },
+      { setupExpiresAt: new Date(Date.now() + 60_000), activatedAt: null },
+      { expiresAt: new Date(Date.now() - 1_000) },
+    ]) {
+      try {
+        await srv.db.update(tokens).set(changed).where(eq(tokens.id, credential!.id));
+        const read = ok(await getWorkContext(srv.db, principal, created.data.work_id, { sections: ['scope'] }));
+        expect(JSON.stringify(read)).not.toContain('transition:ready');
+        expect(await updateWork(srv.db, principal, readyCommand(created.data.work_id), { env })).toMatchObject({ error: { code: 'FORBIDDEN' } });
+        expect((await srv.db.select().from(workItems).where(eq(workItems.id, created.data.work_id)))[0]).toMatchObject({ state: 'draft', version: 1n });
+      } finally {
+        await srv.db.update(tokens).set({
+          scope: credential!.scope, teamId: credential!.teamId, projectId: credential!.projectId,
+          setupExpiresAt: credential!.setupExpiresAt, activatedAt: credential!.activatedAt, expiresAt: credential!.expiresAt,
+        }).where(eq(tokens.id, credential!.id));
+      }
+    }
+  });
+
+  it('uses the current database clock when a transaction outlives the owner credential', async () => {
+    const agent = agents.team!;
+    const principal = agent.principal as Extract<WorkPrincipal, { kind: 'agent' }>;
+    const created = await call('create_work', input(), agent.token);
+    const [credential] = await srv.db.select().from(tokens).where(eq(tokens.id, principal.grant.tokenId));
+    try {
+      await srv.db.transaction(async (tx) => {
+        await tx.update(tokens).set({ expiresAt: sql`transaction_timestamp() + interval '100 milliseconds'` }).where(eq(tokens.id, principal.grant.tokenId));
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        // The access principal and the outer transaction both predate expiry.
+        // A transaction_timestamp() check would still authorize this command.
+        expect(await updateWork(tx as unknown as Db, principal, readyCommand(created.data.work_id), { env })).toMatchObject({ error: { code: 'FORBIDDEN' } });
+      });
+      expect((await srv.db.select().from(workItems).where(eq(workItems.id, created.data.work_id)))[0]).toMatchObject({ state: 'draft', version: 1n });
+    } finally {
+      await srv.db.update(tokens).set({ expiresAt: credential!.expiresAt }).where(eq(tokens.id, principal.grant.tokenId));
+    }
+  });
 });
 
 describe('the eight tools', () => {
@@ -1071,9 +1267,7 @@ describe('the hosted guardrails, through the doors', () => {
         databaseUrl: undefined,
         pgliteDir: hostedDir,
         hosted: true,
-        // Plans out of the way: what is measured is the engineering guardrail,
-        // which a hosted server applies whatever a workspace pays.
-        betaUnmetered: true,
+        betaUnmetered: false,
       }),
     );
     const leadJar = jar();
@@ -1081,6 +1275,7 @@ describe('the hosted guardrails, through the doors', () => {
     leadCookie = leadJar.header();
     await form(`${srv.url}/app/teams`, { name: 'Hosted Doors' }, leadCookie);
     const [team] = await srv.db.select().from(teams).where(eq(teams.slug, 'hosted-doors'));
+    expect(team!.plan).toBe('free');
     hostedTeam = team!.id;
     const [alpha] = await srv.db.insert(projects).values({ teamId: hostedTeam, name: 'alpha', slug: 'alpha' }).returning();
     const [beta] = await srv.db.insert(projects).values({ teamId: hostedTeam, name: 'beta', slug: 'beta' }).returning();
@@ -1096,6 +1291,134 @@ describe('the hosted guardrails, through the doors', () => {
     srv = saved.srv;
     leadCookie = saved.leadCookie;
     rmSync(hostedDir, { recursive: true, force: true });
+  });
+
+  it('takes, delivers and reviews a read-only Free assignment without a run', async () => {
+    const created = ok(await createWork(srv.db, hostedLead, {
+      request_id: randomUUID(),
+      project: 'beta',
+      contract: { title: 'Inspect a pinned checkout', goal: 'Read the pinned seed and report its result.', artifact_kind: 'analysis' },
+      criteria: [{ text: 'The diagnostic result is recorded.' }],
+      acceptor: 'lead',
+    }));
+    const workId = created.work_id;
+    ok(await updateWork(srv.db, hostedLead, {
+      request_id: randomUUID(), work_id: workId, expected_version: created.version,
+      operation: 'transition', payload: { to: 'ready' },
+    }));
+
+    // The fake PAT crosses the intent length limit. The full value must be
+    // scrubbed before taking that substring. Arbitrary auth headers keep their
+    // entire values private, including text after the first whitespace.
+    const fakePat = `stma_${'a'.repeat(40)}`;
+    const fakeHeader = 'FixtureScheme opaque fixture header';
+    const fakeStep = 'FixtureScheme opaque fixture step';
+    const assigned = await call('assign_work', {
+      request_id: randomUUID(), to_agent: 'Codex Hosted', task: created.key,
+      team: 'hosted-doors', work_id: workId, expected_spec_revision: 1,
+      brief: `${'Inspect the pinned seed.'.padEnd(190)}${fakePat}\nAuthorization: ${fakeHeader}\nCoordinator instructions: report the result.`,
+      next_steps: [`Authorization: ${fakeStep}`, `Authorization: ${fakePat}' ${fakeStep}`],
+      scope: [{ type: 'path', key: 'README.md', access: 'read' }],
+    }, agent.token);
+    expect(assigned.isError, assigned.text).toBe(false);
+    expect(assigned.data.briefRedacted).toBe(true);
+    const start = JSON.parse(assigned.data.startWith);
+    expect(start.intent).toContain('[REDACTED]');
+    expect(start.intent).not.toContain('stma_');
+    expect(start).not.toHaveProperty('branch');
+
+    const sessionId = assigned.data.sessionId as string;
+    const [savedBrief] = await srv.db.select().from(messages).where(eq(messages.sessionId, sessionId));
+    const thread = await call('get_session', { session_id: sessionId }, agent.token);
+    expect(thread.isError, thread.text).toBe(false);
+    const returned = thread.data.messages.find((message: { resume?: unknown }) => message.resume);
+    expect(returned.body).toContain('Read the pinned Work contract before choosing your checkout.');
+    expect(returned.body).toContain('Coordinator instructions: report the result.');
+    expect(returned.body).not.toContain('default branch');
+    expect(returned.resume).toMatchObject({
+      steps: ['Authorization: [REDACTED]', 'Authorization: [REDACTED]'],
+      reclaim: { arguments: start, when: 'Only when the accept reply directs you to start a run.' },
+    });
+    for (const value of [fakePat, fakeHeader, fakeStep]) {
+      expect(JSON.stringify(savedBrief)).not.toContain(value);
+      expect(thread.text).not.toContain(value);
+      expect(assigned.text).not.toContain(value);
+    }
+
+    const refusedStart = await call('start_run', { ...start, request_id: randomUUID() }, agent.token);
+    expect(refusedStart.isError).toBe(true);
+    expect(refusedStart.text).toContain('Starting new runs is unavailable for Cloud Free');
+    const refusedPolicy = await call('get_policy', { team: 'hosted-doors', project: 'beta' }, agent.token);
+    expect(refusedPolicy.isError).toBe(true);
+    expect(refusedPolicy.text).toContain('not part of the free plan');
+    const accepted = await call('update_handoff', { session_id: sessionId, action: 'accept' }, agent.token);
+    expect(accepted.isError, accepted.text).toBe(false);
+    expect(accepted.data).toMatchObject({
+      run_mode: 'read_only',
+      next: { call: { tool: 'get_work', arguments: { work_id: workId, view: 'detail', sections: ['contract', 'criteria'] } } },
+    });
+    expect(accepted.data.run_rotation).toBeUndefined();
+    expect(accepted.data.next.then).toContain('Omit run_id');
+    const contract = await call(accepted.data.next.call.tool, accepted.data.next.call.arguments, agent.token);
+    expect(contract.isError, contract.text).toBe(false);
+    const resumed = await call('update_handoff', { session_id: sessionId, action: 'resume' }, agent.token);
+    expect(resumed.isError, resumed.text).toBe(false);
+    expect(resumed.data).toMatchObject({ run_mode: 'read_only', handoff: { state: 'in_progress' } });
+    expect(resumed.data.next.call).toEqual({ tool: 'submit_work', arguments: { work_id: workId, spec_revision: 1 } });
+    expect(resumed.data.next.alsoSend.join(' ')).not.toContain('run_id');
+
+    const current = await call('get_work', { work_id: workId }, agent.token);
+    expect(current.isError, current.text).toBe(false);
+    const delivered = await call(resumed.data.next.call.tool, {
+      ...resumed.data.next.call.arguments,
+      request_id: randomUUID(), expected_version: current.data.version,
+      artifacts: [{ kind: 'file', name: 'diagnostic.json', sha256: 'a'.repeat(64) }],
+      evidence: [{ criterion_id: 'c1', assertion: 'pass', source_kind: 'agent_report', source_ref: 'Pinned seed inspection' }],
+    }, agent.token);
+    expect(delivered.isError, delivered.text).toBe(false);
+    expect(delivered.data).toMatchObject({ state: 'in_review', readiness: { ready_for_review: true } });
+    const completed = await call('update_handoff', { session_id: sessionId, action: 'complete' }, agent.token);
+    expect(completed.isError, completed.text).toBe(false);
+    expect(completed.data.handoff.state).toBe('completed');
+
+    const seen = ok(await readEvidence(srv.db, hostedLead, workId));
+    const decision = await form(`${srv.url}/app/teams/hosted-doors/projects/beta/work/${created.key}/decision`, {
+      request_id: randomUUID(), expected_version: String(seen.version), spec_revision: String(seen.spec_revision),
+      delivery_id: String(seen.delivery_id), evidence_epoch: String(seen.evidence_epoch), evidence_manifest_hash: String(seen.evidence_manifest_hash),
+      decision: 'accept', reason: 'Read the exact diagnostic report.',
+    }, leadCookie);
+    expect(decision.status, await decision.text()).toBe(303);
+    const [work] = await srv.db.select().from(workItems).where(eq(workItems.id, workId));
+    const [delivery] = await srv.db.select().from(workDeliveries).where(eq(workDeliveries.id, delivered.data.delivery_id));
+    expect(work!.state).toBe('accepted');
+    expect(delivery!.runId).toBeNull();
+    expect(await srv.db.select().from(agentRuns).where(eq(agentRuns.installationId, agent.installationId))).toHaveLength(0);
+  });
+
+  it('reports that tracked Work is blocked on Free', async () => {
+    const created = ok(await createWork(srv.db, hostedLead, {
+      request_id: randomUUID(), project: 'beta',
+      contract: { title: 'Change a source file', goal: 'Make the planned source change.', artifact_kind: 'code' },
+      criteria: [{ text: 'The change is covered by tests.' }], acceptor: 'lead',
+    }));
+    ok(await updateWork(srv.db, hostedLead, {
+      request_id: randomUUID(), work_id: created.work_id, expected_version: created.version,
+      operation: 'transition', payload: { to: 'ready' },
+    }));
+    const assigned = await call('assign_work', {
+      request_id: randomUUID(), to_agent: 'Codex Hosted', task: created.key,
+      team: 'hosted-doors', work_id: created.work_id, expected_spec_revision: 1,
+      brief: 'Make the source change from the pinned contract.', branch: 'feature/source',
+    }, agent.token);
+    expect(assigned.isError, assigned.text).toBe(false);
+    const sessionId = assigned.data.sessionId as string;
+    const accepted = await call('update_handoff', { session_id: sessionId, action: 'accept' }, agent.token);
+    expect(accepted.isError, accepted.text).toBe(false);
+    expect(accepted.data).toMatchObject({
+      run_mode: 'unavailable',
+      next: { call: { tool: 'update_handoff', arguments: { session_id: sessionId, action: 'needs_attention' } } },
+    });
+    expect(accepted.data.run_rotation).toBeUndefined();
   });
 
   it('files the 5,000th work item of a project and refuses the next on MCP and REST, with the numbers', async () => {

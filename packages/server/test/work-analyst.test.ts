@@ -13,6 +13,7 @@ import {
   users,
   workAcceptances,
   workContextReads,
+  workExternalRefs,
   workItems,
 } from '../src/db/schema';
 import { createWork, updateWork } from '../src/domain/work';
@@ -635,7 +636,7 @@ describe('the cost of reading, as the pilot sheet counts it', () => {
     expect(native.decisions.accepted).toBe(0);
     expect(native.context.reads).toBeGreaterThanOrEqual(1);
     expect(native.context.byAgents).toBe(native.context.reads);
-    const waitingRow = native.rows.find((entry) => entry.key === waiting.key && entry.project === 'alpha')!;
+    const waitingRow = native.rows.find((entry) => entry.state === 'in_review')!;
     expect(waitingRow).toMatchObject({ state: 'in_review', deliveries: 1, filedBy: 'person' });
     expect(waitingRow.contextBytes).toBeGreaterThanOrEqual(context.data.bytes);
     expect(waitingRow.contextReads).toBe(after.length);
@@ -646,6 +647,11 @@ describe('the cost of reading, as the pilot sheet counts it', () => {
     expect(markdown).toContain('Bytes are what STMA served, not tokens a model used');
     expect(markdown).toContain('Tokens: the context figures are UTF-8 bytes STMA served');
     expect(markdown).toContain('Whether a delivery\'s evidence was right');
+    for (const output of [JSON.stringify(sheet), markdown]) {
+      expect(output).not.toContain('Delivered and waiting');
+      expect(output).not.toContain(waiting.key);
+      expect(output).not.toContain(waiting.work_id);
+    }
   });
 });
 
@@ -693,10 +699,27 @@ describe('the demo workspace shows the same questions answered', () => {
     const heldDetail = ok(await getWork(srv.db, owner, held.id, {})) as any;
     expect(heldDetail.open_blockers.items[0]).toMatchObject({ kind: 'decision', owner: 'analyst-demo' });
 
+    const trackerLocator = 'private-tracker-location-sentinel';
+    const trackerId = 'private-tracker-id-sentinel';
+    const trackerTitle = 'private-tracker-title-sentinel';
+    await srv.db.insert(workExternalRefs).values({
+      workId: finished.id,
+      teamId: owned!.teamId,
+      projectId: project!.id,
+      provider: 'github',
+      connectionLocator: trackerLocator,
+      remoteId: trackerId,
+      remoteUrl: `https://example.test/${trackerLocator}/${trackerId}`,
+      mode: 'reference',
+      snapshot: { title: trackerTitle },
+    });
+
     // The pilot sheet reads both, and marks who decided nothing yet.
     const sheet = await pilotSheet(srv.db, { adminUsernames: ['ops'], adminEmails: [] }, owned!.teamId, pilotWindow(undefined));
     expect(sheet!.nativeWork.items.total).toBe(2);
     expect(sheet!.nativeWork.items.byState).toMatchObject({ in_review: 1, ready: 1 });
+    expect(sheet!.nativeWork.items.withTracker).toBe(1);
+    expect(sheet!.nativeWork.rows.find((entry) => entry.state === 'in_review')?.tracker).toBe('reference');
     expect(sheet!.nativeWork.deliveriesInWindow).toBe(1);
     expect(sheet!.nativeWork.evidence.agentReported).toBe(2);
     expect(sheet!.nativeWork.decisions.accepted).toBe(0);
@@ -704,12 +727,16 @@ describe('the demo workspace shows the same questions answered', () => {
     // And the operator's pages say it, in the same words.
     const page = await (await fetchRetrying(`${srv.url}/admin/teams/${owned!.teamId}/pilot`, { headers: ops.header() })).text();
     expect(page).toContain('id="native-work"');
-    expect(page).toContain('PD-18 Round carrier ETAs to the minute');
     expect(page).toContain('not tokens a model used');
     const markdown = await (await fetchRetrying(`${srv.url}/admin/teams/${owned!.teamId}/pilot.md`, { headers: ops.header() })).text();
     expect(markdown).toContain('## Native Work');
     expect(markdown).toContain('2 work item(s) in the workspace');
     expect(markdown).toContain('2 reported by an agent');
+    for (const output of [JSON.stringify(sheet), page, markdown]) {
+      for (const value of [finished.title, held.title, finished.key, finished.id, trackerLocator, trackerId, trackerTitle]) {
+        expect(output).not.toContain(value);
+      }
+    }
   }, 120_000);
 });
 

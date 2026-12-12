@@ -89,6 +89,27 @@ reuses the pending envelope and the server returns the same run. Changed argumen
 `--request-id` are refused while that outcome is unknown. Use `--discard-pending=true` only after you
 have verified that the earlier request should be abandoned and you deliberately intend a new run.
 
+## Branch guard
+
+An opt-in git pre-commit hook for parallel sessions that commit to the wrong branch. It holds this
+checkout to one branch, whoever runs `git commit`:
+
+```bash
+stma branch guard install --apply          # hold this checkout to its current branch
+stma branch allow feature/other            # the switch was intended: hold it to another
+stma branch guard status
+stma branch guard uninstall --apply
+```
+
+The hook runs a copy of this CLI kept in `.stma/` (git's local exclude file keeps it out of commits)
+and refuses a commit on any other branch, naming the expected one and how to change it. When the
+checkout is connected to STMA, the held branch and each refusal are reported on its live runs. It is
+a local hook, not a lock: `git commit --no-verify` skips it. An existing pre-commit hook is never
+replaced, and nothing is written into a hooks directory a manager such as husky or lefthook owns
+through `core.hooksPath`; add `stma branch check` to that hook instead. Linked worktrees share one
+hooks directory: a worktree with no expected branch commits as before, and if the worktree the hook
+was installed from is removed, the hook says it could not check and lets the commit through.
+
 ## Native lifecycle adapters
 
 For a Claude Code or Codex checkout, `stma connect CODE --server ORIGIN` — the ten-minute, one-use
@@ -107,15 +128,37 @@ Windows encrypts this separate credential with current-user DPAPI; macOS/Linux e
 private POSIX permissions. Never copy the credential file between machines. On Windows the checkout
 can live anywhere: activation makes its `.stma` directory private to your account, tightens one a
 drive left open to other accounts, and stops before the browser opens if it cannot.
+Windows `stma connect` resolves Git and Claude Code from absolute `PATH` directories outside the checkout,
+and invokes Windows PowerShell and `cmd.exe` from `SystemRoot`. This is executable selection, not a
+general interpreter security boundary: Node-based hooks still inherit `PATH`, and terminal
+Claude registration still passes its bearer as a command-line argument.
 
 ```bash
 stma adapter activate --target claude-code --team acme --project payments --server https://your-stma.example
 stma adapter doctor
 ```
 
-Codex also requires you to trust the project hooks in `/hooks`. `doctor` is not a substitute
-for observing a run from a real task. File-tool guards are not a complete shell/OS sandbox.
+Codex also requires you to review and trust the project hooks in `/hooks` (desktop: Settings →
+Hooks). `doctor` checks local configuration but reports native loading, trust and execution as
+`UNVERIFIED`, with exit code 1; it cannot collect evidence from the intended native session.
+Check STMA `whoami` and a supported fixture hook event in that session separately. If a linked
+worktree loads no project hooks, compare a clean standalone checkout without moving Git metadata
+or bypassing trust. File-tool guards are not a complete shell/OS sandbox.
 This command requires a CLI package version that includes `adapter activate`.
+
+For an interrupted terminal setup, a supporting CLI provides `stma connect --recover`. Run it
+from the original checkout and native client configuration profile. Its redacted Git-local stage
+journal contains no code or bearer; recovery preserves changed or unowned files and reports server
+revocation separately from local cleanup. Review any UNCONFIRMED result in Agent connections
+before requesting a fresh code. Shared ignore lines, empty directories and tightened permissions
+may remain. Older attempts without a journal require scoped manual review; an endpoint-protection
+block still needs investigation and must not be bypassed to retry setup.
+
+Concurrent STMA terminal setups serialize their writes to the same Codex configuration. A busy
+lock or changed snapshot refuses the write; finish the other setup, then retry with fresh context.
+Recovery can reclaim a dead lock only with its original journal. Do not delete an ambiguous lock
+to force setup. Other editors and older clients can ignore this lock; avoid editing the config
+while setup or recovery is running.
 
 For legacy static-token deployments, installation is a dry run by default — review it,
 then re-run with `--apply`:

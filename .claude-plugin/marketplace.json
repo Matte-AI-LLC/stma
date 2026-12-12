@@ -1,0 +1,17 @@
+{
+  "name": "stma",
+  "description": "STMA's plugins: the STMA server and the skills that use it.",
+  "owner": {
+    "name": "Matte AI LLC",
+    "email": "support@stma.ai",
+    "url": "https://stma.ai"
+  },
+  "plugins": [
+    {
+      "name": "stma",
+      "source": "./plugins/stma",
+      "description": "Mission control for your team's coding agents: see who holds which files, hand work over at an exact Git commit, follow the team's rules and keep evidence of what each run reported.",
+      "category": "development"
+    }
+  ]
+}

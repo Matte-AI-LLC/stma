@@ -1,5 +1,6 @@
 import { z } from 'zod/v3';
 import { runCheckpointSchema } from './checkpoints';
+import { testRunObservationSchema } from './testRuns';
 
 export const AGENT_CLIENT_TYPES = [
   'generic',
@@ -8,6 +9,8 @@ export const AGENT_CLIENT_TYPES = [
   'cursor',
   'other',
   'claude-app',
+  'chatgpt-app',
+  'grok-bot',
 ] as const;
 export const agentClientTypeSchema = z.enum(AGENT_CLIENT_TYPES);
 export type AgentClientType = z.infer<typeof agentClientTypeSchema>;
@@ -20,6 +23,43 @@ export type AgentClientType = z.infer<typeof agentClientTypeSchema>;
  * one place where that work would be picked up.
  */
 export const CLAUDE_APP_CLIENT = 'claude-app' satisfies AgentClientType;
+
+/**
+ * ChatGPT (web, desktop, phone) connecting through OpenAI's hosted connector
+ * platform (2026-12-01). The same shape as the Claude apps: one connection per
+ * ChatGPT account, a console rather than an agent in a checkout. Until then a
+ * client registering as "ChatGPT" was read as Codex and asked for a machine.
+ */
+export const CHATGPT_APP_CLIENT = 'chatgpt-app' satisfies AgentClientType;
+
+/**
+ * Grok Bot connecting through Cursor's hosted connector backend (2026-12-03).
+ * One connection per account, used by every Bot the person runs, and kept on
+ * Cursor's servers rather than on any machine of theirs. Measured on
+ * production the night it first connected: the backend registers as "Cursor",
+ * so the name rule read it as the editor, asked for a machine, and the person
+ * typed the name of the laptop they happened to be on.
+ */
+export const GROK_BOT_CLIENT = 'grok-bot' satisfies AgentClientType;
+
+/**
+ * The hosted chat consoles. Everything that treats the Claude app as a console
+ * (no machine, Personal proposed, nobody can assign it work, the descriptive
+ * introduction) asks this list, so a second console is one entry, not a hunt.
+ */
+export const HOSTED_CHAT_CLIENTS = [CLAUDE_APP_CLIENT, CHATGPT_APP_CLIENT, GROK_BOT_CLIENT] as const;
+export type HostedChatClient = (typeof HOSTED_CHAT_CLIENTS)[number];
+
+export function isHostedChatClient(clientType: string | null | undefined): clientType is HostedChatClient {
+  return (HOSTED_CHAT_CLIENTS as readonly string[]).includes(clientType ?? '');
+}
+
+/** The product a person knows each console by, for sentences such as "Add STMA to Claude again". */
+export const HOSTED_CHAT_PRODUCT: Readonly<Record<HostedChatClient, string>> = {
+  'claude-app': 'Claude',
+  'chatgpt-app': 'ChatGPT',
+  'grok-bot': 'Grok Bot',
+};
 
 export const AGENT_RUN_STATUSES = [
   'starting',
@@ -184,6 +224,14 @@ export const heartbeatAgentRunSchema = z.object({
   checkpoint: runCheckpointSchema
     .extend({ kind: z.enum(['delivery', 'tested']) })
     .optional(),
+  /**
+   * Sent by a hook that watches the agent's shell for test commands, on every
+   * heartbeat, so a run it reported nothing for can be told apart from a run
+   * nobody was watching (`domain/testRuns.ts`).
+   */
+  testsWatched: z.boolean().optional(),
+  /** A test command the hook saw the agent run: a label and an outcome, never the command. */
+  testRun: testRunObservationSchema.optional(),
 });
 
 export const finishAgentRunSchema = z.object({

@@ -128,7 +128,7 @@ export async function activationFunnel(db: Db): Promise<FunnelStep[]> {
     { key: 'snapshot', label: 'First snapshot', note: 'An agent connected and pushed a machine.', teams: await teamsWithAction(db, ['push_snapshot']) },
     { key: 'two_sides', label: 'Two snapshot identities', note: 'Distinct human/device-label pairs in retained snapshots; not hardware attestation.', teams: await teamsWithTwoSnapshotters(db) },
     { key: 'compare', label: 'First env diff', note: 'The core promise, exercised once.', teams: await teamsWithAction(db, ['compare_env']) },
-    { key: 'session', label: 'First debug session', note: 'A thread was opened; this alone does not prove an exchange.', teams: await teamsWithAction(db, ['open_session']) },
+    { key: 'session', label: 'First conversation', note: 'A thread was opened; this alone does not prove an exchange.', teams: await teamsWithAction(db, ['open_session']) },
     { key: 'resolved', label: 'First resolution', note: 'A problem was closed with a root cause — value delivered, archive started.', teams: await teamsWithAction(db, ['resolve_session']) },
     { key: 'fleet', label: 'Fleet activated', note: 'A run was started: the paid half is in use.', teams: await teamsWithAction(db, ['run_started']) },
     { key: 'governed', label: 'Policy published', note: 'A lead set rules for the agents. The stickiest step.', teams: await teamsWithAction(db, ['policy_published']) },

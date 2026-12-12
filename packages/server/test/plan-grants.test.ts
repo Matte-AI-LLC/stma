@@ -21,10 +21,14 @@ import {
   describeGrant,
   endsAtFromLastDay,
   grantLastDay,
+  grantedOrOwnPlan,
+  grantedOrOwnPlanSql,
   normalizeGrantNote,
   revokePlanGrant,
   setPlanGrant,
 } from '../src/lib/planGrants';
+
+
 import { startServer, type StartedServer } from '../src/server';
 
 /**
@@ -355,7 +359,7 @@ describe('the operator gives, changes and takes back', () => {
 
     const list = await (await get('/admin/teams', admin)).text();
     expect(list).toContain(`data-grant="${team.slug}"`);
-    expect(list).toContain('given solo, no end date');
+    expect(list).toContain('given solo · no end date');
   });
 
   it('refuses what is not a grant and changes nothing', async () => {
@@ -504,4 +508,17 @@ describe('the beta ledger measures a workspace against the plan it lands on', ()
     expect(page).toContain('Run evidence is on every plan, so its square reads kept on every row');
     expect(page).not.toContain('cannot be answered from stored rows for any workspace');
   });
+});
+
+it('never narrows a paid plan or retention when a lower gift remains active', async () => {
+  const [person] = await db.select().from(users).where(eq(users.username, ADMIN));
+  const [team] = await db.insert(teams).values({ name: 'Higher paid plan', slug: 'higher-paid-plan-fixture', createdBy: person!.id, plan: 'enterprise' }).returning();
+  await setPlanGrant(db, { teamId: team!.id, plan: 'solo', endsAt: null, note: null, actorId: person!.id, actorLabel: ADMIN, route: 'fixture' });
+  const limits = await withEntitlements(undefined, () => effectiveLimits(db, team!, true), true, false);
+  expect(limits.maxProjects).toBe(PLANS.enterprise.maxProjects);
+  expect(limits.retentionDays).toBe(PLANS.enterprise.retentionDays);
+  expect(limits.grant).toBeUndefined();
+  expect(await grantedOrOwnPlan(db, team!)).toBe('enterprise');
+  const [retained] = await db.select({ plan: grantedOrOwnPlanSql }).from(teams).where(eq(teams.id, team!.id));
+  expect(retained?.plan).toBe('enterprise');
 });

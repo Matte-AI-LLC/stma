@@ -573,7 +573,7 @@ apiRoutes.post('/api/hooks/github/:token', async (c) => {
   // the separate /announce hook whose contract is explicitly token-only.
   const raw = await c.req.text();
   const signature = c.req.header('x-hub-signature-256');
-  if (!signature || !validGithubSignature(raw, signature, team.inboundToken ?? '')) {
+  if (!signature || !validGithubSignature(raw, signature, team.githubHookSecret ?? team.inboundToken ?? '')) {
     logLine({
       evt: 'auth',
       a: 'github_hook_fail',

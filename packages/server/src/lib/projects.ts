@@ -2,7 +2,7 @@ import { and, count, eq, sql } from 'drizzle-orm';
 import type { Db } from '../db';
 import { projects, teams } from '../db/schema';
 import { sha256hex } from './crypto';
-import { effectiveLimits } from './entitlements';
+import { effectiveLimits, effectivePlanLabel } from './entitlements';
 import { slugify } from './slug';
 
 type Team = typeof teams.$inferSelect;
@@ -211,7 +211,7 @@ export async function findOrCreateProjectInTransaction(
   const limits = await effectiveLimits(db, team);
   if (n >= limits.maxProjects) {
     return {
-      error: `Project limit reached (${limits.maxProjects} on the ${team.plan} plan). Reuse an existing project name or upgrade the plan.`,
+      error: `Project limit reached (${limits.maxProjects} on ${effectivePlanLabel(team.plan, limits)}). To connect an existing name-only project, open it in Projects and choose Set Git origin. For an additional project, review your workspace plan.`,
     };
   }
   try {

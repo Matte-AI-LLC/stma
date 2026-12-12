@@ -39,13 +39,22 @@ export async function acquireWorkerHookLock(file: string, timeoutMs = 10_000): P
     return { owns, release: () => { if (!owns()) throw new Error('Managed hook ownership changed.'); unlinkSync(file); } };
   }
 }
+/** STMA answered with a non-2xx status. A network failure or timeout is not one of these. */
+export class WorkerRequestError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super('Worker request refused or unavailable.');
+    this.name = 'WorkerRequestError';
+    this.status = status;
+  }
+}
 export async function workerAttemptRequest<T>(context: Pick<WorkerHookContext, 'server' | 'token'>, endpoint: string, body?: unknown): Promise<T> {
   const response = await fetch(context.server + endpoint, {
     method: body === undefined ? 'GET' : 'POST', redirect: 'error', signal: AbortSignal.timeout(8_000),
     headers: { ...clientHeaders(), authorization: `Bearer ${context.token}`, 'content-type': 'application/json' },
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
-  if (!response.ok) throw new Error('Worker request refused or unavailable.');
+  if (!response.ok) throw new WorkerRequestError(response.status);
   return await response.json() as T;
 }
 function gitValue(checkout: string, args: string[]): string {

@@ -116,6 +116,11 @@ Authorization is the intersection of credential scope and the human's current me
   that project. Workspace-member knowledge is not automatically exposed to project credentials.
 - Owner-only operations remain owner-only at both web and MCP boundaries. A personal/team token
   does not turn a `member` into an owner.
+- Managing access through an agent (F6e) needs one more thing on the credential: its owner turned
+  **Allow to manage access** on for it in the browser. It is off for every existing and new
+  connection, no tool can turn it on, and a project or analyst credential cannot carry it. The switch
+  never adds authority by itself: the person must also own the workspace a change is about, at the
+  time of each preview and apply.
 - Explicit conflicting arguments are refused before tool dispatch. Omitted team/project arguments
   are filled from the credential so least privilege does not add repeated prompt friction.
 - A bound installation cannot be renamed by a tool argument and cannot update, finish or hand off
@@ -139,11 +144,11 @@ local data only when the client deliberately includes it in a tool call.
 | Use STMA from Claude | the guide's Add STMA to Claude, or Agent connections `#claude-app` | `entry=claude-app`, the workspace in the address | OAuth console connection, no machine |
 | First two-agent result | workspace → Agent connections → Test | durable launch ID, exact scope, own account | server-observed send/reply |
 | See live work | Agent map | current team/project filters | selected run inspector |
-| Discuss or hand off | Sessions / `inbox` | team/project/run | durable thread or handoff queue |
+| Discuss or hand off | Conversations / `inbox` | team/project/run | durable thread or handoff queue |
 | File, assign or decide work | Work in the workspace rail (the queue, `/app/teams/<slug>/work`) or a project's Work (`…/projects/<project>/work`) | exact workspace/project; the work's key in the address | the work item page, its contract, assignment and decision |
 | Recover a handoff | Dispatched (`/app/handoffs`, or the **Dispatched** tab of a project's Work, `…/projects/<project>/work?tab=dispatched`) → session inspector | named human + accepting installation | explicit next action, no browser impersonation |
-| Publish rules | team → Governance | exact team/project | effective policy + receipts |
-| Define delivery | team → Delivery | exact team/project | published flow + setup pack/pipeline |
+| Publish rules | team → Policy | exact team/project | effective policy + receipts |
+| Define delivery | team → Delivery, or owner agent `publish_workflow` | exact team/project | published flow + setup pack/pipeline |
 | See or change a plan | Account → Plan and billing, or the workspace rail → Plan & billing | every workspace the person is in; changes on the exact billable team | each workspace's plan in force; Checkout/Portal/current plan |
 | Remove access | People, Agent connections, Agent map, Account | exact membership/token/install | revoked or deleted state |
 | Get unstuck | `/help`, linked from every signed-out footer, the four password pages and the account menu | none — deliberately, the page is public | the wall named in the product's own words, with its next action |
@@ -422,7 +427,10 @@ membership.
 ### Browser path
 
 1. Owner opens **Members and invites** and either types up to ten addresses and presses
-   **Send invitations**, or creates a link and chooses how many people it is for. Both are
+   **Send invitations**, or creates a link and chooses how many people it is for. A list pasted
+   from a mail app (`Ana <ana@example.com>, ...`) is read as it is: display names are dropped,
+   a word meant as an address is named and nothing is sent, and no address is ever stored with
+   its brackets or a `mailto:`. Both are
    revocable and last seven days. On a metered plan the card says how many places are left and,
    on a paid Team, what each person beyond the included five costs, before anybody is invited; a
    full workspace offers no form at all.
@@ -475,6 +483,14 @@ Guards and dead ends:
 - The generated instruction has browser fallback for passwordless accounts and interactive-login
   constraints.
 
+**Access hygiene (2026-12-05).** Agent connections shows the caller a **Worth a look** card for
+their own live connections: no recorded contact for 30 days (`idle`), approved 14 or more days
+ago with no contact ever (`never_used`), or a personal or workspace connection whose runs and
+activity lines in the last 30 days were all in one workspace or one project (`narrower`). Chat
+consoles are never suggested narrower. It changes nothing: each row offers the existing Revoke,
+and a narrower reach is a new connection, because a connection's reach is fixed at approval. The
+reader is `domain/accessHygiene.ts` (console-only).
+
 ## F2 — Connect an existing member's agent
 
 ### Terminal path (Claude Code or Codex checkout)
@@ -486,29 +502,62 @@ Guards and dead ends:
    expires after ten minutes. A workspace-wide or personal choice is refused: the hooks belong to
    one checkout.
 2. `stma connect CODE --server ORIGIN` refuses, before anything is spent, a directory that is not
-   the checkout root, a missing Claude Code CLI, an existing local profile or MCP entry, and a
-   checkout that cannot take the pinned runtime.
+   the checkout root, a missing supported Git `origin`, a missing Claude Code CLI, an existing
+   local profile or MCP entry, and a checkout that cannot take the pinned runtime. A preview that
+   identifies an unbound project is refused before redemption. On a name-only project's page,
+   its workspace owner chooses **Set Git origin** and supplies the checkout's credential-free
+   remote. This assigns the project's first repository in place, preserving its ID and quota
+   slot. Agent connections then issues a fresh command. An existing Git origin is immutable.
 3. It asks `POST /api/agent-enrollments/preview`, which **does not consume** the code, and prints
    server, workspace, owner, project, agent, machine, checkout path and exactly what it will add.
    It then requires `y` at an interactive terminal. Without a TTY it stops with the code unused.
    A person handed a stranger's command therefore sees whose workspace their agent would join.
 4. Redemption (`via: terminal`) mints one project-scoped credential bound to one installation.
-   For Claude Code the CLI runs the client's own `claude mcp add --scope local`. Codex's CLI cannot
-   take a static header, so the CLI appends one uniquely named table to the user `config.toml`
+   For Claude Code the CLI writes one validated checkout-local entry in its native configuration,
+   under the same shared lock and stale-snapshot checks as setup recovery. The bearer is not a
+   child-process argument. Codex's CLI cannot take a static header, so the CLI appends one uniquely named table to the user `config.toml`
    (append-only, parsed before and after, owner-only on POSIX) and **refuses a second entry for
    the same endpoint**: Codex loads that file in every checkout, so two entries would be two
    identities in one session. Codex hooks still need the human's `/hooks` trust. The CLI keeps the same bearer protected
    for the OS user under `~/.stma` (DPAPI on Windows), pins the hook runtime and installs ignored
    project-local hooks. **The agent and its hooks are one installation**: assigned work reaches
    the prompt hook, a stopped edit names the agent, and the run the hook opens is one the agent
-   may update. There is nothing to pair.
+   may update. There is nothing to pair. On Windows, `stma connect` resolves Git and Claude Code from
+   absolute `PATH` directories outside the checkout and invokes Windows PowerShell and `cmd.exe`
+   from `SystemRoot`. This is executable selection, not a general interpreter security boundary:
+   Node-based hooks still inherit `PATH`. Native-client HTTP configuration retains the bearer
+   because the client reads it; owner-only file permissions protect that copy, while the separate
+   local hook credential uses DPAPI on Windows. Inherited inspector settings are removed from
+   client child processes without changing provider/model settings.
 5. Setup authority is bounded exactly like every enrollment: fifteen minutes until the real client
    initializes. The CLI reports *confirmed* only when a route that stays closed during pending
    setup answers; `claude mcp get` makes the real Claude binary initialize at once, while Codex
    confirms when the human next starts it. For this path a successful MCP `initialize` from the configured client is the
    confirmation; the legacy model-run installer still needs its explicit `whoami`.
-6. Any failure after redemption rolls back the hooks and the MCP entry and self-revokes the
-   credential, reporting whether revocation was confirmed.
+6. A caught failure after redemption attempts scoped cleanup and self-revocation, reporting what
+   was confirmed. An abruptly terminated process cannot run that cleanup. A redeemed code is not
+   proof that local installation completed; server authorization, local files, native hook loading,
+   trust and observed execution are separate facts.
+
+Terminal setup records redacted stages in per-checkout Git metadata before mutation, without the
+code or bearer. `stma connect --recover` uses the original checkout and native configuration
+profile, refuses a still-running attempt and removes only demonstrably owned artifacts. Changed
+or ambiguous entries are preserved for review. Local cleanup and server revocation are reported
+separately; UNCONFIRMED results require follow-up. Shared Git ignores, tightened permissions and
+empty directories may remain. A new code is needed after a redeemed attempt. This does not
+override endpoint protection or native hook trust.
+
+Participating STMA terminal setups serialize Claude and Codex configuration writes and recovery across
+checkouts. A stale snapshot is refused; recovery only reclaims a dead lock belonging to its own
+journal. Live, foreign or ambiguous locks remain for review. Independent editors and older clients
+can ignore this lock, so the last byte check cannot guarantee atomicity against those writers.
+
+`adapter doctor` reports local configuration separately from native-session evidence. Valid hook
+files alone leave native loading, trust and execution UNVERIFIED, with a nonzero doctor exit. Reopen the intended Codex
+checkout, inspect `/hooks` or desktop Settings → Hooks and complete the ordinary trust review;
+then check `whoami` and a fixture hook event in that session. If a linked worktree loads no hooks,
+repeat in a separate clean standalone checkout. Do not modify Git metadata, broaden hook scope or
+bypass trust to make the check pass.
 
 **Invariants.** The code is never placed in a prompt and the page says not to paste it into an
 agent. The command refuses a second entry for the same server and names any other `/mcp` entry
@@ -639,6 +688,66 @@ Guards and dead ends:
    credential; it has no process heartbeat and cannot read a checkout, so it never calls a
    connection or a run online, offline, idle, running or healthy.
 
+### ChatGPT (hosted connector)
+
+**Actor:** one person, through ChatGPT on the web, desktop or phone.
+
+1. The person adds `{BASE_URL}/mcp` as a connector in ChatGPT with OAuth sign-in.
+2. ChatGPT registers a client whose only callback is OpenAI's: the stable
+   `https://chatgpt.com/connector_platform_oauth_redirect`, or one per connection under
+   `https://chatgpt.com/connector/oauth/{id}`. That callback, not the name, makes it the
+   `chatgpt-app` client type. A longer path, a query or another host on the same prefix is not
+   ChatGPT's, and a registration that mixes ChatGPT's callback with any other is decided by its name.
+3. Every authorization response, an approval or a refusal, carries `iss`, the issuer the metadata
+   names, and the metadata says so (`authorization_response_iss_parameter_supported`, RFC 9207).
+   ChatGPT uses its stable callback only for a server that does this.
+4. From there it is the Claude app's flow (above, steps 3 to 7) with ChatGPT's names: no machine
+   (the device label is `chatgpt.com`), Personal proposed, never an assignee or a companion, the
+   descriptive introduction rather than the coding agent's, its own card and rows on Agent
+   connections, and next steps that send the person back to ChatGPT, never to a terminal. Every tool
+   states `readOnlyHint`, `destructiveHint` and `openWorldHint` as explicit values, which OpenAI's
+   plugin guidelines ask of every tool.
+5. OpenAI's plugin portal proves the host is the submitter's by fetching a token from
+   `/.well-known/openai-apps-challenge`. The server answers with exactly `OPENAI_APPS_CHALLENGE` as
+   plain text while it is set, and 404 otherwise.
+
+### Grok Bot (hosted connector)
+
+**Actor:** one person, through Grok Bot; the connection serves every Bot they run.
+
+1. The person adds a custom connector in Grok Bot (Connect apps, Add a custom connector, type
+   Remote HTTPS) with `{BASE_URL}/mcp`, and chooses Authenticate.
+2. Cursor's connector backend registers the client, named "Cursor", from Cursor's published static
+   addresses. Its only callback is `https://www.cursor.com/agents/mcp/oauth/callback`, matched whole,
+   and that callback makes it the `grok-bot` client type. The editor's desktop app registers the same
+   callback beside `http://localhost:8787/callback`; a registration with any other callback is
+   decided by its name and stays `cursor`. Grok Build's web and cloud agents come back to the same
+   address and nothing in a registration tells them apart from Grok Bot, so they read as `grok-bot`.
+3. From there it is the Claude app's flow (above, steps 3 to 7) with Grok Bot's names: no machine
+   (the device label is `cursor.com`), Personal proposed, never an assignee or a companion, the
+   descriptive introduction, its own card and rows on Agent connections, and next steps that send
+   the person back to Grok Bot.
+4. Every Grok Bot user arrives from the same three addresses, so `/oauth/*` gives them ten times the
+   per-address ceiling, as it does Anthropic's block. Every registration's log line names its
+   callbacks (origin and path) so the next hosted client is decided from the log, not a guess.
+5. A bot protection in front of the server that stops Cursor's addresses ends the flow before step
+   2, with no request in the server's log; Grok Bot then says the server's network blocked Cursor's
+   backend.
+
+### The STMA plugin
+
+**Actor:** one person installing STMA from a plugin marketplace or directory.
+
+1. `plugins/stma` connects the client to `{BASE_URL}/mcp` and adds five skills. Claude Code reads
+   `.claude-plugin/plugin.json` and `.mcp.json`; Codex, ChatGPT and Cursor read the portable
+   `plugin.json` and `mcp.json`.
+2. The plugin's connection is one OAuth connection for the whole user, like any client that is not
+   connected per checkout. It installs no hooks and no file guard.
+3. `stma connect` in a checkout where the plugin's server also loads names that server and goes on:
+   `claude mcp remove` cannot remove a plugin's server, and refusing would close the door in every
+   checkout. The person turns it off for that project in Claude Code's `/mcp`. Another entry for the
+   same server that is not a plugin's is still refused.
+
 ## F3 — Solo, multiple agents, multiple machines
 
 **Actor:** one human; any number of separately connected agents and devices.
@@ -697,6 +806,21 @@ Installing, repairing or disconnecting one profile must preserve unrelated clien
 profiles. Events are durably enqueued before delivery and replay with stable IDs; a full or corrupt
 outbox is visible rather than silently discarded. Legacy checkout-wide files are copied into the
 matching profile without deleting the source.
+Replay preserves each event's originating session: backend synchronization may replay another
+session's event, but its run-ownership text is not emitted into the current session. Pending
+notices are retained until that session writes model-context output. A Claude `Stop` warning
+neither polls task news nor consumes its announcement cursor. Cursor's user-message adapter keeps
+its existing notification behavior. A write interrupted before its acknowledgement can repeat;
+context preparation or stdout is not proof of model delivery or comprehension.
+Claude's `SessionStart` refreshes local context identity after startup, resume and compaction;
+it creates no run and makes no network call. Its `SubagentStop` finishes only the child session's
+run. A child does not automatically receive the parent installation's assignment backlog.
+Claude `PostToolUse` includes `PowerShell`; this adds heartbeat/news coverage, not shell-write
+enforcement. Codex and Cursor retain their existing context-reminder behavior.
+Lifecycle invocations have one eight-second budget, or 2.2 seconds for session end, including
+credential access, Git/probes, HTTP and body reads. Expiry leaves unsent events durable. Best-effort
+content scans and optional checkpoints yield time to finish; missing evidence stays unobserved.
+Credentials are shared only within one invocation and authority remains checked by the server.
 One profile per client per checkout is enforced; two same-client profiles would both consume every
 hook and corrupt attribution. Actual reported session and child-agent IDs distinguish conversations;
 missing session identity is unavailable, never silently merged. Do not infer a device or subagent ID.
@@ -815,26 +939,31 @@ from the same function: before that they were written separately and named no gr
 one agent was told "narrow what you touch, or coordinate" by the tool and "you were first, carry
 on" by its hook in the same minute. The ground the hook reports as a run's own is what the
 checkout has actually changed, whole: a path read out of `git status` keeps every character of
-its name, or the run holds ground nobody else can collide with. Governance receipts attest what was served/read; silence is “not
+its name, or the run holds ground nobody else can collide with. Policy receipts attest what was served/read; silence is “not
 reported,” never a match. A run whose checkout has the local hooks installed files its own receipt
 at run start, recomputing the hash from the policy document it received rather than repeating the
 number the server sent; it writes nothing into the repository, because saying which rules a run is
 under is not the same act as installing them in the repository's rules file. Agent-reported quota/cost estimates are labelled estimates and do not
 drive measured automation.
 
-The console has three scopes and the chrome says which one a page is in. The **scope bar** above
-every page names the workspace and, inside one, the project; the project is a picker and the
-workspace a link, because switching workspace is the rail's job, and the person's own pages sit
-behind their name at its right. The **rail** names the workspace under its brand, a switcher where
-there is another to go to, and otherwise lists the sections of that scope and nothing else: an
-account page (the workspace list, account, notifications, the person's own connections,
-the guide) lists the workspaces and what still spans them; a workspace page lists the workspace's
-sections, its rules for every project and its settings; inside a project the rail is that
-project's — Overview, Agents, Work, Sessions, Activity, and the rules in effect there — and its
-first line is the way back to the workspace. A page is inside a project when its address says so:
-in its path, or as the `project` filter of a workspace page or of the agent map, Work and Sessions
+The console has three scopes and the rail says which one a page is in (2026-12-05). Under its
+brand it names the workspace, a switcher where there is another to go to, and under that the
+project, a picker reading **All projects** until one is chosen. An account page (the workspace
+list, account, notifications, the guide) lists the workspaces instead. A workspace page lists the
+sections grouped by the six jobs: **Home**; See: **Live agents**, **Activity**; Coordinate:
+**Conversations**; Govern: **Policy**, **Knowledge**, **Delivery flow**; Dispatch: **Work**; Reproduce:
+**Environments**; Prove: **Evidence**. Inside a project the rail lists the same sections, each at
+the project's own address, and choosing another project keeps the page that was open. Workspace
+settings (members and invites, agent connections, integrations for owners, repositories, plan and
+billing where it is sold, general), the account, notifications, help and sign out are one menu
+opened from the person's name at the foot of the rail; nothing sits above the page any more. A
+page is inside a project when its address says so:
+in its path, or as the `project` filter of a workspace page or of the agent map, Work and Conversations
 lists, which take `team` and `project` and keep them on every link they draw. Rail badges count
-what their link opens. Integrations is offered in the rail to owners only, as on the page.
+what their link opens. Integrations is offered in the person's menu to owners only, as on the
+page. **Evidence** lists every run in the scope, newest first, with the newest delivery or tested
+checkpoint (the agent's report) and the pull request and CI state a provider wrote; it is read on
+the same terms as a run's own page and leads to it.
 
 **Agents are found where they work.** Inside a project, **Agents** lists the agents whose
 credential can work there — bound to that project, or reaching the whole workspace; one bound to
@@ -867,7 +996,7 @@ for a name that is nobody, and for a request that names no workspace at all.
 
 **Rules are defined in the workspace and added to in a project, and the page says which is
 which.** Policy, Knowledge and Delivery each reach a project two ways. Inside a project:
-Governance files every rule in effect under *from the workspace* or *this project only* (a runtime
+Policy files every rule in effect under *from the workspace* or *this project only* (a runtime
 the project replaces and a budget it tightens name what they replaced); Knowledge lists the records
 that reach that project, labelled the same way, and counts without listing the records addressed
 to other projects; Delivery names the one flow in effect and whether it is the project's own or the
@@ -877,6 +1006,23 @@ who it applies to: every project, or the projects named. A project can add a rul
 and never remove one: that is the merge agents are already served, and origin is derived on read
 from the two published documents, never stored. A write made inside a project returns inside it.
 The project's own page sums the three up on one card, **Rules in effect here**.
+
+**An owner's agent can write the rules too.** `publish_policy` publishes a new version of the
+workspace policy, or of one project's additions, from changes rather than a whole document: lines
+to add and lines to remove in the lists the editor has, runtimes and the change budget. The changes
+are applied to that scope's own newest document under the workspace lock, so two publishes never
+lose each other's lines, and a call whose lines are all in place already publishes nothing, which
+makes a retry harmless; `expected_version` refuses a call made against a version that has moved
+since. The checks are the editor's: a workspace owner, the governance entitlement, an existing
+project, no malformed `content:` line and no empty rulebook, and a publish is the same archived
+version with the same audit. A project-scoped connection changes only its own project's additions,
+and a project's additions never remove a workspace rule: removing a line its scope does not hold
+reports it as not found and changes nothing. In an organization-managed workspace only a human
+workspace administrator's workspace connection gets through (the `project_plan` check); the
+editor stays the policy publisher's door. The policy editor, Knowledge, New work and project
+notes each carry an **Or let your agent do it** card beside the form: the tool, who may call it
+and a prompt to copy. It promises nothing about the agent's judgement, because what the agent
+sends meets the same checks as the form.
 
 **The way back.** An action returns to the page it was started on, in the scope it was started
 in, and says what happened there. A connection started from a project's Agents page shows its
@@ -898,17 +1044,19 @@ then the record, with the page itself last and not a link. The scope graph is ca
 in height, so it grows with a wide screen instead of shrinking. Savings is no longer a rail
 destination; its page still answers its address.
 
-Console navigation keeps these evidence levels visible: Governance groups are collapsed by
+Console navigation keeps these evidence levels visible: Policy page groups are collapsed by
 default with count-bearing deep links, Activity filters are URL state and carry into CSV, and
 Needs attention links only to a still-live exact run for items that need action (ended runs are only counted). If that run expires before inspection, Agent
 map says the target is gone and does not silently select another agent. Notification delivery is
 a personal setting, not an inbox destination. Agent inventory is the map's Identities tab and
-sorts active identities first, then newest seen within each state. The scope graph above the
+sorts active identities first, then newest seen within each state. Its counter and last run context
+follow the workspace and project pickers. A connection enrolled in that scope appears even before
+its first run. The account-wide map retains the full personal inventory. The scope graph above the
 ledger is a second rendering of the claims and conflicts the ledger already shows, never a second
 evaluation of them: run and scope selection, and the critical-only filter, are URL state, and the
 status strip keeps counting the whole workspace while the map is filtered.
 
-## F6 — Sessions, announcements and handoff
+## F6 — Conversations, announcements and handoff
 
 The opt-in Claude Code/Codex file guard uses a synchronous PreToolUse decision. The server verifies
 installation/run ownership, current membership and project, canonical repository/worktree, policy,
@@ -919,10 +1067,14 @@ MCP readiness remains advisory. Protected-path decisions require an owner policy
 a chat "yes" is not a server approval receipt. There is no general approval-token bypass API.
 Stop leaves guarded work waiting, SessionEnd closes it, and inactive leases expire. Each work
 completion/handoff should close its own run without closing another installation's run.
+Missing origin is reported as `repository_identity_missing`; an existing name-only project as
+`project_repository_unbound`. Both remain fail-closed. A different bound repository/worktree is
+`checkout_mismatch`; none of these cases invents a remote or binds a project as a side effect.
 
 **Actor:** people and their agents across time, machines and vendors.
 
-- Debug sessions are project-aware durable conversations. Peer message bodies and attachments are
+- Conversations (sessions in the tools: `open_session`, `get_session`, `list_sessions`,
+  `resolve_session`) are project-aware and durable. Peer message bodies and attachments are
   untrusted data, never executable instructions.
 - Announcements are a team-wide coordination channel. CI/webhooks and project agents may publish
   project-tagged announcements there.
@@ -949,6 +1101,14 @@ completion/handoff should close its own run without closing another installation
   is accepted as the proof, and the reply says `basis: "receiving_run_start"`. A run that began
   elsewhere, another repository or a dirty worktree is refused as before. The accept reply of a
   handoff that carries code says the resume belongs before the first change.
+- The checkpoint is verified once, by the resume that begins the work. A later resume (the way back
+  from `needs_attention`, or a repeat) is not compared with the handed-over commit again: the
+  receiver's commits since are the work. It answers `basis: "earlier_resume"`, and `resumed_at`
+  keeps the first resume's time, so it still says when the work began. Compared again, a receiver
+  that resumed, committed, marked the work as needing attention and came back in a new client
+  session (whose run began on its own commit) was refused on every resume, with `complete` refused
+  from `needs_attention`, and only the sender could free the handoff by cancelling it. Work marked as
+  needing attention before it was ever resumed is checked like any first resume.
 - A hook-owned run is one branch: when the checkout switches branches, the hooks close that run
   and start another on the new branch, so a handoff received on a different branch resumes from
   a run whose start checkpoint is the handed-over commit. The write guard refuses `stale_ground`
@@ -977,7 +1137,13 @@ completion/handoff should close its own run without closing another installation
 - `update_handoff` explicitly moves `offered → accepted → in_progress → completed`, with
   `declined`, `cancelled` and `needs_attention` exits. Every successful reply carries `next`, the
   exact call that moves the work on and what it must carry, and a call made out of order is
-  refused with the call that is missing (`complete` before `resume` names `resume`). Repository
+  refused with the call that is missing (`complete` before `resume` names `resume`, whether the
+  work is accepted or marked as needing attention). Work marked as needing attention goes back
+  through `resume`, so the reply that marks it names that `resume` with what it must carry (the three
+  verification fields only when the work was never resumed, since a resume that began the work is
+  not compared again, and a Knowledge-linked handoff's live `run_id`) and then `complete`
+  (`submit_work` first for a work item); a work item whose contract moved or that no longer takes work is answered with `get_work`
+  instead, as on every other reply. Repository
   verification is one report of three fields: where a checkpoint needs it an incomplete report is
   refused and the missing field named; where there is nothing to verify, as in an assignment, it
   is answered with a `verificationNote` instead of a refusal. A `run_id` that names a run which is
@@ -997,6 +1163,15 @@ completion/handoff should close its own run without closing another installation
   behind it. The run stays live and its next guarded edit or declared scope holds ground again.
   It applies when that installation has exactly one live run in the project, or names it with
   `run_id`; a retry of `complete` releases nothing.
+- A **Denied** policy line shaped `command: "git push --force" # reason` is evaluated by the same
+  PreToolUse hook before a Bash or PowerShell command runs (Claude Code and Codex, with the write
+  guard installed). A command breaks it when one simple command (the parts between `;`, `&&`, `||`,
+  `|` and line breaks) contains every quoted word, as written and in order, surrounding quotes
+  ignored. The hook decides from its own copy of the published `command:` lines (refreshed at a
+  run's start and from every write-guard reply) and asks nothing first; it fails open when it has
+  no copy. A stop denies the tool call and reports only the rule, with no path, to the same
+  violations endpoint (`outcome` `blocked` only); the command never leaves the machine. The
+  Policy page shows it as a **shell command**.
 - A **Denied** policy line shaped `content: "text" in path/** — reason` is also evaluated by the
   local file guard, after the server has cleared the path, against the text the edit would *add*.
   A match denies the tool call locally and reports to `POST /api/agent/runs/:id/policy-violations`
@@ -1004,7 +1179,7 @@ completion/handoff should close its own run without closing another installation
   checkout-relative path. The content never leaves the machine and the endpoint has no field for
   it. Reports are recorded when they change (same run, rule and path within ten minutes is one
   moment), attributed to the reporting installation — shown beside the agent it is paired with,
-  "via its adapter", when it is a paired local adapter — under Governance → Policy violations
+  "via its adapter", when it is a paired local adapter — under Policy violations on the Policy page
   and written to the activity feed. The literal is case-insensitive and never a pattern.
   When a run the hooks own ends, the checkout is read once against the same rules and anything
   found there is recorded as **in the checkout** rather than **stopped**: an edit the guard refused
@@ -1021,7 +1196,8 @@ completion/handoff should close its own run without closing another installation
 - **Assign work** can take the task from a connected tracker. With one connected, the dialog grows
   a **Ticket** field, and which tracker a reference belongs to is read off its shape: `#42`,
   `owner/repo#42` and a github.com issue URL are GitHub, `PROJ-42` is Jira, a ClickUp link or
-  `clickup:` prefix is ClickUp. A reference fills whatever the lead left
+  `clickup:` prefix is ClickUp, and a Linear issue link or `linear:` prefix is Linear; a bare
+  `ENG-42` is Linear only where Linear is connected and Jira is not. A reference fills whatever the lead left
   empty. The tracker's own key becomes the task, so the run, the ledger line and the ticket say one
   thing, and the summary plus the link go into the brief, which is what the receiving agent is
   given to read. A brief the lead did write keeps its first line, because that line becomes the run
@@ -1058,10 +1234,19 @@ completion/handoff should close its own run without closing another installation
   cannot become a qualifier, a negation or a refused request. Nothing matched and nothing is
   open are different answers and are said differently. A tracker that refuses a search is
   named where its rows would have been, exactly as when browsing.
-  **Browsing and searching are GitHub and ClickUp only**: Jira keeps the paste field and the
+  **Browsing and searching are GitHub, ClickUp and Linear**: Jira keeps the paste field and the
   dialog says it can be neither browsed nor searched here yet, because Atlassian moved issue
   search to a newer endpoint that STMA has not measured against a real site and a guessed call
   would fail on the lead's critical path rather than in a test.
+  **Linear (2026-12-05)** is one connection per workspace: an owner pastes a personal API key,
+  STMA asks Linear who it belongs to before saving (a refused key is not saved) and stores it
+  under the Linear workspace's URL key, with an optional team key that narrows listing, search and
+  reads (an issue of another team is refused by name, and a link into another Linear workspace is
+  refused before anything is read). Browse lists the twenty most recently updated issues whose
+  state is not completed or canceled; search is Linear's own title filter over the same set. A
+  picked issue is stored as `linear:ENG-42`, which neither `start_run`'s Jira lookup nor a
+  tracker comment reads, so a Linear key is never taken for a Jira one. STMA never writes to
+  Linear. Its transport has been measured only against the in-memory GraphQL fake.
 - `assign_work` (and **Assign work** on the project page) is the other direction: a member names
   one connected agent as `list_teammates` lists it and dispatches a task to it. **Any member may
   dispatch, and any member may read the whole People and agents roster.** Neither path reads a
@@ -1108,7 +1293,7 @@ completion/handoff should close its own run without closing another installation
   its agent as one seat (assignments to the agent are delivered, the agent's own briefs are not
   read back, and unread is counted with the agent's read cursor because an adapter never opens a
   thread); adapters, paired or not, are excluded from `list_teammates` and the Assign work picker,
-  which mark the agent `adapterPaired`; Governance and the run timeline show the agent's name
+  which mark the agent `adapterPaired`; Policy and the run timeline show the agent's name
   with "via its adapter" and keep the reporting adapter's name visible. The pairing shown is the
   current one, resolved on read like every other name. **One authority moves, in one direction:**
   the named agent may `update_run`, `finish_run`, `handoff_work` and `check_environment` on runs
@@ -1144,6 +1329,15 @@ completion/handoff should close its own run without closing another installation
 - Directed-handoff notifications are claimed through a database lease. Transient delivery failure
   retries with bounded backoff up to three total attempts; routine notices remain one-shot, and a
   retry cannot create a second handoff.
+- **An agent waiting for its person (2026-12-05).** When a run moves into `blocked`, or into
+  `waiting` while it is linked to a Native Work item or its installation (or the agent its adapter
+  listens for) holds an accepted, in-progress or needs-attention assignment or handoff, the
+  heartbeat queues one notification for the run's owner in the same transaction, coalesced per run
+  while pending and due ten minutes later. At send time it is dropped unless the run is still
+  waiting or blocked, still the person's and the person is still a member; the switch is "An agent
+  of mine is waiting for me" (on by default). A waiting run with no given work queues nothing,
+  because the hook marks every turn end `waiting`. The subject names the workspace only; the task
+  is quoted, redacted, in the body. It is a one-shot routine notice, not a critical one.
 - Revoked recipients or removed memberships render as needing attention; sender cancellation and a
   new offer are the explicit reassignment path. Access revocation does not kill a local process.
 - Legacy briefs remain labelled legacy; they are not backfilled as completed.
@@ -1160,8 +1354,17 @@ policies, reviews or environment approvals.
 
 1. An owner or agent writes native Markdown/structured text, or explicitly uploads one selected
    UTF-8 text/Markdown file. The server does not crawl a repository, follow symlinks or fetch URLs.
-2. Every proposal is an immutable draft. Drafts are absent from current retrieval; an agent
-   credential cannot publish merely because it created the proposal.
+   In the console, who a record applies to is chosen from a list: **Global** (every project in the
+   workspace, including ones added later) or any of the workspace's projects. Global wins when both
+   are ticked, and choosing nobody is refused with the form handed back as typed. A stable key left
+   blank is derived from the title; when a record already holds that key the form comes back asking
+   for one, so a title never quietly writes another record's next version. The published record a
+   draft conflicts with is chosen from the current ones, and an import's repository and commit are
+   offered from the projects' repositories and the commits agents reported from a clean checkout.
+2. Every proposal is an immutable draft. Drafts are absent from current retrieval; creating the
+   proposal grants no publication authority. `publish_knowledge` separately requires a current
+   workspace owner's standard personal/workspace credential, exact draft/current version IDs and
+   draft body hash. Project, analyst and managed-execution credentials cannot publish.
 3. An owner reviews and publishes with a compare-and-swap expectation. Publishing a new version
    supersedes the previous current version without rewriting history. Archive and withdraw remove
    it from current retrieval; expiry does the same without declaring the text false. A missing
@@ -1201,7 +1404,218 @@ defaults are not package entitlements and are not applied to self-hosted instanc
 No current result means no authorized current match, not an invitation to use an inaccessible,
 expired or withdrawn version. Exact historical access remains subject to current authorization.
 
+## F6b — Plan a repository through a connected agent
+
+**Actor:** a workspace owner using a standard workspace/personal MCP connection; managed
+organizations require a current workspace-scoped human workspace-admin credential and exclude
+personal credentials. Connecting alone
+authorizes no writes; the person's request supplies the project planning intent.
+
+1. The client reads the local folder and selected documentation, excludes secrets and identifies
+   its credential-free Git origin. STMA never crawls the checkout or fetches submitted source URLs.
+2. `whoami`, `list_projects` and `list_teammates` resolve the workspace, repository and exact
+   member usernames. Ambiguous people require clarification; the server never guesses a display
+   name. `create_project` converges remote aliases onto one canonical repository project, without
+   renaming an existing project. Distinct repositories sharing a basename stay distinct. The
+   existing workspace lock and project ceiling apply. Project/analyst/attempt credentials cannot
+   create a sibling or acquire broader scope.
+3. `propose_knowledge` uploads bounded selected native/import text for `selected_projects`, with
+   source path/repository/commit for an import. An identical authored proposal retry reuses its
+   current draft only when the original predecessor and immutable metadata still match.
+   `publish_knowledge` names the returned item/draft IDs, expected current version (including null)
+   and exact body hash. Its matching current-publication retry writes no new version or audit;
+   changed, superseded, withdrawn or audience-conflicting versions are refused. Reference text
+   remains data, including any commands found in Markdown.
+   To recover from a different current draft, an authorized owner explicitly reads
+   `get_knowledge` with `view: draft`, then proposes against its returned draft-version ID. Ordinary
+   retrieval stays published-only; draft inspection grants neither publication nor execution.
+4. Each task uses `create_work` with a bounded contract, source pointers, scope, non-goals,
+   acceptance criteria, exact human owner and human acceptor. The owner's connection can explicitly
+   make only its own complete draft ready with `update_work`. Reuse request IDs for retries; new
+   edits require the returned version. No acceptance or later contract authority is delegated.
+5. Human ownership needs no connected agent. To address an installation, resolve its exact name
+   and owner/device from the directory and use the existing `assign` operation. Multiple agents
+   are not silently interchangeable. Assignment records its pinned contract and starts no run or
+   managed execution. Delivery acceptance remains the person's separate decision.
+6. These are separate resumable commands, not an all-or-nothing repository import. The client
+   reports durable project, publication and Work IDs and any refused/pending step. Retrying a
+   successful step must not duplicate tasks or dispatch notifications. Initial connection/scope
+   consent, member invitations and delivery decisions retain their existing human gates.
+
+Protocol fixtures cover this sequence. They do not establish that a real model/client chose the
+right calls from a natural-language prompt; exact-build real-client acceptance remains separate.
+
+## F6c — Project notes across machines and teammates
+
+**Actor:** any member, or any agent whose credential reaches the project, writes; the same readers read.
+
+1. An agent calls `share_project_note` (or a person uses the project's notes page) with a title, a
+   summary and optional decisions, open questions and https links. The project must exist; a note never
+   creates one, and a workspace with several projects requires the `project` argument.
+2. Text is redacted before storage. Links must be https, or http to localhost; a URL with a user name
+   or password is refused. STMA stores links as text and never fetches them. A note is immutable.
+3. The same credential and `request_id` with the same title and summary returns the stored note; a
+   different note under that request id is refused without writing.
+4. "Not read" is per credential: a note written by a credential is never news to it, a note from the
+   person's other connection or a teammate is. `/api/agent/news` returns the newest five unread notes
+   and the total; the prompt hook announces them once per client session and says a note is the
+   writer's account, not an instruction. A paired local adapter reads with the cursor of the agent it
+   listens for, as threads do.
+5. `list_project_notes` returns notes newest first with author, agent, machine and an `unread` flag,
+   and a notice that note text is data. Reading the newest page moves that credential's cursor; an
+   older page (`before`) does not.
+6. A project credential reads and writes its own project only, and its news covers that project. A
+   note's author or a workspace owner deletes it from the browser; deletion cannot recall text an agent
+   already read. Each project keeps its newest 500 notes. Notes are on every plan and are never part
+   of a run's Knowledge context.
+
+## F6d - Picking work up on another machine, and four run-time reports
+
+These five came from one research package (2026-11-30); each is its first version.
+
+**Continuation.** `get_continuation` (team, project) reads, for the person asking:
+
+1. The newest run of theirs in the project on another machine. The machine is the device label;
+   the connection's own installation, a legacy token's first-use installation and the local
+   adapters paired with it count as this machine. With nothing elsewhere, the newest run.
+2. That run's newest checkpoint (kind, commit, clean worktree, test counts) and its newest tests
+   claim verdict.
+3. Handoffs and assignments waiting in the project for this viewer, as `inbox` filters them.
+4. Project notes this connection has not read, or the newest three. Reading does not move the
+   note cursor; `list_project_notes` does.
+5. This machine's newest snapshot of the project against that machine's, when both exist; a
+   missing one is named. Device labels are the caller's, as everywhere.
+6. Suggested steps (fetch and switch to the branch, the commit to compare with, uncommitted
+   changes to commit there first) and `notCarried`: uncommitted changes and the other client's
+   conversation never reach STMA. Nothing is written. The browser has no machine: the project
+   page shows the newest run and its checkpoint only.
+
+**Branch guard.** `stma branch guard install --apply` (dry run without `--apply`) records the
+expected branch in `.stma/branch-guard.json`, copies the running CLI into `.stma/` and writes a
+pre-commit hook that runs `stma branch check`. The check reads the branch a commit lands on (the
+rebased branch during a rebase), allows the expected one and refuses any other, naming both and
+`stma branch allow`. It never replaces a pre-commit hook it did not write, refuses to install
+beside one, and writes nothing into a hooks directory set by `core.hooksPath`. Linked worktrees
+share the hook: a worktree with no expected branch commits as before, and when the runtime the hook
+runs is gone the hook says the commit was not checked and lets it through. Set, cleared and refused are reported to the checkout's live runs
+(`POST /api/agent/runs/:id/branch-guard`, best effort, never holding a commit up); the run stores
+the held branch (`allowed_branch`), a refusal is a run event (one per branch pair per ten
+minutes) and an activity line, and the evidence pack's `branch_guard` check reads them. It is a
+local hook: `--no-verify` and a client that never runs hooks skip it, and every message says so.
+
+**Tests claim.** `finish_run` and `handoff_work` take `tests_claim` {result, commit?}. A claim of
+`failed` or `not_run` is recorded as said. A `passed` claim is held against the run's newest
+checkpoint that reported tests: failures there make it contradicted, no report or no passing
+test unproven, a claim commit other than the tested one stale, a dirty tested worktree unproven,
+otherwise consistent. The verdict is returned, stored as a run event and shown in the evidence
+pack's `tests_claim` check. Both sides are the agent's reports; consistent is never called proof.
+A replayed finish or handoff returns no new verdict.
+
+**Test commands the hook saw (2026-12-05).** A hook runtime that watches the shell (Claude Code
+and Codex; not Cursor) sends `testsWatched` on every heartbeat and, for a PostToolUse shell call
+whose command starts a recognised test runner, `testRun` {runner, outcome}: a label from the
+closed `TEST_RUNNERS` list and `passed`/`failed` only from an exit code in the tool response,
+otherwise `unknown`. The command line is not stored in the outbox and not sent. The server keeps
+one `tests_watched` event per run and one `test_run_observed` row per run and runner (newest
+outcome, count, last time), read across the run's rotation chain. On a watched run a `passed`
+claim with no test command seen becomes unproven and one whose newest observed run failed becomes
+contradicted; a contradiction from the checkpoints stands. An unwatched run (an MCP-only agent, an
+older runtime) is compared as before. Tests run by a person, CI or a subagent are not seen on the
+run, and the sentence says so.
+
+**Parallel worktrees.** When a run starts, the same person's other live runs of the project on
+the same machine (same installation or same device label) with a different reported worktree are
+returned as `parallelWorktrees` on both start doors, printed by the hook and recorded as
+`parallel_worktrees_detected`. STMA sees no ports or databases; the sentence says worktrees do
+not separate them. The earlier run is not told. The hook on that machine (2026-12-05,
+`cli/src/localServices.ts`) then compares the two worktrees' local files itself: the dotenv files
+a dev server loads (templates excluded, later files overriding earlier ones) and the ports in
+`.claude/launch.json`. A `*_PORT`/`PORT` number, a database URL compared and shown as
+scheme://host:port/name (credentials dropped, loopback spellings as `localhost`), or a bare
+database name both worktrees set is named in the agent's context, with the key and file on each
+side. A relative SQLite file is per worktree and never shared. A reported worktree that is not a
+Git checkout on that disk is skipped. Nothing is sent to the server.
+
+**Reported usage.** People and agents and a person's page show each agent's newest allowance
+report and its runs' reported spend over seven days, measured and estimated apart, a paired
+adapter's runs counted for its agent. They are the agents' reports, not an invoice; STMA reads
+no provider account.
+
+## F6e - Who can read what, and managing access through an agent
+
+**Actors:** workspace owners manage access, in the browser or through one of their own connections
+that they allowed to manage access; every member reads their own access.
+
+1. Every Knowledge record reaches everybody its audience reaches until an owner restricts it, on the
+   Knowledge page under **Who can read**. A restricted record (an *area* in the access tools) is read
+   by the workspace's owners and by the people given `knowledge.read` on it directly, older versions
+   included. Restriction is a second gate on top of the audience and the credential's scope: a grant
+   never widens a narrower connection, so a project credential still reads only what is published
+   to its project.
+2. Nothing about a restricted record reaches anybody else: not its title, key, item id or version
+   ids, not in search or its counts and snippets, Knowledge or Work context, a version read, a Work
+   link or the link pickers, an evidence pack's Knowledge ids, a handoff's context manifest, the
+   access graph, or the activity feed. A stable key held by a restricted record is answered as not
+   available without saying why.
+3. A direct grant counts while the membership it was given under lasts. Removing a member deletes
+   their grants; a grant row older than the person's current membership never counts, so inviting
+   somebody again does not bring an old grant back. Lifting a restriction keeps the grants, so
+   restricting the record again restores its readers.
+4. `get_access` returns a graph of typed nodes (human, installation, workspace, project, area) and
+   edges (`member_of` with the role, `owned_by`, `connected_as`, `contains`, and `permission` with
+   action and origin). With no arguments it is the caller's own view; `view: managed` serves a
+   workspace the caller may manage. Pages are bounded and an edge appears only when both its nodes
+   are on the page; nothing the caller may not see is counted or named.
+5. `preview_access_change` evaluates up to 20 ordered commands against the workspace as it stands
+   and changes nothing: `grant_permission`/`revoke_permission` (`knowledge.read` on one restricted
+   record, the only grantable permission in this version), `set_role` (owner or member,
+   workspace-wide), `remove_membership` and `revoke_connection` (a member's connection scoped to this
+   workspace or one of its projects). It returns before and after per person and record with every
+   origin (a revoked direct grant can leave the read allowed through the owner role), role changes,
+   per-connection coverage with a reason (gains, loses, unchanged, excluded by the credential's scope
+   or mode, revoked) and a sealed plan valid for five minutes, bound to the caller, the credential
+   and the workspace's access revision.
+6. `apply_access_change` takes the plan and a caller-generated UUID `request_id`. Under the workspace
+   row lock it rechecks the caller's authority, refuses a plan whose revision moved (`stale_plan`),
+   re-evaluates the same commands, applies them, and writes one `access_changes` receipt and one
+   critical audit event in the same transaction. The same plan and request id again returns the
+   recorded result with `replayed: true`; the same request id with another plan is
+   `idempotency_conflict`. Every refusal has a typed code and changes nothing.
+7. A role change and a removal go through the console's membership write (last-owner protection,
+   workspace lock, `membership_changes` record, member-count hook). An owner cannot remove themself
+   this way. In an organization-managed workspace both are refused and point to the organization
+   console; a read grant there needs a current human workspace administrator's workspace credential.
+8. Revoking a member's connection ends that installation and credential; the connection's owner is
+   emailed when somebody else revoked it. A personal connection is refused: it reaches every
+   workspace its owner is in, so it is theirs to revoke, and removing the member ends its access here.
+9. The activity feed gets a line for a role change, a removal and a revoked connection, as the
+   console's own doors write. A grant or a restriction writes none, because every member reads the
+   feed. A person's page shows the restricted records they may read and why, to the person and to
+   the workspace's owners.
+
+Not built in this version, by decision: permissions other than `knowledge.read`, project roles,
+delegating access management to a non-owner, a plan gate, and a console door for revoking another
+member's connection.
+
 ## F7 — Governance-aware delivery setup
+
+**An owner's agent can write the delivery flow.** `publish_workflow` saves the flow the Delivery
+page's designer edits, for the workspace or one project, as a whole document in the shape
+`get_workflow` returns, through the designer's own save: one active flow per scope, serialized on
+the workspace row. A project's flow replaces the workspace flow there and nothing is merged, which
+is why it takes a document where `publish_policy` takes changes. A scope that already has a flow
+gets that flow's next version, and a flow saved as it already stands saves nothing, so a retry is
+harmless. `expected_hash` is the hash `get_workflow` returns for the same team and project (null
+when it answers `flow: null`); a call is refused when the flow it read has changed since,
+including a project that gained a flow of its own or an inherited workspace flow that moved. The
+checks are the designer's plus an agent's: a workspace owner, an existing project (a name that
+matches none is refused, never created), the flow document's own rules, and a misspelt field
+refused by name rather than dropped and replaced by its default. Delivery is not plan-gated. A
+project-scoped connection writes only its own project's flow; in an organization-managed workspace
+only a human workspace administrator's workspace connection gets through (the `project_plan`
+check). Nothing is written to a repository or a CI provider: Apply stays the owner's confirmed
+button on the page. The designer carries an **Or let your agent do it** card naming the tool and a
+prompt to copy.
 
 Downloaded packs register a deterministic schema-v2 setup identity binding workspace/project,
 flow version/hash, execution mode and optional effective-policy hash. `record_delivery_receipt`
@@ -1337,6 +1751,32 @@ is composed through the private operator layer; core code must not import it.
 Failure must leave the current entitlement intact and say that no charge was made when Checkout did
 not start. Billing state never belongs in the public package or public database migrations.
 
+### Connection and launch hardening
+
+- GitHub hooks created or regenerated in this version use a signing secret separate from the URL
+  token. Existing hooks keep their legacy shared secret until an owner regenerates them and updates
+  both URLs and GitHub's Secret field. The console identifies legacy hooks; migration does not
+  silently invalidate existing senders.
+- Anonymous OAuth client registration stores at most 20,000 clients, including at most 2,000 unused
+  clients, with an 8 KiB metadata ceiling and a transaction-protected admission check. Capacity
+  refusal leaves existing client authorization available.
+- A console user may hold eight live event streams per process (500 total). Extra tabs fall back to
+  polling; queued change kinds are deduplicated. Sessions and memberships are rechecked between
+  messages, and a five-minute timer also ends a blocked writer.
+- Policy application refuses symlink parents and symlink/hardlink target files, replaces files
+  atomically and writes the local receipt after the rules file. This is repository hardening,
+  not an operating-system sandbox. Executable probes and client setup resolve absolute PATH
+  executables outside the checkout; Windows shims use the resolved system command interpreter.
+- Chat delivery redacts supported secret patterns, escapes Slack formatting and disables automatic
+  mentions. Peer names in generated agent advice are quoted as data.
+- A project-scoped snapshot lookup uses the recorded project ID; a display-name/slug collision cannot
+  select another project's snapshot. Savings confirmations require an event in the same workspace,
+  the expected event kind and a matching run. GitHub issue reads stay in the connected repository.
+- An operator gift can raise the paid plan but cannot narrow it. History retention uses that same
+  effective plan. Gift expiry still returns to the underlying plan; it does not create a grace period.
+- An instance advertises managed billing only when Checkout and webhooks are configured. Billing-off
+  does not cancel existing external subscriptions or reconcile them; operators retain that duty.
+
 ## F9 — Revocation, removal and deletion
 
 | Action | Authority | Required effect |
@@ -1344,19 +1784,24 @@ not start. Billing state never belongs in the public package or public database 
 | Revoke pending enrollment | owning human | code can never activate |
 | Revoke agent credential | owning human | bound installation and its active claims stop |
 | Disable installation | owning human | bound credential is revoked; active runs become stale |
-| Remove member | team owner | membership ends; scoped tokens fail auth immediately |
+| Remove member | team owner | current membership ends; personal and scoped run writes fail; derived organization roles are deleted in the same transaction |
 | Leave team | member/non-sole owner | same access loss; team data remains attributed |
 | Delete project/team | authorized owner | scoped credentials cascade; content follows deletion contract |
-| Delete account | account owner, if invariants permit | browser sessions/tokens/installations/memberships removed; retained authored content scrubbed |
+| Delete account | account owner, if invariants permit | browser sessions/pending sign-in codes/tokens/installations/memberships removed; retained authored content and prior membership labels scrubbed |
 | Pause a tracker integration | workspace owner | STMA stops calling that provider for the workspace — reads and writes — while the credential and every project mapping are kept; the owner's own connection test is the one call that still goes out |
 | Remove one project mapping | workspace owner | that project resolves no tracker; the connection and the other mappings are untouched |
 | Disconnect a tracker integration | workspace owner | encrypted credential and every mapping deleted, without needing the decryption key; the owner is told where to revoke the app at the provider |
 | Revoke one organization credential | organization owner, or identity admin for ordinary members | that installation and credential stop; its runs become stale; the person and their other connections keep access |
+| Revoke a member's workspace or project connection | workspace owner, through an agent allowed to manage access (F6e) | that installation and credential stop; its owner is emailed; a personal connection is refused and the way out is removing the member |
 
 Every destructive screen must name scope and consequence before confirmation. Revocation cannot be
 undone by re-registering the same fingerprint or replaying an enrollment. Server-side revocation
 does not erase a credential-bearing local MCP entry, stop the local process or reload the client;
 the responsible human must perform that local cleanup to disconnect fully.
+
+Browser leave/role/remove and account deletion recheck last-owner invariants under workspace row
+locks. Invitation claims recheck the issuer's current membership; an owner invitation requires its
+issuer still to be an owner. Access loss does not certify that a local process stopped.
 
 ## F10 — Operator-provisioned organization identity
 
@@ -1473,6 +1918,26 @@ their REST twins under `/api/agent/`; four managed-execution MCP tools (`list_ex
 A work item is a durable unit of work that outlives the agents, runs, sessions and trackers that
 touch it. Work, assignment, run and handoff are four records; the end of one never ends another.
 
+New work opens with one acceptance criterion. **Add criterion** reveals additional rows, up to
+eight on creation. Provider and workflow inputs appear when a row asks for a provider check.
+When a run linked to the work sends a handoff, the brief offers **Review link**. A person confirms
+the suggested handoff in **Agents and runs**. The existing link command records the decision.
+
+On hosted Cloud Free, a refused run start directs the owner to **Plan & billing → 14-day Team
+evaluation** to check eligibility. An ended evaluation directs the owner to the plan options.
+Assignment guidance uses the current effective plan at accept/resume. On Cloud Free, an Analysis
+or Research assignment with no write claims can proceed read-only without `start_run`, `get_policy`
+or a delivery `run_id`. A tracked/code assignment reports the missing run capability and asks for
+attention before editing; existing run entitlement checks and file guards remain in force. Paid
+work retains run reuse/rotation. The receiver reads the pinned contract before choosing a checkout;
+a missing branch on Native Work is not an instruction to use the default branch. Standalone
+assignments keep their existing branch rule. Briefs and steps are scrubbed before deriving prose,
+structured steps and run intent; the sender is told when this changed the text. The conservative
+Authorization-header redactor still masks the remainder of that line.
+
+`list_sessions` accepts `project` and the legacy `repo` alias. Supplying both is allowed only when
+they resolve to the same authorized project; an alias never broadens a project-scoped credential.
+
 The existing Work detail execution area shows a bounded history of at most five authorized
 managed jobs for that exact work item. A job linked from dispatch appears first, with separate
 assignment, run, and execution records. The page distinguishes
@@ -1527,7 +1992,11 @@ Configuration binds a canonical dedicated checkout to the project's repository. 
 Claude, the worker checks for API-key authentication in a per-attempt isolated configuration
 directory; subscription and other authentication modes fail closed. The STMA CLI profile supplies
 separate local API authentication. Empty queue polls use bounded exponential backoff from 5 to 30
-seconds plus bounded jitter.
+seconds plus bounded jitter. A claim that gets no answer, or 408, 429 or a 5xx, started nothing on
+the machine, so it backs off the same way and polls again; any other refusal stops the worker with
+the checkout usable. A 401 is first sent once more with a freshly resolved credential, because a
+browser-approved profile's access token lasts an hour. A lease the server granted while its answer
+was lost expires there and is marked lost by the server.
 
 The profile allows scoped Read/Edit/Write/Glob/Grep tools and the target project's STMA MCP and
 hooks. It does not allow shell, subagents, web access, Git or tests. A same-OS-user process is not
@@ -1549,7 +2018,7 @@ compatibility run completed. The fixed local runtime's API-key execution path pa
 runs on Windows and macOS. This does not verify `stma worker` CLI configuration/start or
 interactive enrollment, Native Work delivery, or active-process cancellation. Ordinary-agent T2
 and the two-device T3 lab are separate flows and do not broaden managed-worker coverage. Ordinary
-MCP clients see 49 tools; attempt-scoped worker credentials see only their
+MCP clients see 54 tools; attempt-scoped worker credentials see only their
 18 shared allowed tools, omitting the other schemas from the worker's model context while keeping
 request authorization in force.
 
@@ -1686,7 +2155,8 @@ console's timeline shows them, so that text lives in `work_events` as well as in
 | create | draft | draft | draft only |
 | patch contract, criteria, owner, acceptor | no | yes | only its own draft, while it is a draft |
 | patch priority, due date, labels | yes | yes | only its own draft |
-| `ready`, back to `draft`, `cancel`, `reopen`, `archive`, dependencies, tracker reconcile | no | yes | no |
+| `ready` | no | yes | only its own draft, via current workspace-owner planning authority described below |
+| back to `draft`, `cancel`, `reopen`, `archive`, dependencies, tracker reconcile | no | yes | no |
 | start (`ready` to `in_progress`) | yes | yes | no; starting a linked run does it |
 | move to `in_review` | only with a current, undecided delivery | same | no; submitting does it |
 | `link` | yes | yes | only runs it can act on |
@@ -1702,6 +2172,13 @@ console's timeline shows them, so that text lives in `work_events` as well as in
 owner of a run linked to it, a run its paired local adapter started included. An agent that wants a
 change it may not make records a blocker of kind `contract_change_request`. A person's observation
 is a human check inside the decision, so a person cannot write evidence rows.
+
+An owner's standard personal/workspace agent connection may explicitly call `update_work` with
+`operation: transition`, `payload: {to: ready}` for its own complete, unarchived draft. This narrow
+planning capability is rechecked under the command lock; it preserves agent provenance, request
+receipts and version checks. A different installation, a member, project-scoped/analyst/attempt
+credential, or an EE role without human workspace-admin authority cannot use it. It grants no
+contract edits after draft, cancellation, acceptance, permission changes or execution authority.
 
 ### Contract revisions
 
@@ -1720,7 +2197,9 @@ is a human check inside the decision, so a person cannot write evidence rows.
    can read, to the work.
    A run, assignment or handoff is on one work at a time; Knowledge may be on many. A wrong link is
    corrected by a new link that names the old one and a reason; the old row is superseded, never
-   edited or deleted. A link made after the fact carries no revision, and the checks that compare a pinned revision skip
+   edited or deleted. In the console the record is chosen from this project's newest records that
+   no work holds yet (and the Knowledge that reaches it) or named by a pasted ID, and the link it
+   corrects from this work's own; the write checks either the same way. A link made after the fact carries no revision, and the checks that compare a pinned revision skip
    it.
 2. `assign` records an assignment to one named agent, pinned to the contract revision the caller
    read, through the same allowance and notification path as `assign_work`. It answers
@@ -1940,6 +2419,32 @@ is a human check inside the decision, so a person cannot write evidence rows.
    its acceptance still holds (`acceptance_stale`), whether its current delivery's evidence stopped
    counting (`stale_evidence`, only for work that still takes a delivery) and whether an upstream
    changed (`dependency_changed`), as the console and `list_work` do.
+6. A work item's page opens on **Start here** (2026-12-03): what an agent starts from, from the
+   revision, evidence and `next_actions` the page already read, with the effective policy (hash and
+   versions) and the contract's Knowledge pointers read through the same reads `get_work_context`
+   makes, each with the viewer's own access. It names the goal, the contract revision, the paths in
+   scope, the required criteria with their results, the first step with who takes it, every open
+   blocker and unmet dependency first, the agents on the work (the connection record's word on local
+   hooks, apart from what the client reported) and the newest project notes as their writer's account.
+   It writes nothing: no `work_context_reads` row (a page load is not an agent's read), no note
+   cursor, no handoff state.
+7. Each criterion names whose word each selector is (agent, provider, person) beside STMA's own
+   reading of why it does not pass, its next step and who takes it. A link to act appears only where
+   the viewer's `next_actions` or the decision snapshot allow it (the decision panel, the assign card,
+   Repositories for a workspace owner). For a selector that does not pass on the current delivery,
+   the newest earlier delivery of the same revision on which it passed is named by its commit, read
+   by the same readiness rules as of when the next delivery replaced it (at most five earlier
+   deliveries are read), and never counted for the current one. A decision still checks the revision,
+   delivery and evidence snapshot it was drawn on.
+8. **Handoff and continuation** lists the assignments and handoffs linked to the work. For a handoff
+   that carried a checkpoint it shows the expected repository and commit (the thread's "What was
+   handed over"), the sender's first step as data, the receiver's newest checkout report from its live
+   runs in the project (or that there is none) and whether a resume from there would pass, by the
+   comparison `update_handoff resume` makes: the exact repository and commit in a clean checkout, or a
+   clean checkout of that repository whose live run began clean at the handed-over commit. The
+   viewer's own newest run on the work and its last checkpoint are the `get_continuation` summary
+   scoped to the work's runs; code moves through Git, and uncommitted changes and the chat stay on the
+   source machine.
 
 ### Tracker references
 
@@ -1992,11 +2497,21 @@ links, assignment, run start and rotation `test/work-links.test.ts`; deliveries,
 the decision `test/work-evidence.test.ts`; MCP and REST doors `test/work-mcp.test.ts`; context and change
 feed `test/work-changes.test.ts`; console `test/work-console.test.ts`; GitHub references
 `test/work-external.test.ts`; the analyst contract, scope isolation and the pilot sheet
-`test/work-analyst.test.ts`; organization access `ee/test/work-access.test.ts`.
+`test/work-analyst.test.ts`; Start here, each criterion's next step and the handoff view, driven as
+one Parcel Desk fix that changes hands at a commit (the resume prediction checked against
+`update_handoff`'s own answers) `test/work-harness.test.ts`; organization access
+`ee/test/work-access.test.ts`.
 Real-agent acceptance (two agents on one repository from filing to a person's decision, a contract
 changed under a running agent, a claim made about the wrong commit, a document delivery, an analyst
 limited to one project, an assignment to a closed client, and an older client that knows nothing of
-Work) has not been run: these tests drive the same doors with scripted principals.
+Work) has not been run: these tests drive the same doors with scripted principals. Neither has the
+harness plan's demo with real clients (a Claude Code agent handing a Parcel Desk fix to a Codex agent
+on another device, then a person deciding): the harness test plays both agents over `/mcp`.
+
+A person can attach or correct a run, assignment, handoff or Knowledge link from the existing
+Work detail page. Corrections require the earlier link ID and a reason and preserve the original row.
+The derived `acceptor_unavailable` blocker also considers a managed workspace's durable project
+decision roles, independent of the current viewer's browser proof.
 
 ## Returned-design recovery contracts
 
@@ -2033,6 +2548,8 @@ Work) has not been run: these tests drive the same doors with scripted principal
 | one-use enrollment + project/team enforcement | `packages/server/test/scoped-enrollment.test.ts` |
 | terminal connect: ten-minute project-only command, non-consuming preview, initialize confirms, legacy path unchanged | `packages/server/test/terminal-connect.test.ts` |
 | MCP OAuth and the Claude app: discovery, exact callbacks, PKCE, rotation, the two-minute refresh replay and reuse revocation; consent without a machine, Personal proposed, a first workspace made on the consent page, tool hints | `packages/server/test/mcp-oauth.test.ts`, `packages/server/test/claude-connector.test.ts` |
+| ChatGPT as a console: its callbacks and their lookalikes, the issuer on every authorization response, no machine, Personal proposed, never an assignee, its own card; the plugin, the registry entry, OpenAI's package and domain challenge | `packages/server/test/chatgpt-connector.test.ts`, `packages/server/test/directory-listings.test.ts`, `packages/server/test/terminal-connect.test.ts` |
+| Grok Bot as a console: Cursor's hosted callback, the desktop registration and lookalikes left as Cursor, no machine, Personal proposed, never an assignee, its own card, the `/oauth` ceiling for Cursor's addresses | `packages/server/test/grok-bot-connector.test.ts`, `packages/server/test/connection-state.test.ts` |
 | connection status as five separate facts with a source and an observed time, the observed life of assigned work, and the two doors: closed `entry` through sign-in, signup and a first workspace, the Claude app console's labelling and its first-test qualification | `packages/server/test/connection-state.test.ts`, `packages/server/test/two-doors.test.ts` |
 | adapter repair keeps unrelated hooks and top-level keys, is idempotent and leaves an unreadable file untouched | `packages/server/test/adapters.test.ts` |
 | emailed invitations and link limits; review access; mailbox-free test accounts; the operator-built demo workspace | `packages/server/test/workspace-invitations.test.ts`, `packages/server/test/review-access.test.ts`, `packages/server/test/test-accounts.test.ts`, `packages/server/test/demo-workspace.test.ts` |
@@ -2047,7 +2564,8 @@ Work) has not been run: these tests drive the same doors with scripted principal
 | MCP run/claims/policy lifecycle | `packages/server/test/mcp-fleet.test.ts` |
 | idempotent run/checkpoint lifecycle and terminal races | `packages/server/test/run-reliability.test.ts` |
 | exact checkpoint handoff + Knowledge context/receipt integration | `packages/server/test/checkpoint-knowledge-integration.test.ts` |
-| Knowledge draft/publish/lifecycle, ACL and bounded retrieval | `packages/server/test/knowledge.test.ts` |
+| Knowledge draft/publish/lifecycle, ACL and bounded retrieval | `packages/server/test/knowledge.test.ts`, `knowledge-planning.test.ts` |
+| MCP repository planning: explicit project, sourced publication, exact people, ready Work and assignment without execution | `packages/server/test/mcp-project-planning.test.ts`, `mcp-project-workflow.test.ts`, `work-mcp.test.ts`, `ee/test/work-access.test.ts` |
 | profile-local adapters, locks, replay, migration and repair | `packages/server/test/adapters.test.ts` |
 | leased notification ownership and bounded critical retry | `packages/server/test/notifications.test.ts` |
 | live agent identity and conflict map | `packages/server/test/live-fleet.test.ts` |
@@ -2059,9 +2577,42 @@ Work) has not been run: these tests drive the same doors with scripted principal
 | delivery wizard/render/apply/setup packs | `packages/server/test/delivery.test.ts` |
 | tracker integrations: GitHub issue gating, ClickUp OAuth connect/map/pause/disconnect, both ClickUp id spaces on the wire, a mapping whose project is gone, one-attempt comment delivery and its replay safety, and nothing of a token, title or body reaching the activity feed or its CSV | `packages/server/test/integrations.test.ts` |
 | Native Work, F11: the command envelope, replay and version conflicts, revisions, the lifecycle and reopen, flags and the read model; blockers, dependencies and cycles; links, assignment, run start, the pinned revision at accept and the controlled run rotation; deliveries, provenance, readiness, the evidence epoch and the decision; the MCP and REST doors and their parity; context budget and the change feed; the console; GitHub issue references; one-project isolation and text written as instructions; the operator's pilot figures and the demo workspace; organization access | `packages/server/test/work-core.test.ts`, `work-graph.test.ts`, `work-links.test.ts`, `work-evidence.test.ts`, `work-mcp.test.ts`, `work-changes.test.ts`, `work-console.test.ts`, `work-external.test.ts`, `work-analyst.test.ts`, `packages/server/test/demo-workspace.test.ts`, `ee/test/work-access.test.ts` |
+| F6c project notes across machines and teammates | `packages/server/test/project-notes.test.ts` |
+| F6d continuation on another machine, the branch guard (hook in a real git repository, foreign hook untouched, run record and evidence), the tests claim verdicts, two worktrees on one machine, reported allowance and spend | `packages/server/test/research-package.test.ts` |
+| F6e restricted Knowledge records, the three access tools, plans, replay and the console doors; organization-managed workspaces | `packages/server/test/access-management.test.ts`, `ee/test/access-management.test.ts` |
 | core/private/public packaging boundary | `packages/server/test/layers.test.ts` |
 | public trust statements: the snapshot's fixed fields, retention figures, no child process in the server, the not-promised list; what two runs claim on different files and on a shared contract | `packages/server/test/trust-claims.test.ts`, `packages/server/test/scenario-claims.test.ts` |
 | F0c authenticator app: enrollment, every sign-in path, replay, parallel guesses against the throttle and one challenge, recovery codes, pending sign-ins ended with sessions, the operator reset with its record and the operator's recent sign-in, the invite door, other-site posts refused, one door for sessions and its re-check; the organization sign-in across the code, the requirement engine and the owner's switch (preview, self-lock guard, compare-and-swap, audit, switching off without revival, the break-glass and its strict arguments, the scan for other writers) | `packages/server/test/authenticator.test.ts`, `packages/server/test/authenticator-race.test.ts`, `packages/server/test/test-accounts.test.ts`, `ee/test/oidc.test.ts`, `ee/test/organization-mfa.test.ts` |
+
+## Operator account and workspace management
+
+Only a configured, currently authorized instance operator can access `/admin`; other callers
+receive 404, including direct detail and mutation routes. `/admin/users` and `/admin/teams`
+filter and paginate on the server (25 rows, stable ordering). Account filters cover identity
+search, email verification, account kind, membership, authentication, workspace grant-or-base
+plan and successful sign-in recency. Workspace filters cover name/slug, plan and active grant.
+Account and membership totals include service identities; they are not billable human-seat counts.
+Seven-, thirty- and ninety-day counters describe retained activity records; account attribution
+includes agent actions, and neither event counts nor unexpired browser sessions prove human
+presence, productivity or provider spend.
+
+`last_signed_in_at` is nullable and durable through logout/session deletion. A completed,
+authorized browser sign-in observes it after required verification and extension proof completion.
+This telemetry is best effort: an observation failure does not change authentication or issue a
+different session. Only a still-live session can record the timestamp, which advances monotonically.
+Pending or failed authentication, MCP requests and session refreshes do not update it. No
+historical timestamp is invented for existing accounts.
+Account deletion clears the observation; a late observer cannot restore it on the scrubbed account.
+
+User detail manages independent workspace roles. Workspace detail manages base plans and
+complimentary grants, preserving last-owner, current-capacity and organization identity checks.
+Plan changes retain ceiling history and do not initiate billing. An active grant wins over the
+base plan; beta, self-host and evaluation semantics remain separate. Operational summaries
+and pilot HTML/Markdown omit work titles, project/repository identities, prompts, messages,
+custom connection/device names, commit identifiers and test names; counts and provenance
+categories remain available. Synthetic test-account presentation controls remain explicit.
+Future campaign messaging requires its own consent and unsubscribe design; this flow does
+not enroll users in marketing or send campaigns.
 
 ## Change protocol for humans and agents
 

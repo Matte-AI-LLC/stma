@@ -200,6 +200,8 @@ export const users = pgTable(
      * minted after it without deleting rows: `tokens.created_at` against this.
      */
     secondFactorChangedAt: timestamp('second_factor_changed_at', { withTimezone: true }),
+    /** Most recent completed browser sign-in, independent of session retention. */
+    lastSignedInAt: timestamp('last_signed_in_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [uniqueIndex('users_email_unique').on(t.email).where(sql`email is not null`)],
@@ -254,6 +256,8 @@ export const teams = pgTable('teams', {
   hourlyCostCents: integer('hourly_cost_cents'),
   /** Secret path segment for inbound announce/github hooks. */
   inboundToken: text('inbound_token').unique(),
+  /** Separate signing secret; null preserves legacy hooks until an owner rotates them. */
+  githubHookSecret: text('github_hook_secret'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 }, (t) => [check('teams_execution_job_cap', sql`${t.executionJobCap} between 1 and 1000`)]);
 
@@ -362,8 +366,22 @@ export const tokens = pgTable(
     audience: text('audience'),
     revokedAt: timestamp('revoked_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    /**
+     * When this connection's own human allowed it to manage access
+     * (`domain/accessManagement.ts`), from the browser and nowhere else. Null,
+     * the default and what every connection made before it carries, means it
+     * may read its own access and change nothing. Never on a project or
+     * analyst credential: the CHECK below holds it. It is half of the answer:
+     * the other half, that the human owns the target workspace, is read on
+     * every call.
+     */
+    managesAccessAt: timestamp('manages_access_at', { withTimezone: true }),
   },
   (t) => [
+    check(
+      'tokens_manages_access_shape',
+      sql`${t.managesAccessAt} is null or (${t.scope} <> 'project' and ${t.accessMode} = 'standard')`,
+    ),
     check('tokens_access_mode', sql`${t.accessMode} = 'standard' or (${t.accessMode} = 'analyst' and ${t.scope} = 'project')`),
     check(
       'tokens_scope_target',
@@ -721,6 +739,13 @@ export const agentRuns = pgTable(
     intent: text('intent'),
     repo: text('repo'),
     branch: text('branch'),
+    /**
+     * The branch this run's checkout is held to by the opt-in branch guard
+     * (`cli/src/branchGuard.ts`, migration `0066`): published by `stma branch
+     * allow` or `stma branch guard install`, null when no guard was set. A
+     * client report, like the branch beside it; refusals are run events.
+     */
+    allowedBranch: text('allowed_branch'),
     worktree: text('worktree'),
     baseSha: text('base_sha'),
     headSha: text('head_sha'),
@@ -944,6 +969,15 @@ export const knowledgeItems = pgTable(
     deletedAt: timestamp('deleted_at', { withTimezone: true }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+    /**
+     * Set while the record is restricted: on top of its audience, only the
+     * workspace's owners and people given `knowledge.read` on it directly
+     * (`knowledge_read_grants`) read it. On the item rather than a version, so
+     * restricting it also covers every later read of an older version.
+     * Written only by `domain/accessManagement.ts`.
+     */
+    restrictedAt: timestamp('restricted_at', { withTimezone: true }),
+    restrictedBy: uuid('restricted_by').references(() => users.id, { onDelete: 'set null' }),
   },
   (t) => [
     uniqueIndex('knowledge_items_team_key').on(t.teamId, t.stableKey),
@@ -1045,6 +1079,87 @@ export const knowledgeAudienceProjects = pgTable(
     index('knowledge_audience_team_project').on(t.teamId, t.projectId, t.versionId),
   ],
 );
+
+/**
+ * A person given `knowledge.read` on one record directly (2026-12-05). It
+ * matters only while the record is restricted, and only while the person's
+ * current membership began no later than the grant: removing somebody and
+ * inviting them again starts a new membership row, so an old grant never comes
+ * back with them, and nothing has to find and delete it at every removal path.
+ * Written only by `domain/accessManagement.ts`.
+ */
+export const knowledgeReadGrants = pgTable(
+  'knowledge_read_grants',
+  {
+    itemId: uuid('item_id')
+      .notNull()
+      .references(() => knowledgeItems.id, { onDelete: 'cascade' }),
+    teamId: uuid('team_id')
+      .notNull()
+      .references(() => teams.id, { onDelete: 'cascade' }),
+    userId: uuid('user_id')
+      .notNull()
+      .references(() => users.id, { onDelete: 'cascade' }),
+    grantedBy: uuid('granted_by').references(() => users.id, { onDelete: 'set null' }),
+    grantedAt: timestamp('granted_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.itemId, t.userId] }),
+    index('knowledge_read_grants_team_user').on(t.teamId, t.userId),
+  ],
+);
+
+/**
+ * One applied access change (2026-12-05): the receipt that makes a retried
+ * `apply_access_change` answer with the first result, and the record of who
+ * changed whose access, through which connection, and when. The audit id an
+ * agent is told is this row's id. Cascades with its workspace, like the other
+ * per-workspace operator records; no age sweep, a row cap in `lib/cleanup.ts`.
+ */
+export const accessChanges = pgTable(
+  'access_changes',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+    teamId: uuid('team_id')
+      .notNull()
+      .references(() => teams.id, { onDelete: 'cascade' }),
+    actorId: uuid('actor_id').references(() => users.id, { onDelete: 'set null' }),
+    actorLabel: text('actor_label'),
+    /** The connection that applied it; null for the browser. */
+    tokenId: uuid('token_id').references(() => tokens.id, { onDelete: 'set null' }),
+    installationId: uuid('installation_id').references(() => agentInstallations.id, { onDelete: 'set null' }),
+    /** 'mcp' | 'browser'. */
+    channel: text('channel').notNull(),
+    requestId: uuid('request_id').notNull(),
+    /** sha256 of the exact plan token applied; a reused request id with another plan is a conflict. */
+    planHash: text('plan_hash').notNull(),
+    commands: jsonb('commands').notNull(),
+    /** The answer as it was given, returned again on a replay. */
+    result: jsonb('result').notNull(),
+    revisionBefore: text('revision_before').notNull(),
+    revisionAfter: text('revision_after').notNull(),
+  },
+  (t) => [
+    uniqueIndex('access_changes_actor_request').on(t.actorId, t.requestId),
+    index('access_changes_team').on(t.teamId, t.at.desc()),
+    check('access_changes_channel', sql`${t.channel} in ('mcp', 'browser')`),
+  ],
+);
+
+/**
+ * Secrets this server keeps for itself. The first is `access_plan_key`, which
+ * seals the plan token `preview_access_change` returns and the cursor
+ * `get_access` returns: written once on first use (`on conflict do nothing`,
+ * then read back), so every replica reads the same row and a plan previewed on
+ * one is applied on another. Never written by a migration: the PGlite upgrade
+ * replays migrations and then copies rows.
+ */
+export const serverSecrets = pgTable('server_secrets', {
+  name: text('name').primaryKey(),
+  value: text('value').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+});
 
 /** Immutable resolver output; KH-3 will attach these manifests to runs/handoffs. */
 export const knowledgeContexts = pgTable(
@@ -1296,7 +1411,10 @@ export const activity = pgTable(
     detail: text('detail'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index('activity_team_created').on(t.teamId, t.createdAt)],
+  (t) => [
+    index('activity_team_created').on(t.teamId, t.createdAt),
+    index('activity_user_created').on(t.userId, t.createdAt),
+  ],
 );
 
 /** Operator-only design-partner CRM (the /admin area); never shown to teams. */
@@ -1588,6 +1706,12 @@ export const notificationPrefs = pgTable('notification_prefs', {
    * act on either, and on a paid Team every join is a seat on their bill.
    */
   memberJoined: boolean('member_joined').notNull().default(true),
+  /**
+   * An agent of yours has been waiting for a person for a while on work it was
+   * given, or said it is blocked. On by default: nothing else tells somebody
+   * who walked away from the terminal, and it is one mail per wait.
+   */
+  agentWaiting: boolean('agent_waiting').notNull().default(true),
   /** Team-wide announcements: broadcast to everyone, so off unless asked for. */
   announcements: boolean('announcements').notNull().default(false),
   /**
@@ -2450,4 +2574,59 @@ export const workContextReads = pgTable(
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [index('work_context_reads_work').on(t.workId, t.createdAt)],
+);
+
+/**
+ * Project notes (2026-11-30, migration `0065`): the working context somebody
+ * wants on their other machine, or a teammate's. A person discussed artifacts
+ * with an agent on one computer and, on the other, had the artifact's link and
+ * none of what was decided about it. A note carries that: a summary, the
+ * decisions, the open questions and the links (an artifact, a pull request, a
+ * document), written by an agent or in the browser and readable by everybody
+ * with access to the project.
+ *
+ * Deliberately not Knowledge: nothing is reviewed or published, a note is the
+ * writer's account and is labelled as such, and it never competes with curated
+ * records for a run's context budget. Links are stored as text and never
+ * fetched. Text is redacted on the way in. A note is immutable; its author or
+ * a workspace owner can delete it (`domain/projectNotes.ts`).
+ */
+export const projectNotes = pgTable(
+  'project_notes',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    teamId: uuid('team_id').notNull().references(() => teams.id, { onDelete: 'cascade' }),
+    projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+    authorId: uuid('author_id').references(() => users.id),
+    /** The credential that wrote it; null for a note written in the browser. */
+    tokenId: uuid('token_id').references(() => tokens.id, { onDelete: 'set null' }),
+    installationId: uuid('installation_id').references(() => agentInstallations.id, { onDelete: 'set null' }),
+    /** Display only, captured when written: the agent and machine names may change later. */
+    agentName: text('agent_name'),
+    deviceLabel: text('device_label'),
+    via: text('via'),
+    title: text('title').notNull(),
+    body: text('body').notNull(),
+    decisions: jsonb('decisions').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+    openQuestions: jsonb('open_questions').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+    links: jsonb('links').$type<Array<{ url: string; label: string | null }>>().notNull().default(sql`'[]'::jsonb`),
+    /** Per-credential retry key: the same request id returns the note it wrote. */
+    requestId: uuid('request_id'),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [
+    index('project_notes_project_created').on(t.projectId, t.createdAt),
+    uniqueIndex('project_notes_token_request').on(t.tokenId, t.requestId).where(sql`request_id is not null`),
+  ],
+);
+
+/** How far one credential has read a project's notes; drives the "not read yet" news. */
+export const projectNoteReads = pgTable(
+  'project_note_reads',
+  {
+    tokenId: uuid('token_id').notNull().references(() => tokens.id, { onDelete: 'cascade' }),
+    projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+    lastReadAt: timestamp('last_read_at', { withTimezone: true }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.tokenId, t.projectId] })],
 );

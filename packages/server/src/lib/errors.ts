@@ -28,6 +28,13 @@ export function safeErrorPath(path: string): string {
 
 /** Redacted, length-capped message + stack for one thrown value. */
 export function errorFields(err: unknown): { message: string; stack?: string } {
+  // Driver wrappers embed SQL, bound parameters and arbitrary user content in
+  // both message and stack. Keep a diagnostic code, never query text or values.
+  if (err instanceof Error && (/^Failed query:/i.test(err.message) || err.name === 'DrizzleQueryError')) {
+    const code = (err.cause as { code?: unknown } | undefined)?.code;
+    return { message: `Database operation failed${typeof code === 'string' && /^[A-Z0-9]{5}$/.test(code) ? ` (${code})` : ''}.`,
+      stack: err.stack?.split('\n').filter((line) => /^\s+at\s/.test(line)).slice(0, 8).join('\n').slice(0, MAX_STACK) };
+  }
   const base = redactSecrets(err instanceof Error ? err.message : String(err));
   // Drizzle wraps the real database error as `cause`; without it every failed query
   // in the console would just read "Failed query: select …".
@@ -75,7 +82,7 @@ export async function recordErrorEvent(
       await trimErrorEvents(db);
     }
   } catch (err) {
-    console.warn('[stma] error_events insert failed:', err instanceof Error ? err.message : err);
+    console.warn('[stma] error_events insert failed:', errorFields(err).message);
   }
 }
 

@@ -48,11 +48,14 @@ import {
 import type { Db } from '../db';
 import {
   activity,
+  agentInstallations,
+  agentRuns,
   debugSessions,
   memberships,
   messages,
   notificationPrefs,
   notificationQueue,
+  projects,
   readState,
   teams,
   users,
@@ -68,6 +71,14 @@ import { notificationAllowed } from './securityHooks';
 
 // ------------------------------------------------------------------ preferences
 
+/**
+ * How long an agent has to have been stopped for a person before its human is
+ * told. Long enough that somebody at the keyboard has already answered (a
+ * reply makes the run active again, and nothing is sent), short enough that
+ * somebody who walked away hears about it the same hour.
+ */
+export const AGENT_WAITING_NOTIFY_MINUTES = 10;
+
 export const NOTIFICATION_KINDS = [
   'session_reply',
   'session_resolved',
@@ -75,6 +86,7 @@ export const NOTIFICATION_KINDS = [
   'member_joined',
   'join_refused',
   'announcement',
+  'agent_waiting',
 ] as const;
 export type NotificationKind = (typeof NOTIFICATION_KINDS)[number];
 
@@ -84,6 +96,8 @@ export interface NotificationPrefs {
   teamJoined: boolean;
   /** Somebody joined a workspace you own, or could not because it is full. */
   memberJoined: boolean;
+  /** An agent of yours is waiting for a person on given work, or said it is blocked. */
+  agentWaiting: boolean;
   announcements: boolean;
   /**
    * Personal Slack/Discord webhook. Not a switch — a second delivery route for
@@ -99,6 +113,7 @@ export const NOTIFICATION_DEFAULTS: NotificationPrefs = {
   sessionResolved: true,
   teamJoined: true,
   memberJoined: true,
+  agentWaiting: true,
   // Announcements reach every member at once — opt in rather than drown people.
   announcements: false,
   webhookUrl: null,
@@ -113,6 +128,7 @@ const PREF_OF: Record<NotificationKind, keyof NotificationPrefs> = {
   member_joined: 'memberJoined',
   join_refused: 'memberJoined',
   announcement: 'announcements',
+  agent_waiting: 'agentWaiting',
 };
 
 const isKind = (k: string): k is NotificationKind => k in PREF_OF;
@@ -135,6 +151,7 @@ export async function notificationPrefsForMany(
       sessionResolved: r.sessionResolved,
       teamJoined: r.teamJoined,
       memberJoined: r.memberJoined,
+      agentWaiting: r.agentWaiting,
       announcements: r.announcements,
       webhookUrl: r.webhookUrl,
     });
@@ -676,6 +693,57 @@ async function buildMemberJoinedEmail(db: Db, env: Env, row: QueueRow): Promise<
   };
 }
 
+/**
+ * An agent stopped for a person (`queueAgentWaiting`). Decided at send time,
+ * because the answer that matters is the one ten minutes later: a run that is
+ * active again, finished, or no longer this person's is not news.
+ */
+async function buildAgentWaitingEmail(db: Db, env: Env, row: QueueRow): Promise<Built> {
+  if (!row.teamId) return { ok: false, reason: 'no_team' };
+  const runId = row.coalesceKey.startsWith('waiting:') ? row.coalesceKey.slice('waiting:'.length) : '';
+  const [found] = runId
+    ? await db
+        .select({ run: agentRuns, agentName: agentInstallations.name, device: agentInstallations.deviceLabel, owner: agentInstallations.userId })
+        .from(agentRuns)
+        .innerJoin(agentInstallations, eq(agentRuns.installationId, agentInstallations.id))
+        .where(eq(agentRuns.id, runId))
+        .limit(1)
+    : [];
+  if (!found) return { ok: false, reason: 'gone' };
+  if (found.owner !== row.userId) return { ok: false, reason: 'not_owner' };
+  if (found.run.status !== 'waiting' && found.run.status !== 'blocked') return { ok: false, reason: 'answered' };
+  const [team] = await db.select().from(teams).where(eq(teams.id, row.teamId)).limit(1);
+  if (!team) return { ok: false, reason: 'gone' };
+  if (!(await notificationAllowed(db, { userId: row.userId, teamId: team.id, projectId: found.run.projectId }))) {
+    return { ok: false, reason: 'scope_unavailable' };
+  }
+  if ((await stillMembers(db, team.id, [row.userId])).length === 0) return { ok: false, reason: 'not_member' };
+  const [project] = found.run.projectId
+    ? await db.select({ name: projects.name }).from(projects).where(eq(projects.id, found.run.projectId)).limit(1)
+    : [];
+  const where = project ? `${project.name} (${team.name})` : team.name;
+  const what = found.run.taskKey ?? found.run.intent;
+  const blocked = found.run.status === 'blocked';
+  // The agent's name and machine are this person's own labels; the task is
+  // the agent's words, so it is quoted, redacted and kept out of the subject.
+  const lead = blocked
+    ? `${found.agentName} on ${found.device} reported that it is blocked in ${where}. It will not go on until somebody answers it in that session.`
+    : `${found.agentName} on ${found.device} has been waiting for a person for ${AGENT_WAITING_NOTIFY_MINUTES} minutes in ${where}, on work it was given. It will not go on until somebody answers it in that session.`;
+  const url = `${env.baseUrl}/app/teams/${team.slug}/runs/${found.run.id}`;
+  return {
+    ok: true,
+    mail: activityEmail({
+      subject: blocked ? `An agent of yours is blocked in ${team.name}` : `An agent of yours is waiting for you in ${team.name}`,
+      lead,
+      ...(what ? { quote: { who: found.agentName, text: oneLine(redactSecrets(what), EXCERPT) } } : {}),
+      actionLabel: 'Open the run',
+      actionUrl: url,
+      manageUrl: `${env.baseUrl}/app/notifications`,
+    }),
+    chat: `${lead} ${url}`,
+  };
+}
+
 async function buildJoinRefusedEmail(db: Db, env: Env, row: QueueRow): Promise<Built> {
   if (!row.teamId) return { ok: false, reason: 'no_team' };
   const [team] = await db.select().from(teams).where(eq(teams.id, row.teamId)).limit(1);
@@ -828,7 +896,9 @@ export async function flushNotificationsOnce(
             ? await buildMemberJoinedEmail(db, env, row)
             : row.kind === 'join_refused'
               ? await buildJoinRefusedEmail(db, env, row)
-              : await buildSessionEmail(db, env, row, row.kind);
+              : row.kind === 'agent_waiting'
+                ? await buildAgentWaitingEmail(db, env, row)
+                : await buildSessionEmail(db, env, row, row.kind);
       if (!built.ok) {
         await settle('skipped', built.reason);
         continue;
@@ -915,6 +985,34 @@ export async function flushNotificationsOnce(
  * offered to the whole team stays out of the mail entirely — that is what the
  * inbox is for.
  */
+/**
+ * A run just stopped for a person: its agent said it is blocked, or it is
+ * waiting on work it was given (`runIsOnGivenWork`). Called inside the
+ * heartbeat's own transaction, so the row is written with the status change
+ * or not at all; it is one insert, coalesced per run while it is pending, and
+ * sent `AGENT_WAITING_NOTIFY_MINUTES` later only if the run is still waiting.
+ * A plain turn end in a session somebody is sitting at is not news, which is
+ * why waiting alone does not qualify: only waiting on dispatched work does.
+ */
+export async function queueAgentWaiting(
+  tx: Db,
+  opts: { userId: string; teamId: string; runId: string; now: Date },
+): Promise<void> {
+  await tx
+    .insert(notificationQueue)
+    .values({
+      userId: opts.userId,
+      kind: 'agent_waiting',
+      coalesceKey: `waiting:${opts.runId}`,
+      teamId: opts.teamId,
+      sessionId: null,
+      sinceAt: opts.now,
+      critical: false,
+      notBefore: new Date(opts.now.getTime() + AGENT_WAITING_NOTIFY_MINUTES * 60_000),
+    })
+    .onConflictDoNothing();
+}
+
 export async function notifyHandoff(
   db: Db,
   env: Env,

@@ -1,0 +1,27 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "ai.stma/stma",
+  "title": "STMA · Speak to my Agent",
+  "description": "Mission control for your team's coding agents: see, coordinate, govern and prove their work.",
+  "version": "0.24.1",
+  "websiteUrl": "https://stma.ai/docs",
+  "repository": {
+    "url": "https://github.com/Matte-AI-LLC/stma",
+    "source": "github"
+  },
+  "icons": [
+    {
+      "src": "https://stma.ai/favicon.svg",
+      "mimeType": "image/svg+xml",
+      "sizes": [
+        "any"
+      ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://stma.ai/mcp"
+    }
+  ]
+}

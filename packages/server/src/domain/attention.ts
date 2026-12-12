@@ -397,7 +397,7 @@ export async function readAttention(
       person: [{ label: row.owner, role: 'run owner' as const }],
       links: [
         { href: `/app/agents?run=${row.run.id}&team=${slug}`, label: `Open ${row.agentName}'s run (read only)` },
-        { href: `/app/teams/${slug}/governance`, label: 'Open Governance (read only)' },
+        { href: `/app/teams/${slug}/governance`, label: 'Open Policy (read only)' },
       ],
     };
     const task = row.run.taskKey ?? 'untitled run';
@@ -409,7 +409,7 @@ export async function readAttention(
         state: 'needs_action',
         problem: 'Reported policy hash differs',
         why: `${row.agentName} (${row.owner}) reported a policy hash other than the one the server served for ${task}, ${agoWords(row.run.startedAt, now)}. A matching hash would not prove compliance either.`,
-        nextStep: `Ask ${row.owner} which rules the agent is following, and compare with the published rules on Governance.`,
+        nextStep: `Ask ${row.owner} which rules the agent is following, and compare with the published rules on Policy.`,
       });
     } else if (!receipt.reportedHash && now.getTime() - row.run.startedAt.getTime() >= quiet) {
       receiptItems.push({

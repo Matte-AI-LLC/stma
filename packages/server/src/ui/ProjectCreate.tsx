@@ -1,3 +1,5 @@
+import { AgentAssist } from './AgentAssist';
+
 type ProjectWorkspace = {
   name: string;
   slug: string;
@@ -10,6 +12,8 @@ export function ProjectCreateBar(props: {
   open?: boolean;
 }) {
   if (props.workspaces.length === 0) return null;
+  // The workspace the prompt names, when the page already knows which one.
+  const workspace = props.selectedWorkspace ?? (props.workspaces.length === 1 ? props.workspaces[0]!.slug : undefined);
   return (
     <details class="card card-pad" open={props.open}>
       <summary class="card-title">New project</summary>
@@ -48,13 +52,13 @@ export function ProjectCreateBar(props: {
             id={`project-identity-${props.returnTo}`}
             type="text"
             name="project"
-            placeholder="parcel-desk-agent-lab or github.com/acme/repository"
+            placeholder="https://github.com/acme/parcel-desk.git"
             maxlength={500}
             required
           />
           <span class="help">
-            A repository URL or owner/repository is safest. Equivalent Git URL forms resolve to
-            the same project.
+            To connect a coding checkout, paste its credential-free Git origin from <code>git remote get-url origin</code>.
+            You can also start with a project name and set its Git origin on the project page before connecting.
           </span>
         </div>
         <input type="hidden" name="return_to" value={props.returnTo} />
@@ -62,6 +66,15 @@ export function ProjectCreateBar(props: {
           Create project
         </button>
       </form>
+      <div style="margin-top:14px">
+        <AgentAssist
+          inline
+          lead="From inside a checkout, your coding agent can create the project for the repository it is in."
+          prompt={`Create the STMA project for this repository with create_project${workspace ? `, in workspace ${workspace}` : ''}, using its Git origin as the repository.`}
+          tools={['create_project']}
+          who="Only a workspace owner's connection can create one. Asking for a project that already exists answers with that project."
+        />
+      </div>
     </details>
   );
 }

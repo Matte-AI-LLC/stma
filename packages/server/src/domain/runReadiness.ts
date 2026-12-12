@@ -9,6 +9,7 @@ import type { agentRuns } from '../db/schema';
 import { activeFlowFor, parseFlowDocument } from './delivery';
 import { addAgentEvent, duplicateWork } from './agents';
 import { effectivePolicy, recordPolicyReceipt } from './policies';
+import { parallelWorktreeAdvice, sameMachineWorktrees } from './parallelWorktrees';
 
 type Run = typeof agentRuns.$inferSelect;
 
@@ -52,6 +53,15 @@ export async function runStartReadiness(
   if (!input.replayed && policy) {
     await recordPolicyReceipt(db, userId, input.run.id, policy.hash);
   }
+  // Two worktrees of this project on one machine share its ports and local
+  // databases; said at the start of the run that makes it two (S3).
+  const parallel = await sameMachineWorktrees(db, input.run);
+  if (!input.replayed && parallel.length > 0) {
+    await addAgentEvent(db, input.run.id, 'parallel_worktrees_detected', {
+      count: parallel.length,
+      runs: parallel.map((other) => other.runId),
+    });
+  }
   const flow = await activeFlowFor(db, input.run.teamId, input.project);
   const flowWarnings = flow
     ? flowAdvice(parseFlowDocument(flow.flow.document), {
@@ -70,5 +80,6 @@ export async function runStartReadiness(
     duplicates,
     flow,
     flowWarnings,
+    parallelWorktrees: parallelWorktreeAdvice(parallel),
   };
 }

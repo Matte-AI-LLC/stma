@@ -6,6 +6,7 @@ import { and, eq, inArray } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
   agentInstallations,
+  agentRuns,
   handoffs,
   memberships,
   projects,
@@ -542,12 +543,16 @@ describe('the list', () => {
 });
 
 describe('filing work through the form', () => {
-  it('offers the contract, the people and eight criterion rows', async () => {
+  it('starts with one criterion and offers seven more through the disclosure', async () => {
     const html = await page(`${ALPHA}/new`, leadCookie);
     for (const name of ['title', 'goal', 'non_goals', 'scope_paths', 'artifact_kind', 'risk_tier', 'owner', 'acceptor', 'priority', 'due', 'labels']) {
       expect(html, name).toContain(`name="${name}"`);
     }
-    for (let row = 0; row < 8; row++) expect(html, `row ${row}`).toContain(`name="c${row}_text"`);
+    const [initial, extra] = html.split('<details data-more-criteria');
+    expect(initial).toContain('name="c0_text"');
+    expect(initial).not.toContain('name="c1_text"');
+    expect(extra).toContain('>Add criterion</summary>');
+    for (let row = 1; row < 8; row++) expect(extra, `row ${row}`).toContain(`name="c${row}_text"`);
     expect(html).not.toContain('name="c8_text"');
     // The person filing it owns it unless they say otherwise.
     expect(valueOf(formFields(html, 'new'), 'owner')).toBe('lead');
@@ -624,6 +629,9 @@ describe('filing work through the form', () => {
     expect(refused.status).toBe(422);
     const body = await refused.text();
     expect(body).toContain('criterion row 4');
+    const [initial, extra] = body.split('<details data-more-criteria');
+    expect(initial).toContain('name="c3_text"');
+    expect(extra).toContain('name="c4_text"');
     expect(body).not.toContain('criteria[2]');
     expect(await countWork()).toBe(before);
     // Every field is back as it was typed.
@@ -1432,6 +1440,47 @@ describe('forms a refusal draws again', () => {
     expect((ok(await getWork(srv.db, lead, shrank.work_id)) as any).title).toBe('Criteria shrank, retitled');
   });
 
+  it('shows all thirty stored criteria and lets the owner replace one in a single revision', async () => {
+    const created = await draft('Review checklist', {
+      criteria: Array.from({ length: 30 }, (_, i) => crit(`check-${i + 1}`, `Review step ${i + 1}.`)),
+    });
+    const url = `${ALPHA}/${created.key}`;
+    const html = await page(url, leadCookie);
+    const [existing, extra] = html.split('<details data-more-criteria');
+    expect(existing).toContain('name="c29_text"');
+    expect(extra).toContain('name="c30_text"');
+    const result = await post(`${srv.url}${url}/command`, withFields(formFields(html, 'edit-contract'), {
+      c0_remove: 'on', c30_text: 'Inspect the updated checklist.',
+    }), leadCookie);
+    expect(result.status).toBe(303);
+    const ids = await criteriaAt(created.work_id);
+    expect(ids).toHaveLength(30);
+    expect(ids).not.toContain('check-1');
+    expect(ids).toContain('check-30');
+  });
+
+  it('keeps an unsaved eighth row when a concurrent edit fills the contract', async () => {
+    const current = crit('first', 'Review the summary.');
+    const created = await draft('Two people editing', { criteria: [current] });
+    const url = `${ALPHA}/${created.key}`;
+    const opened = formFields(await page(url, leadCookie), 'edit-contract');
+    const additions = Array.from({ length: 29 }, (_, i) => crit(`added-${i + 1}`, `Check item ${i + 1}.`));
+    await step(bob, created.work_id, 'patch', { criteria: [current, ...additions] });
+    const refused = await post(`${srv.url}${url}/command`, withFields(opened, {
+      c7_text: 'Read the printed checklist.', c7_required: null,
+    }), leadCookie);
+    expect(refused.status).toBe(422);
+    const held = formFields(await refused.text(), 'edit-contract');
+    expect(valueOf(held, 'c36_text')).toBe('Read the printed checklist.');
+    expect(valueOf(held, 'c36_required')).toBeUndefined();
+    const sent = await post(`${srv.url}${url}/command`, withFields(held, { c0_remove: 'on' }), leadCookie);
+    expect(sent.status).toBe(303);
+    const saved = await srv.db.select().from(workCriteria)
+      .where(and(eq(workCriteria.workId, created.work_id), eq(workCriteria.revision, 3)));
+    expect(saved).toHaveLength(30);
+    expect(saved.find((row) => row.text === 'Read the printed checklist.')?.required).toBe(false);
+  });
+
   it('names a refused human check by the block the person filled in, and names each block by its criterion', async () => {
     const created = await draft('Two looks', {
       criteria: [crit('first', 'A person read the report.'), crit('second', 'A person checked the totals.')],
@@ -1754,7 +1803,7 @@ describe('forms that must not say more than the person chose', () => {
     }
   });
 
-  it('says an agent connected with stma connect hears the assignment from its own hook', async () => {
+  it('does not infer native hook readiness from a redeemed terminal connect code', async () => {
     const created = await draft('Heard by its own hook');
     await step(lead, created.work_id, 'transition', { to: 'ready' });
     const installationId = await connectAgent('Codex Terminal', 'term');
@@ -1769,8 +1818,27 @@ describe('forms that must not say more than the person chose', () => {
     expect(sent.status, await sent.clone().text()).toBe(303);
     expect(sent.headers.get('location')).toBe(`${itemUrl}?ok=assigned_own_hook`);
     const told = await page(`${itemUrl}?ok=assigned_own_hook`, leadCookie);
-    expect(told).toContain('its own prompt hook announces the work');
+    expect(told).toContain('if installed, loaded and trusted');
+    expect(told).toContain('STMA has not verified those local steps');
     expect(told).not.toContain('No paired hook will announce it');
+  });
+
+  it('tells the sender when assignment instructions were redacted without echoing them into the redirect', async () => {
+    const created = await draft('Redacted brief warning');
+    await step(lead, created.work_id, 'transition', { to: 'ready' });
+    const installationId = await connectAgent('Redacted Brief Agent', 'brief');
+    const itemUrl = `${ALPHA}/${created.key}`;
+    const opened = formFields(await page(itemUrl, leadCookie), 'assign');
+    const sent = await post(`${srv.url}${itemUrl}/command`, withFields(opened, {
+      agent: installationId,
+      brief: 'Authorization: Bearer fixture-brief-secret\nRead the pinned contract before starting.',
+    }), leadCookie);
+    expect(sent.status, await sent.clone().text()).toBe(303);
+    expect(sent.headers.get('location')).toBe(`${itemUrl}?ok=assigned_redacted`);
+    const told = await page(`${itemUrl}?ok=assigned_redacted`, leadCookie);
+    expect(told).toContain('Assignment sent with sensitive-looking text redacted');
+    expect(told).toContain('Review the assignment thread');
+    expect(told).not.toContain('fixture-brief-secret');
   });
 });
 
@@ -1889,4 +1957,28 @@ describe('lists a page cuts short', () => {
     expect(html).toContain('every row of its evidence, including rows this card does not list');
     expect(html).not.toContain('evidence shown here');
   });
+});
+
+it('links existing records through the rendered form and preserves a corrected link', async () => {
+  if (lead.kind !== 'human') throw new Error('Expected a human fixture.');
+  const made = await draft('Correct an existing run link');
+  const url = `${ALPHA}/${made.key}`;
+  const [installation] = await srv.db.insert(agentInstallations).values({ userId: lead.userId, name: 'link-form-agent', deviceFingerprint: 'link-form-device' }).returning();
+  const runs = await srv.db.insert(agentRuns).values([1, 2].map(() => ({ teamId, projectId: alphaId, installationId: installation!.id, status: 'completed' }))).returning();
+  const opened = formFields(await page(url, leadCookie), 'link');
+  const linked = await post(`${srv.url}${url}/command`, withFields(opened, { target_id: runs[0]!.id }), leadCookie);
+  expect(linked.status).toBe(303);
+  const [earlier] = await srv.db.select().from(workLinks).where(eq(workLinks.workId, made.work_id));
+  expect(earlier!.runId).toBe(runs[0]!.id);
+  const correction = formFields(await page(url, leadCookie), 'link');
+  const refused = await post(`${srv.url}${url}/command`, withFields(correction, { target_id: runs[1]!.id, replaces_link_id: earlier!.id }), leadCookie);
+  expect(refused.status).toBe(422);
+  const retry = formFields(await refused.text(), 'link');
+  expect(valueOf(retry, 'target_id')).toBe(runs[1]!.id);
+  const corrected = await post(`${srv.url}${url}/command`, withFields(retry, { reason: 'The first run was attached by mistake.' }), leadCookie);
+  expect(corrected.status).toBe(303);
+  const links = await srv.db.select().from(workLinks).where(eq(workLinks.workId, made.work_id));
+  expect(links).toHaveLength(2);
+  expect(links.find((link) => link.id === earlier!.id)!.supersededByLinkId).toBeTruthy();
+  expect(await page(url, leadCookie)).toContain(`link ${earlier!.id}`);
 });

@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { eq } from 'drizzle-orm';
-import { agentInstallations, memberships, projects, teams, tokens } from '../src/db/schema';
+import { agentInstallations, memberships, projects, teams, tokens, users } from '../src/db/schema';
 import { loadEnv } from '../src/env';
 import { startServer, type StartedServer } from '../src/server';
 
@@ -263,6 +263,8 @@ it('connects with browser consent, project scope, PKCE and rotating tokens; reus
   expect(client.client_id).toMatch(/^stma_client_[a-f0-9]{48}$/);
 
   const token = await authorize(owner, client.client_id, `project:${project!.id}`, 'project');
+  const recordedSignIn = new Date('2000-01-01T00:00:00Z');
+  await srv.db.update(users).set({ lastSignedInAt: recordedSignIn }).where(eq(users.id, team!.createdBy!));
   const oauthTokensBeforeInitialize = await srv.db.select().from(tokens).where(eq(tokens.userId, team!.createdBy!));
   const pendingOauthToken = oauthTokensBeforeInitialize.find(
     (row) => row.audience === `${srv.url}/mcp` && row.expiresAt,
@@ -326,6 +328,8 @@ it('connects with browser consent, project scope, PKCE and rotating tokens; reus
   expect(next.refresh_token).not.toBe(token.refresh_token);
   expect((await callTool(token.access_token, 'whoami')).response.status).toBe(401);
   expect((await callTool(next.access_token, 'whoami')).response.status).toBe(200);
+  const [account] = await srv.db.select({ at: users.lastSignedInAt }).from(users).where(eq(users.id, team!.createdBy!));
+  expect(account!.at).toEqual(recordedSignIn);
 
   // Spent a moment ago, it is a retry whose answer was lost: answered again,
   // and the connection lives. Only the newest access token works.

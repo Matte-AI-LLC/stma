@@ -2,6 +2,7 @@ import { snapshotSchema, type PolicyDocument } from '@bridge/shared';
 import { and, count, desc, eq } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import { loginRedirect } from '../auth/session';
+import { isCanonicalUuid } from '../lib/ids';
 import { agentRuns, environmentChecks, policyReceipts, projects, snapshots, users } from '../db/schema';
 import { projectForTeam, teamForUser } from '../domain/access';
 import { recentAgentEvents } from '../domain/fleetReaders';
@@ -22,6 +23,7 @@ import { projectInPath, scopedProjectParam, sectionHref } from '../lib/scope';
 import { track } from '../lib/track';
 import type { AppEnv } from '../types';
 import { Lead, PageHead, ProjectScope, scopedTrail, Vr } from '../ui/Console';
+import { AgentAssist, policyAssist } from '../ui/AgentAssist';
 import { AppLayout } from '../ui/Layout';
 
 export const governanceRoutes = new Hono<AppEnv>();
@@ -176,7 +178,7 @@ function eventDetail(type: string, detail: unknown): string {
     return [d.repo, d.branch].filter(Boolean).join(' · ');
   }
   if (type === 'policy_violation') {
-    return [d.outcome, d.path, d.rule].filter(Boolean).join(' · ');
+    return [d.outcome, d.kind === 'command' ? 'shell command' : d.path, d.rule].filter(Boolean).join(' · ');
   }
   if (type === 'run_finished') {
     return [d.status, d.detail].filter(Boolean).join(' · ');
@@ -284,10 +286,10 @@ const governancePage = async (c: Context<AppEnv>) => {
     const checks = checkCount[0]?.n ?? 0;
     const from = cheapestWith((l) => l.governance) ?? 'a paid';
     return c.html(
-      <AppLayout user={user} active="governance" title={`Governance · ${team.name}`}>
+      <AppLayout user={user} active="governance" title={`Policy · ${team.name}`}>
         <div class="card card-pad joincard">
           <span class="tile tile-44 tile-gray">§</span>
-          <h2 class="title m0">Governance</h2>
+          <h2 class="title m0">Policy</h2>
           <p class="m0 sub">
             One rulebook for {team.name}'s agents, the receipts saying which of them applied it,
             and a preflight that stops a machine before it wastes an hour. Included from the {from}{' '}
@@ -405,11 +407,11 @@ const governancePage = async (c: Context<AppEnv>) => {
     <AppLayout
       user={user}
       active="governance"
-      title={`Governance · ${team.name}`}
+      title={`Policy · ${team.name}`}
       strip={
         <>
           <Lead
-            text={needsAttention ? 'Attention required' : scopes.length > 0 ? 'Governance healthy' : 'No policy served'}
+            text={needsAttention ? 'Attention required' : scopes.length > 0 ? 'Policy healthy' : 'No policy served'}
             live={!needsAttention && scopes.length > 0}
           />
           <Vr />
@@ -475,8 +477,8 @@ const governancePage = async (c: Context<AppEnv>) => {
       }
       head={
         <PageHead
-          trail={scopedTrail({ team, project: scopeProject }, 'Governance')}
-          title="Governance"
+          trail={scopedTrail({ team, project: scopeProject }, 'Policy')}
+          title="Policy"
           sub="Whether the rules this team published actually reached the agents: policy, receipts, environment baselines and the run trail."
           actions={
             <>
@@ -553,7 +555,7 @@ const governancePage = async (c: Context<AppEnv>) => {
         </div>
       ) : null}
 
-      <nav class="section-jump" aria-label="Governance sections">
+      <nav class="section-jump" aria-label="Policy sections">
         <a href="#environment-baselines" data-open-details="environment-baselines">
           Baselines <span>{baselines.length}</span>
         </a>
@@ -642,7 +644,8 @@ const governancePage = async (c: Context<AppEnv>) => {
               >
                 Edit policy
               </a>
-            ) : (
+            ) : null}
+            {isOwner ? <AgentAssist inline {...policyAssist(scopeProject)} /> : (
               <p class="muted small">
                 Ask a team owner to publish one; only owners can write policy.
               </p>
@@ -931,11 +934,13 @@ const governancePage = async (c: Context<AppEnv>) => {
           <div>
             <div class="card-title">Policy violations</div>
             <div class="card-note">
-              Content a published <code>content:</code> deny rule names. Two kinds, and they answer
-              different questions: <b>stopped</b> is an edit the local file guard refused, and{' '}
+              Content a published <code>content:</code> deny rule names, and shell commands a{' '}
+              <code>command:</code> rule names. Two kinds, and they answer different questions:{' '}
+              <b>stopped</b> is an edit or a command the local hook refused, and{' '}
               <b>in the checkout</b> is what the end-of-run scan found there anyway, which is the
-              half a guard on one client's file tools can never see. Who, which rule, which file,
-              never the content, which stays on the agent's machine. Last {VIOLATION_LIMIT}.
+              half a guard on one client's tools can never see. Who, which rule, which file,
+              never the content or the command, which stay on the agent's machine. Last{' '}
+              {VIOLATION_LIMIT}.
             </div>
           </div>
           <FoldCount n={violations.length} bad />
@@ -948,7 +953,8 @@ const governancePage = async (c: Context<AppEnv>) => {
             the scan reads one checkout at the end of one run, so work done elsewhere, or after it,
             is not in it, and an agent connected over MCP only has no hook to run either half. Add
             a rule under <b>Edit policy → Denied</b>, shaped{' '}
-            <code>content: "text" in path/** — reason</code>.
+            <code>content: "text" in path/** — reason</code>, or{' '}
+            <code>command: "git push --force" # reason</code> for a shell command.
           </div>
         ) : (
           <div class="scroll-x">
@@ -964,6 +970,7 @@ const governancePage = async (c: Context<AppEnv>) => {
               {violations.map((row) => {
                 const detail = (row.event.detail ?? {}) as {
                   rule?: string;
+                  kind?: string;
                   path?: string;
                   outcome?: string;
                 };
@@ -992,7 +999,9 @@ const governancePage = async (c: Context<AppEnv>) => {
                       <div class="small">{row.run.taskKey ?? row.run.id.slice(0, 8)}</div>
                     </td>
                     <td class="small">{detail.rule ?? '—'}</td>
-                    <td class="mono small">{detail.path ?? '—'}</td>
+                    <td class="mono small">
+                      {detail.path ?? (detail.kind === 'command' ? <span class="muted">shell command</span> : '—')}
+                    </td>
                     <td>
                       {/* An edit that was stopped is a rule working. Content that
                           is in the checkout anyway is the rule being broken, so
@@ -1078,8 +1087,15 @@ const governancePage = async (c: Context<AppEnv>) => {
             <>
               <p class="m0 sub">
                 No snapshots in this team yet. A baseline is a real machine, so one has to be
-                pushed first: ask an agent to call <code>push_snapshot</code>.
+                pushed first.
               </p>
+              <AgentAssist
+                inline
+                lead="The coding agent on the machine that works can push its snapshot in one sentence. Then promote it here."
+                prompt={`Read get_snapshot_checklist, then push this machine's environment snapshot to STMA with push_snapshot${scopeProject ? ` for project ${scopeProject.slug}` : ''}. Names only: never a secret value.`}
+                tools={['get_snapshot_checklist', 'push_snapshot']}
+                who="Any member's connection can push its own machine. Choosing which machine is the baseline stays with an owner, here."
+              />
               <div class="dialog-actions">
                 <button class="btn" type="button" data-close-dialog="t">
                   Close
@@ -1254,7 +1270,7 @@ governanceRoutes.post('/app/teams/:slug/baseline', async (c) => {
 
   const form = await c.req.parseBody();
   const snapshotId = String(form.snapshot ?? '').trim();
-  if (!snapshotId) return c.redirect(back(slug, 'Pick a snapshot to promote.'), 302);
+  if (!isCanonicalUuid(snapshotId)) return c.redirect(back(slug, 'Pick a snapshot to promote.'), 302);
 
   const rows = await db
     .select({ snap: snapshots, owner: users.username, projectName: projects.name })

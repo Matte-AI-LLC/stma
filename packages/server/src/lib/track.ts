@@ -2,6 +2,8 @@ import { desc, sql } from 'drizzle-orm';
 import { rowsAffected, type Db } from '../db';
 import { activity } from '../db/schema';
 import { publishChange } from './stream';
+import { redactSecrets } from './redact';
+import { errorFields } from './errors';
 
 /**
  * Hard ceiling on stored feed rows per team. The age purge is the real retention
@@ -29,13 +31,13 @@ export async function track(
       userId: event.userId ?? null,
       tokenId: event.tokenId ?? null,
       action: event.action,
-      detail: event.detail?.slice(0, 300) ?? null,
+      detail: event.detail == null ? null : redactSecrets(event.detail).slice(0, 300),
     });
     // Every meaningful call already writes a feed row, which makes this the one
     // place that knows something a watching page would want to see.
     publishChange(event.teamId, 'activity');
   } catch (err) {
-    console.warn('[stma] activity track failed:', err instanceof Error ? err.message : err);
+    console.warn('[stma] activity track failed:', errorFields(err).message);
   }
 }
 

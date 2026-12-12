@@ -18,11 +18,11 @@
  * (the console, OAuth consent, organization proofs) sees it as signed out
  * without having to know this state exists.
  */
-import { and, eq, gt, isNull, lt, sql } from 'drizzle-orm';
+import { and, eq, gt, isNull, lt, ne, sql } from 'drizzle-orm';
 import type { Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { Db } from '../db';
-import { mfaChallenges, users } from '../db/schema';
+import { mfaChallenges, users, webSessions } from '../db/schema';
 import { logLine } from '../lib/log';
 import {
   authenticatorLockedEmail,
@@ -30,7 +30,8 @@ import {
   sendMail,
   type AuthenticatorFirstStep,
 } from '../lib/mailer';
-import { signInCompleted } from '../lib/securityHooks';
+import { authorizeSecurity, signInCompleted, withSecurityPrincipal } from '../lib/securityHooks';
+import { testAccountAvailable } from '../lib/testAccounts';
 import type { AppEnv } from '../types';
 import { factorInputShape, factorLockedMessage, hasActiveAuthenticator, verifySecondFactor } from './secondFactor';
 import { createSession, invalidateSessionsExcept, sanitizeNext, withdrawNewSession } from './session';
@@ -79,6 +80,47 @@ export type SignInStart =
   | { kind: 'challenge'; challengeId: string; redirect: string };
 
 /**
+ * Observe a completed browser sign-in while its new session is live.
+ * Call after any caller-owned proof or session transaction has committed.
+ */
+export async function recordCompletedBrowserSignIn(
+  c: Context<AppEnv>,
+  userId: string,
+  sessionId: string,
+): Promise<void> {
+  const db = c.get('db');
+  try {
+    const [account] = await db.select({
+      id: users.id,
+      isTest: users.isTest,
+      email: users.email,
+      testWorkspaceId: users.testWorkspaceId,
+      reviewAccessUntil: users.reviewAccessUntil,
+    }).from(users).where(eq(users.id, userId));
+    if (!account || !(await testAccountAvailable(db, account))) return;
+    const denied = await withSecurityPrincipal(
+      { userId, sessionId, path: c.req.path, method: c.req.method },
+      () => authorizeSecurity(db, 'browser'),
+    );
+    if (denied) return;
+    await db.update(users)
+      .set({ lastSignedInAt: sql`greatest(${users.lastSignedInAt}, clock_timestamp())` })
+      .where(and(
+        eq(users.id, userId),
+        ne(users.username, `deleted-${userId}`),
+        sql`exists (
+          select 1 from ${webSessions}
+          where ${webSessions.id} = ${sessionId} and ${webSessions.userId} = ${userId}
+            and ${webSessions.expiresAt} > clock_timestamp()
+        )`,
+      ));
+  } catch {
+    // Operational history is best effort. A write failure leaves the login usable.
+    logLine({ evt: 'auth', a: 'sign_in_time_unavailable' });
+  }
+}
+
+/**
  * Write the session, or the challenge that stands in front of one.
  *
  * The check is made twice for an account that has no authenticator: once
@@ -103,6 +145,7 @@ export async function startSignIn(
     logLine({ evt: 'auth', a: 'mfa_late', m: options.method });
     return startChallenge(c, db, userId, options);
   }
+  if (!options.db && options.method !== 'oidc') await recordCompletedBrowserSignIn(c, userId, sessionId);
   return { kind: 'session', sessionId };
 }
 
@@ -309,6 +352,7 @@ export async function completeSecondFactor(c: Context<AppEnv>, input: string): P
       });
     }
   }
+  await recordCompletedBrowserSignIn(c, account.id, sessionId);
   return {
     kind: 'done',
     next: live.next,

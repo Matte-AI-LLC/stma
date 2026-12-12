@@ -507,3 +507,41 @@ it('opens signup for an invitation where signup is otherwise shut, for its own a
   expect(where(other)).toContain('This invitation is for another address.');
   expect(await closed.db.select().from(users).where(eq(users.email, 'other@closed.test'))).toHaveLength(0);
 });
+
+it('takes a list copied from a mail app as it is, and never stores an address in brackets', async () => {
+  // 2026-12-03: `Ana <ana@example.com>, ...` was refused word by word ("ana" is
+  // not an address), and `<ana@example.com>` alone passed and was stored with
+  // its brackets, an invitation no account could ever redeem.
+  const lead = await signup(srv, 'paste@invite.test', 'pastepassword1');
+  await confirm(srv, 'paste@invite.test', lead);
+  const slug = await workspace(srv, 'Paste Lab', lead);
+
+  const sent = await post(
+    srv,
+    `/app/teams/${slug}/invites/email`,
+    {
+      emails: 'Ana Yılmaz <ana@paste.test>, "Kaya, Mel" <mel@paste.test>; Outlook, Style <out@paste.test>',
+      role: 'member',
+    },
+    lead.header(),
+  );
+  expect(sent.status).toBe(302);
+  const stored = async () =>
+    (await srv.db.select().from(invites).where(eq(invites.teamId, await teamId(srv, slug)))).map((row) => row.email).sort();
+  expect(await stored()).toEqual(['ana@paste.test', 'mel@paste.test', 'out@paste.test']);
+
+  const bracketed = await post(
+    srv,
+    `/app/teams/${slug}/invites/email`,
+    { emails: '<lee@paste.test>\nmailto:kim@paste.test', role: 'member' },
+    lead.header(),
+  );
+  expect(bracketed.status).toBe(302);
+  expect(await stored()).toEqual(['ana@paste.test', 'kim@paste.test', 'lee@paste.test', 'mel@paste.test', 'out@paste.test']);
+
+  // A plain list still names the word that is not an address, and sends nothing.
+  const refused = await post(srv, `/app/teams/${slug}/invites/email`, { emails: 'ana, sam@paste.test', role: 'member' }, lead.header());
+  expect(refused.status).toBe(422);
+  expect(await refused.text()).toContain('Nothing was sent: &quot;ana&quot; is not an email address.');
+  expect(await stored()).not.toContain('sam@paste.test');
+});

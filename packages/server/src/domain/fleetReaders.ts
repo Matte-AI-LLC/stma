@@ -1,5 +1,5 @@
 import { ACTIVE_AGENT_RUN_STATUSES } from '@bridge/shared';
-import { and, desc, eq, gt, inArray, isNull, lt } from 'drizzle-orm';
+import { and, desc, eq, exists, gt, inArray, isNull, lt, or } from 'drizzle-orm';
 import type { Db } from '../db';
 import {
   agentEvents,
@@ -8,6 +8,7 @@ import {
   memberships,
   projects,
   teams,
+  tokens,
   users,
   workClaims,
 } from '../db/schema';
@@ -32,25 +33,41 @@ const ACTIVE = [...ACTIVE_AGENT_RUN_STATUSES];
 
 /**
  * Durable installations visible to a member: all of their own registrations,
- * plus installations with run history in a team they currently belong to.
+ * plus connections enrolled or seen running in a workspace they belong to.
  * Run context is filtered through those memberships, so an agent used in two
  * unrelated teams never leaks the other team's task or project.
  */
-export async function installationsForMember(db: Db, userId: string, limit = 200) {
-  const own = await db
+export async function installationsForMember(db: Db, userId: string, teamSlug?: string, projectId?: string, limit = 200) {
+  // A scoped credential identifies an idle installation even before its first run.
+  // A broader or older credential belongs on a project map only after a run there.
+  const enrolledInScope = and(
+    exists(db.select({ id: memberships.userId }).from(memberships)
+      .where(and(eq(memberships.teamId, teams.id), membershipUser(userId)))),
+    teamSlug ? eq(teams.slug, teamSlug) : undefined,
+    projectId ? eq(tokens.projectId, projectId) : undefined,
+  );
+  const registered = await db
     .select({ id: agentInstallations.id })
     .from(agentInstallations)
-    .where(eq(agentInstallations.userId, userId))
+    .leftJoin(tokens, eq(tokens.id, agentInstallations.tokenId))
+    .leftJoin(teams, eq(teams.id, tokens.teamId))
+    .where(teamSlug ? enrolledInScope : or(eq(agentInstallations.userId, userId), enrolledInScope))
     .orderBy(desc(agentInstallations.lastSeenAt))
     .limit(limit);
+  const visibleRuns = and(
+    membershipUser(userId),
+    teamSlug ? eq(teams.slug, teamSlug) : undefined,
+    projectId ? eq(agentRuns.projectId, projectId) : undefined,
+  );
   const shared = await db
     .selectDistinct({ id: agentRuns.installationId })
     .from(agentRuns)
+    .innerJoin(teams, eq(teams.id, agentRuns.teamId))
     .innerJoin(memberships, eq(agentRuns.teamId, memberships.teamId))
-    .where(membershipUser(userId))
+    .where(visibleRuns)
     .limit(limit);
   const ids = [
-    ...new Set([...own.map((row) => row.id), ...shared.map((row) => row.id)]),
+    ...new Set([...registered.map((row) => row.id), ...shared.map((row) => row.id)]),
   ].slice(0, limit);
   if (ids.length === 0) return [];
 
@@ -71,7 +88,7 @@ export async function installationsForMember(db: Db, userId: string, limit = 200
     .innerJoin(memberships, eq(agentRuns.teamId, memberships.teamId))
     .leftJoin(projects, eq(agentRuns.projectId, projects.id))
     .where(
-      and(membershipUser(userId), inArray(agentRuns.installationId, ids)),
+      and(visibleRuns, inArray(agentRuns.installationId, ids)),
     )
     .orderBy(desc(agentRuns.lastHeartbeatAt))
     .limit(limit * 10);

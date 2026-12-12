@@ -127,8 +127,9 @@ describe('declared claims, without a server', () => {
   it('only ever observes paths in a dirty worktree, so a contract exists only when an agent declares one', () => {
     const source = (file: string) => readFileSync(path.resolve(__dirname, '../../cli/src', file), 'utf8');
     const index = source('index.ts');
-    // Both places the hook turns `git status` into claims build path claims.
-    const fromDirtyFiles = [...index.matchAll(/dirtyFiles\(\)\.map\(\(file\) => \(\{\s*resourceType: '([a-z]+)'/g)].map((m) => m[1]);
+    // Both manual and hook paths build path claims. The hook may pass an
+    // already collected status observation instead of starting Git twice.
+    const fromDirtyFiles = [...index.matchAll(/dirtyFiles\([^)]*\)\.map\(\(file\) => \(\{\s*resourceType: '([a-z]+)'/g)].map((m) => m[1]);
     expect(fromDirtyFiles.length).toBeGreaterThanOrEqual(2);
     expect(new Set(fromDirtyFiles)).toEqual(new Set(['path']));
     // The file guard builds its claim from the file an edit names.

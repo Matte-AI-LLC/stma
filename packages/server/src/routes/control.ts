@@ -1,3 +1,4 @@
+import { uuidParams } from '../lib/uuidParams';
 import { membershipUser } from '../lib/securityHooks';
 import {
   finishAgentRunSchema,
@@ -11,6 +12,8 @@ import {
 } from '@bridge/shared';
 import { and, eq, gt, inArray, isNull } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
+import { unreadProjectNotes } from '../domain/projectNotes';
+import { BRANCH_GUARD_EVENTS, recordBranchGuard } from '../domain/branchGuard';
 import { z } from 'zod/v3';
 import { mcpAuth } from '../auth/pat';
 import { agentInstallations, agentRuns, memberships, messages, projects, teams, tokens, workItems } from '../db/schema';
@@ -37,6 +40,7 @@ import { commentOnRunTracker } from '../domain/integrations';
 import { effectivePolicy, publishPolicy, recordPolicyReceipt } from '../domain/policies';
 import { runStartReadiness } from '../domain/runReadiness';
 import { recordPolicyViolation } from '../domain/violations';
+import { recordTestObservation } from '../domain/testRuns';
 import { liveCompanion } from '../domain/companions';
 import { activeRunLink, endedRunCarry, linkCarriesOn, runContractChanged, runWorkReply, runWorkStatus } from '../domain/workLinks';
 import {
@@ -281,11 +285,12 @@ controlRoutes.post('/api/agent/runs/start', async (c) => {
         ? { id: readiness.flow.flow.id, name: readiness.flow.flow.name }
         : null,
       flowAdvice: readiness.flowWarnings,
+      parallelWorktrees: readiness.parallelWorktrees,
     },
   });
 });
 
-controlRoutes.post('/api/agent/knowledge/contexts/:id/receipt', async (c) => {
+controlRoutes.post('/api/agent/knowledge/contexts/:id/receipt', uuidParams('id'), async (c) => {
   const parsed = z
     .object({ manifestHash: z.string().regex(/^[a-f0-9]{64}$/i) })
     .safeParse(await jsonBody(c));
@@ -348,6 +353,11 @@ controlRoutes.post('/api/agent/runs/:id/heartbeat', async (c) => {
   if (isRunRotated(result)) return rotatedReply(c, result);
   if ('error' in result) return c.json({ error: result.error }, 409);
   logLine({ evt: 'agent_run', a: 'updated', installation: c.get('mcpGrant').installationId, run: runId, source: 'rest', conflicts: result.conflicts.length, conflictRuns: [...new Set(result.conflicts.map((item) => item.existing.runId))] });
+  // The hook says it watches the shell, and which test command it saw run;
+  // best effort, since a heartbeat must not fail over a side record.
+  if (parsed.data.testsWatched || parsed.data.testRun) {
+    await recordTestObservation(c.get('db'), runId, parsed.data).catch(() => undefined);
+  }
   const { scope, ...payload } = result;
   // Only the escalation reaches the feed: a lead wants to know an agent is about
   // to run out, not that it is still at 40%.
@@ -396,9 +406,11 @@ controlRoutes.post('/api/agent/runs/:id/write-guard', async (c) => {
 });
 
 /**
- * The local guard stopped an edit because of a `content:` deny rule. What
- * arrives is the rule — which must be one this run's effective policy actually
- * publishes — and the file path. The content stayed on the machine.
+ * The local guard stopped an edit because of a `content:` deny rule, or a
+ * shell command because of a `command:` deny rule. What arrives is the rule,
+ * which must be one this run's effective policy actually publishes, and for a
+ * content rule the file path. The content, and the command, stayed on the
+ * machine.
  */
 controlRoutes.post('/api/agent/runs/:id/policy-violations', async (c) => {
   const parsed = z.object({
@@ -406,7 +418,9 @@ controlRoutes.post('/api/agent/runs/:id/policy-violations', async (c) => {
     // Checkout-relative, forward slashes, no traversal: the shape a claim key has.
     path: z.string().min(1).max(300).regex(/^(?!\/)(?!.*(?:^|\/)\.\.(?:\/|$))[^\0\r\n]+$/)
       // A backslash is a Windows separator that never belongs in a claim key.
-      .refine((value) => !value.includes(String.fromCharCode(92))),
+      .refine((value) => !value.includes(String.fromCharCode(92)))
+      // Absent for a command rule: a shell command has no file.
+      .optional(),
     // `blocked`: the guard stopped an edit. `present`: the end-of-run scan found
     // it in the checkout anyway, which is the half the guard can never see.
     outcome: z.enum(['blocked', 'present']),
@@ -418,7 +432,8 @@ controlRoutes.post('/api/agent/runs/:id/policy-violations', async (c) => {
   // Followed like a heartbeat: a runtime pinned before rotations reports its
   // end-of-run content scan on the run it started, and the content landed in
   // the checkout the successor now holds, so that is where it is recorded.
-  const record = (runId: string) => recordPolicyViolation(c.get('db'), runId, c.get('mcpUser').id, parsed.data);
+  const report = { ...parsed.data, path: parsed.data.path ?? null };
+  const record = (runId: string) => recordPolicyViolation(c.get('db'), runId, c.get('mcpUser').id, report);
   const followed = await forRotated(c, c.req.param('id'), await record(c.req.param('id')), record);
   if ('refused' in followed) return followed.refused;
   const { result, runId } = followed;
@@ -433,7 +448,44 @@ controlRoutes.post('/api/agent/runs/:id/policy-violations', async (c) => {
       userId: c.get('mcpUser').id,
       tokenId: c.get('mcpToken')?.id,
       action: 'policy_violation',
-      detail: [parsed.data.outcome, result.agentName, parsed.data.path, result.rule].join(' · '),
+      detail: [parsed.data.outcome, result.agentName, parsed.data.path ?? 'shell command', result.rule].join(' · '),
+    });
+  }
+  return c.json({ ok: true, recorded: result.recorded, deduped: result.deduped });
+});
+
+/**
+ * `POST /api/agent/runs/:id/branch-guard` — what the opt-in branch guard
+ * reports (`domain/branchGuard.ts`): the branch this run's checkout is held to,
+ * and a commit the local git hook refused on another branch. The hook decides
+ * on the machine; this only makes the run's record say so.
+ */
+const branchName = z.string().min(1).max(250).regex(/^[^\s\0~^:?*[\\]+$/);
+controlRoutes.post('/api/agent/runs/:id/branch-guard', async (c) => {
+  const parsed = z.object({
+    event: z.enum(BRANCH_GUARD_EVENTS),
+    branch: branchName.nullable(),
+    current: branchName.nullable().optional(),
+  }).strict().safeParse(await jsonBody(c));
+  if (!parsed.success || (parsed.data.event === 'set' && !parsed.data.branch)) return c.json({ error: 'invalid_input' }, 400);
+  const grant = c.get('mcpGrant');
+  const scopeError = await guardRunGrantScope(c.get('db'), grant, c.req.param('id'));
+  if (scopeError) return c.json({ error: scopeError }, 403);
+  const record = (runId: string) => recordBranchGuard(c.get('db'), runId, c.get('mcpUser').id, parsed.data);
+  const followed = await forRotated(c, c.req.param('id'), await record(c.req.param('id')), record);
+  if ('refused' in followed) return followed.refused;
+  const { result, runId } = followed;
+  if (!result) return c.json({ error: 'unknown_or_inactive_run' }, 404);
+  if (isRunRotated(result)) return rotatedReply(c, result);
+  logLine({ evt: 'branch_guard', a: parsed.data.event, installation: grant.installationId, run: runId, deduped: result.deduped });
+  if (parsed.data.event === 'refused' && result.recorded) {
+    void track(c.get('db'), {
+      teamId: result.scope.teamId,
+      projectId: result.scope.projectId,
+      userId: c.get('mcpUser').id,
+      tokenId: c.get('mcpToken')?.id,
+      action: 'branch_guard_refused',
+      detail: [result.agentName, `expected ${parsed.data.branch}`, `on ${parsed.data.current ?? 'detached HEAD'}`].join(' · '),
     });
   }
   return c.json({ ok: true, recorded: result.recorded, deduped: result.deduped });
@@ -841,6 +893,19 @@ controlRoutes.get('/api/agent/news', async (c) => {
   };
   const resumeBy = new Map(payloads.map((row) => [row.sessionId, withCurrentRevision(row.payload)]));
 
+  // Shared project notes this reader has not read, by the thread rule: what
+  // this connection (or the agent a paired adapter listens for) wrote is never
+  // news to it, what the person's other machine wrote is.
+  const notes = reader.origin
+    ? await unreadProjectNotes(db, {
+        teamIds,
+        projectId: grant.scope === 'project' ? grant.projectId ?? undefined : undefined,
+        readerTokenId: reader.origin,
+        origins: [viewer.origin ?? '', reader.origin],
+        userId: user.id,
+      })
+    : { items: [], total: 0 };
+
   return c.json({
     checkedAt: new Date().toISOString(),
     pendingHandoffs: waiting.map((h) => ({
@@ -864,6 +929,8 @@ controlRoutes.get('/api/agent/news', async (c) => {
       reader,
       grant.scope === 'project' ? grant.projectId ?? undefined : undefined,
     ),
+    projectNotes: notes.items,
+    unreadProjectNotes: notes.total,
     // Present only for a paired adapter, so `stma watch` and a person reading
     // the response can see whose news this is.
     ...(listening ? { listeningFor: { agent: listening.name, device: listening.device } } : {}),

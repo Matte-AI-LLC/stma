@@ -19,11 +19,23 @@ import { criticalAudit } from '../lib/securityHooks';
 
 export const EMPTY_POLICY = policyDocumentSchema.parse({});
 
-export async function publishPolicy(
+/**
+ * Who may publish at which scope: the checks every publishing door shares (the
+ * console form, the CLI's REST route and `publish_policy`). An owner of the
+ * workspace, on a plan with governance, at the workspace scope or one existing
+ * project's.
+ */
+export async function policyTarget(
   db: Db,
   userId: string,
-  input: { team: string; project?: string; document: PolicyDocument },
+  input: { team: string; project?: string },
   fixedProjectId?: string | null,
+  /**
+   * Refuse a project name that matches nothing rather than create it. The
+   * console posts an existing project's id and the CLI keeps its old
+   * behaviour; an agent's typo must not open a project of its own.
+   */
+  options: { existingOnly?: boolean } = {},
 ) {
   const access = await teamForUser(db, userId, input.team);
   if (!access || access.role !== 'owner')
@@ -34,47 +46,79 @@ export async function publishPolicy(
       error:
         'Publishing policy requires an active governance entitlement. Reading existing policy remains available.',
     } as const;
-  let projectId: string | null = null;
+  let project: { id: string; name: string; slug: string } | null = null;
   if (input.project) {
     // Policy publishing selects an existing project (including a repository-bound
     // project's slug); it must not silently create a same-named legacy sibling.
     const selected = fixedProjectId ? undefined : await projectForTeam(db, access.team.id, input.project);
+    if (options.existingOnly && !fixedProjectId && !selected) {
+      return {
+        error: `No project "${input.project.slice(0, 120)}" in this workspace; list_projects returns the projects there. Nothing was published.`,
+      } as const;
+    }
     const found = await resolveProjectForWrite(db, access.team, input.project, userId, {
       fixedProjectId: fixedProjectId ?? selected?.id,
     });
     if ('error' in found) return { error: found.error } as const;
-    projectId = found.project.id;
+    project = { id: found.project.id, name: found.project.name, slug: found.project.slug };
   }
-  const scopeKey = projectId ? `project:${projectId}` : 'team';
+  return { access, project, scopeKey: project ? `project:${project.id}` : 'team' } as const;
+}
+
+/**
+ * The next version at one scope. The caller's transaction already holds the
+ * workspace row, which is what serializes two publishes at one scope.
+ */
+export async function insertPolicyVersion(
+  tx: Db,
+  input: { teamId: string; projectId: string | null; scopeKey: string; document: PolicyDocument; userId: string },
+) {
+  const versionRows = await tx
+    .select({ version: max(policyBundles.version) })
+    .from(policyBundles)
+    .where(and(eq(policyBundles.teamId, input.teamId), eq(policyBundles.scopeKey, input.scopeKey)));
+  const version = (versionRows[0]?.version ?? 0) + 1;
+  const rows = await tx
+    .insert(policyBundles)
+    .values({
+      teamId: input.teamId,
+      projectId: input.projectId,
+      scopeKey: input.scopeKey,
+      version,
+      status: 'active',
+      document: input.document,
+      hash: fingerprintJson(input.document),
+      createdBy: input.userId,
+    })
+    .returning();
+  await criticalAudit(tx, {
+    teamId: input.teamId,
+    actorId: input.userId,
+    action: 'policy_published',
+    subjectId: rows[0]!.id,
+  });
+  return rows[0]!;
+}
+
+export async function publishPolicy(
+  db: Db,
+  userId: string,
+  input: { team: string; project?: string; document: PolicyDocument },
+  fixedProjectId?: string | null,
+) {
+  const target = await policyTarget(db, userId, input, fixedProjectId);
+  if (target.error !== undefined) return { error: target.error } as const;
   const document = policyDocumentSchema.parse(input.document);
-  const hash = fingerprintJson(document);
   return db.transaction(async (tx) => {
-    await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, access.team.id)).for('update');
-    const versionRows = await tx
-      .select({ version: max(policyBundles.version) })
-      .from(policyBundles)
-      .where(and(eq(policyBundles.teamId, access.team.id), eq(policyBundles.scopeKey, scopeKey)));
-    const version = (versionRows[0]?.version ?? 0) + 1;
-    const rows = await tx
-      .insert(policyBundles)
-      .values({
-        teamId: access.team.id,
-        projectId,
-        scopeKey,
-        version,
-        status: 'active',
-        document,
-        hash,
-        createdBy: userId,
-      })
-      .returning();
-    await criticalAudit(tx as unknown as Db, {
-      teamId: access.team.id,
-      actorId: userId,
-      action: 'policy_published',
-      subjectId: rows[0]!.id,
+    await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, target.access.team.id)).for('update');
+    const policy = await insertPolicyVersion(tx as unknown as Db, {
+      teamId: target.access.team.id,
+      projectId: target.project?.id ?? null,
+      scopeKey: target.scopeKey,
+      document,
+      userId,
     });
-    return { policy: rows[0]! } as const;
+    return { policy } as const;
   });
 }
 

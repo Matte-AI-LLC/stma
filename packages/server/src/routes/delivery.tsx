@@ -1,3 +1,4 @@
+import { uuidParams } from '../lib/uuidParams';
 import type { DeliveryFlow, FlowProvider } from '@bridge/shared';
 import { FLOW_PROVIDERS, MERGE_STRATEGIES, TICKET_SYSTEMS } from '@bridge/shared';
 import { and, desc, eq } from 'drizzle-orm';
@@ -52,6 +53,7 @@ import { track } from '../lib/track';
 import { ensureRail } from '../lib/rail';
 import { projectInPath, scopedProjectParam, sectionHref } from '../lib/scope';
 import type { AppEnv } from '../types';
+import { AgentAssist } from '../ui/AgentAssist';
 import { Band, Field, Inspector, Lead, PageHead, teamTrail, Vr } from '../ui/Console';
 import { FlowEmpty, FlowSection, ScopePill } from '../ui/ProductFlow';
 import { FlowDiagram } from '../ui/FlowDiagram';
@@ -461,7 +463,7 @@ const DesignDialog = ({
   refused,
 }: {
   slug: string;
-  teamProjects: { id: string; name: string }[];
+  teamProjects: { id: string; name: string; slug: string }[];
   document: DeliveryFlow;
   templateKey: string;
   provider: string;
@@ -478,6 +480,8 @@ const DesignDialog = ({
     refused ? String(refused.typed[field] ?? '') : fallback;
   const chose = (field: string, value: string, fallback: boolean): boolean =>
     refused ? String(refused.typed[field] ?? '') === value : fallback;
+  /** The project the dialog writes for: the flow being edited, else the page's own. */
+  const forProject = teamProjects.find((p) => p.id === (flow ? flow.projectId : scopeProject?.id));
   return (
   // Open, because a person whose work is in here must not have to find it again.
   <dialog id="design-flow" class="formdlg wide" open={Boolean(refused)}>
@@ -488,6 +492,20 @@ const DesignDialog = ({
       four start from the same contract.
     </p>
     {refused ? <div class="banner banner-error">{refused.error}</div> : null}
+    <AgentAssist
+      lead={
+        forProject
+          ? `Your coding agent can write ${forProject.name}'s flow from the repository's CI files instead of you filling this form.`
+          : "Your coding agent can write this flow from the repository's CI files instead of you filling this form."
+      }
+      prompt={
+        forProject
+          ? `Read this repository's CI files (.github/workflows, azure-pipelines.yml) and its contributing guide. Publish how a change moves from a branch to production in ${forProject.name} as its STMA delivery flow with publish_workflow, for project ${forProject.slug}. Show me the flow before you publish.`
+          : "Read this repository's CI files (.github/workflows, azure-pipelines.yml) and its contributing guide. Publish how a change moves from a branch to production as our STMA workspace delivery flow with publish_workflow. Show me the flow before you publish."
+      }
+      tools={['get_workflow', 'publish_workflow']}
+      who="Only a workspace owner's connection can publish, a project connection only its own project's flow. It goes through this form's checks and is published here as a save from this form would be; nothing is committed to the repository or a CI provider."
+    />
     <form method="post" action={`/app/teams/${slug}/delivery`}>
       {flow ? <input type="hidden" name="flowId" value={flow.id} /> : null}
       {scopeProject ? <input type="hidden" name="scope_project" value={scopeProject.slug} /> : null}
@@ -844,7 +862,7 @@ export async function renderDelivery(
     <AppLayout
       user={user}
       active="delivery"
-      title={`Delivery — ${team.name}`}
+      title={`Delivery flow · ${team.name}`}
       strip={
         <>
           <Lead text="Delivery flow" live={active.length > 0} />
@@ -878,11 +896,11 @@ export async function renderDelivery(
                   team,
                   { label: 'Projects', href: `${home}/projects` },
                   { label: scopeProject.name, href: `${home}/projects/${encodeURIComponent(scopeProject.slug)}` },
-                  { label: 'Delivery' },
+                  { label: 'Delivery flow' },
                 )
-              : teamTrail(team, { label: 'Delivery' })
+              : teamTrail(team, { label: 'Delivery flow' })
           }
-          title={scopeProject ? `Delivery in ${scopeProject.name}` : 'Delivery'}
+          title={scopeProject ? `Delivery flow in ${scopeProject.name}` : 'Delivery flow'}
           sub="How work moves here, written once: agents get a brief or a portable setup pack, people see a picture, and CI receives an explicitly labelled scaffold until real deploy commands exist."
           actions={
             isOwner ? (
@@ -1651,7 +1669,7 @@ async function renderReceipts(
       }
       head={
         <PageHead
-          trail={teamTrail(access.team, { label: 'Delivery', href: `/app/teams/${access.team.slug}/delivery` }, { label: 'Receipts' })}
+          trail={teamTrail(access.team, { label: 'Delivery flow', href: `/app/teams/${access.team.slug}/delivery` }, { label: 'Receipts' })}
           title="Delivery receipts"
           sub="What the agent reported and what a provider observed are different claims."
           actions={
@@ -1880,7 +1898,7 @@ deliveryRoutes.post('/app/teams/:slug/delivery', async (c) => {
   );
 });
 
-deliveryRoutes.post('/app/teams/:slug/delivery/:id/archive', async (c) => {
+deliveryRoutes.post('/app/teams/:slug/delivery/:id/archive', uuidParams('id'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const slug = c.req.param('slug');
@@ -1904,7 +1922,7 @@ deliveryRoutes.post('/app/teams/:slug/delivery/:id/archive', async (c) => {
  * place STMA writes into a team's repository, so it is owner-only, confirmed
  * in the browser, and logged with exactly what it did.
  */
-deliveryRoutes.post('/app/teams/:slug/delivery/:id/apply', async (c) => {
+deliveryRoutes.post('/app/teams/:slug/delivery/:id/apply', uuidParams('id'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const slug = c.req.param('slug');

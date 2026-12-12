@@ -79,6 +79,7 @@ export const ATTACH_TIMEOUT_MS = 10_000;
 const INSTANCE = randomBytes(6).toString('hex');
 
 interface Subscriber {
+  userId?: string;
   teams: Set<string>;
   send: (event: { kind: ChangeKind; teamId: string; at: number }) => void;
 }
@@ -89,6 +90,7 @@ interface Subscriber {
  * working on its polling fallback, which is exactly what this is a shortcut for.
  */
 export const MAX_SUBSCRIBERS = 500;
+export const MAX_SUBSCRIBERS_PER_USER = 8;
 
 const subscribers = new Set<Subscriber>();
 
@@ -116,7 +118,8 @@ export function transportAttached(): boolean {
  * and the page polls.
  */
 export function subscribe(sub: Subscriber): (() => void) | undefined {
-  if (subscribers.size >= MAX_SUBSCRIBERS) {
+  if (subscribers.size >= MAX_SUBSCRIBERS || (sub.userId &&
+    [...subscribers].filter((entry) => entry.userId === sub.userId).length >= MAX_SUBSCRIBERS_PER_USER)) {
     logLine({ evt: 'stream', a: 'refused', n: subscribers.size });
     return undefined;
   }

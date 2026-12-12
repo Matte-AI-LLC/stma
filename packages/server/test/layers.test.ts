@@ -396,6 +396,12 @@ describe('the API surface is additive', () => {
     'create_invite',
     'onboard_repo',
     'list_projects',
+    'create_project',
+    // project notes
+    'share_project_note',
+    'list_project_notes',
+    // where the work in a project stands
+    'get_continuation',
     // snapshots and environment
     'get_snapshot_checklist',
     'push_snapshot',
@@ -417,6 +423,7 @@ describe('the API surface is additive', () => {
     'search_knowledge',
     'get_knowledge',
     'propose_knowledge',
+    'publish_knowledge',
     // fleet
     'start_run',
     'update_run',
@@ -424,7 +431,9 @@ describe('the API surface is additive', () => {
     'list_active_agents',
     'handoff_work',
     'get_policy',
+    'publish_policy',
     'get_workflow',
+    'publish_workflow',
     'get_evidence',
     'list_issues',
     'list_clickup_tasks',
@@ -442,6 +451,10 @@ describe('the API surface is additive', () => {
     'dispatch_work',
     'get_execution',
     'cancel_execution',
+    // access management
+    'get_access',
+    'preview_access_change',
+    'apply_access_change',
   ];
 
   const list = async (srv: StartedServer, token: string) => {

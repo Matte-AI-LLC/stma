@@ -1,10 +1,21 @@
-import { AGENT_ROLES, CLAUDE_APP_CLIENT, type AgentClientType, type AgentRole } from '@bridge/shared';
+import {
+  AGENT_ROLES,
+  CHATGPT_APP_CLIENT,
+  CLAUDE_APP_CLIENT,
+  GROK_BOT_CLIENT,
+  HOSTED_CHAT_PRODUCT,
+  isHostedChatClient,
+  type AgentClientType,
+  type AgentRole,
+  type HostedChatClient,
+} from '@bridge/shared';
 import { createHash } from 'node:crypto';
 import { and, count, eq, gt, inArray, isNull } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { agentEnrollments, agentInstallations, memberships, oauthAuthorizationCodes, oauthClients, oauthRefreshTokens, projects, teams, tokens, users } from '../db/schema';
 import { testAccountAvailable } from '../lib/testAccounts';
+import { MAX_OAUTH_METADATA_BYTES, registerOAuthClient } from '../domain/oauthRegistration';
 import type { Db } from '../db';
 import { revokeAgentInstallation } from '../domain/agents';
 import { companionCandidates, isLocalAdapterClient, resolveCompanion } from '../domain/companions';
@@ -99,6 +110,11 @@ oauthRoutes.get('/.well-known/oauth-authorization-server', (c) => {
     grant_types_supported: ['authorization_code', 'refresh_token'],
     code_challenge_methods_supported: ['S256'],
     token_endpoint_auth_methods_supported: ['none'],
+    // RFC 9207: every authorization response names its issuer (`redirectOAuth`),
+    // so a client talking to several servers can tell whose code it holds.
+    // ChatGPT gives a server that says so its stable callback
+    // (`/connector_platform_oauth_redirect`) instead of one per connection.
+    authorization_response_iss_parameter_supported: true,
   });
 });
 
@@ -124,6 +140,9 @@ oauthRoutes.post('/oauth/register', async (c) => {
   } catch {
     return oauthJsonError(c, 'invalid_client_metadata', 'Send a JSON client registration.', 400);
   }
+  if (!body || typeof body !== 'object' || Array.isArray(body) || Buffer.byteLength(JSON.stringify(body), 'utf8') > MAX_OAUTH_METADATA_BYTES) {
+    return oauthJsonError(c, 'invalid_client_metadata', 'Send an object with at most 8192 bytes of client metadata.', 400);
+  }
   const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
   const grantTypes = Array.isArray(body.grant_types) ? body.grant_types : ['authorization_code'];
   const responseTypes = Array.isArray(body.response_types) ? body.response_types : ['code'];
@@ -145,13 +164,25 @@ oauthRoutes.post('/oauth/register', async (c) => {
     return oauthJsonError(c, 'invalid_client_metadata', 'client_uri must be HTTPS or an HTTP loopback URL.', 400);
   }
   const id = `stma_client_${randomHex(24)}`;
-  await c.get('db').insert(oauthClients).values({
+  const registered = await registerOAuthClient(c.get('db'), {
     id,
     clientName,
     clientUri,
     redirectUris: redirectUris as string[],
   });
-  logLine({ evt: 'mcp_oauth', a: 'client_registered', client: id.slice(0, 24), name: clientName });
+  if (!registered) {
+    c.header('Retry-After', '3600');
+    return oauthJsonError(c, 'temporarily_unavailable', 'Client registration capacity is temporarily unavailable. Existing clients can still sign in.', 503);
+  }
+  // Where the client comes back to, without any query: whether a new client is
+  // a hosted console is decided by its callbacks, and until 2026-12-03 the only
+  // way to read a production registration's callbacks was to ask whoever
+  // connected it for the address in their browser history.
+  const callbacks = (redirectUris as string[]).map((uri) => {
+    const url = new URL(uri);
+    return `${url.origin}${url.pathname}`.slice(0, 160);
+  });
+  logLine({ evt: 'mcp_oauth', a: 'client_registered', client: id.slice(0, 24), name: clientName, callbacks });
   c.header('Cache-Control', 'no-store');
   return c.json({
     client_id: id,
@@ -169,7 +200,7 @@ function oauthJsonError(
   c: Context<AppEnv>,
   error: string,
   description: string,
-  status: 400 | 401,
+  status: 400 | 401 | 503,
 ) {
   c.header('Cache-Control', 'no-store');
   c.header('Pragma', 'no-cache');
@@ -258,22 +289,64 @@ const HOSTED_CLAUDE_CALLBACKS = new Set([
   'https://claude.com/api/mcp/auth_callback',
 ]);
 
-/** The device label of a Claude app connection, which has no machine of its own. */
-const HOSTED_CLAUDE_DEVICE = 'claude.ai';
+/**
+ * Where ChatGPT comes back to (developers.openai.com/apps-sdk/build/auth,
+ * 2026-12-01): one stable callback for a server that names its issuer in the
+ * authorization response (RFC 9207, which this server does), otherwise one per
+ * connection under `/connector/oauth/`. The id is matched whole, so a longer
+ * path or a query on the same prefix is not ChatGPT's.
+ */
+const CHATGPT_STABLE_CALLBACK = 'https://chatgpt.com/connector_platform_oauth_redirect';
+const CHATGPT_CALLBACK_PREFIX = 'https://chatgpt.com/connector/oauth/';
+const CHATGPT_CALLBACK_ID = /^[A-Za-z0-9_-]{1,128}$/;
+
+const isChatGptCallback = (uri: string) =>
+  uri === CHATGPT_STABLE_CALLBACK ||
+  (uri.startsWith(CHATGPT_CALLBACK_PREFIX) && CHATGPT_CALLBACK_ID.test(uri.slice(CHATGPT_CALLBACK_PREFIX.length)));
 
 /**
- * A client that returns only to Anthropic's callback is the Claude apps' hosted
- * connector, whatever it calls itself: a code sent there can only be redeemed
- * by Anthropic. It registers as plain "Claude", which the name rule below read
- * as Claude Code, so the first real connection from claude.ai (2026-09-24) was
- * asked for a machine and named "claude-code-agent".
+ * Where Cursor's hosted connector backend comes back to (docs.grok.com, Grok
+ * Build's "Static redirect URL", 2026-12-03). Grok Bot keeps its connections
+ * there, and the backend registers as "Cursor", which the name rule reads as
+ * the editor. The editor's desktop app registers this callback together with
+ * `http://localhost:8787/callback`, so a registration that names only this one
+ * is the hosted backend. Grok Build's web and cloud agents return here too, and
+ * nothing in a registration tells them apart from Grok Bot: they are read the
+ * same way, a connection that lives on Cursor's servers and not on a machine.
  */
-function isHostedClaude(client: RegisteredClient): boolean {
-  return client.redirectUris.length > 0 && client.redirectUris.every((uri) => HOSTED_CLAUDE_CALLBACKS.has(uri));
+const CURSOR_HOSTED_CALLBACK = 'https://www.cursor.com/agents/mcp/oauth/callback';
+
+/**
+ * A client that returns only to one vendor's hosted callback is that vendor's
+ * chat console, whatever it calls itself: a code sent there can only be
+ * redeemed by that vendor. The Claude app registers as plain "Claude", which
+ * the name rule below read as Claude Code, so the first real connection from
+ * claude.ai (2026-09-24) was asked for a machine and named "claude-code-agent";
+ * the same rule read "ChatGPT" as Codex. A registration that mixes a hosted
+ * callback with any other is decided by its name, as before.
+ */
+const HOSTED_CHAT_CALLBACKS: ReadonlyArray<{ client: HostedChatClient; matches: (uri: string) => boolean }> = [
+  { client: CLAUDE_APP_CLIENT, matches: (uri) => HOSTED_CLAUDE_CALLBACKS.has(uri) },
+  { client: CHATGPT_APP_CLIENT, matches: isChatGptCallback },
+  { client: GROK_BOT_CLIENT, matches: (uri) => uri === CURSOR_HOSTED_CALLBACK },
+];
+
+/** The device label of a console connection, which has no machine of its own. */
+const HOSTED_CHAT_DEVICE: Readonly<Record<HostedChatClient, string>> = {
+  'claude-app': 'claude.ai',
+  'chatgpt-app': 'chatgpt.com',
+  // Where the connection and its tokens live: Cursor's connector backend.
+  'grok-bot': 'cursor.com',
+};
+
+function hostedChatClient(client: RegisteredClient): HostedChatClient | null {
+  if (client.redirectUris.length === 0) return null;
+  return HOSTED_CHAT_CALLBACKS.find(({ matches }) => client.redirectUris.every(matches))?.client ?? null;
 }
 
 function clientTypeFor(client: RegisteredClient): AgentClientType {
-  if (isHostedClaude(client)) return CLAUDE_APP_CLIENT;
+  const hosted = hostedChatClient(client);
+  if (hosted) return hosted;
   // Clients append the MCP server name, e.g. "Claude Code (stma-parcel-desk-codex-3f9a)".
   // A per-checkout server name carries a folder name, so only the product part may decide.
   const name = client.clientName.split('(')[0]!.toLowerCase();
@@ -283,8 +356,26 @@ function clientTypeFor(client: RegisteredClient): AgentClientType {
   return 'generic';
 }
 
-/** The caller's Claude app connections that still work: installed, with a credential not revoked. */
-async function liveClaudeAppCount(db: Db, userId: string): Promise<number> {
+/**
+ * A default agent name from what a client calls itself, for a client the name
+ * rule does not know (2026-12-01). Hermes Agent registers as "Hermes Agent",
+ * and the old default, "agent-agent", said nothing on a run or a handoff. Only
+ * the product part before a parenthesis, letters and digits joined by dashes:
+ * a default in a field the person edits, never a client type.
+ */
+export function productAgentName(clientName: string): string | undefined {
+  const slug = clientName
+    .split('(')[0]!
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+/, '')
+    .slice(0, 40)
+    .replace(/-+$/, '');
+  return slug || undefined;
+}
+
+/** The caller's connections of one console that still work: installed, with a credential not revoked. */
+async function liveConsoleCount(db: Db, userId: string, clientType: HostedChatClient): Promise<number> {
   const [row] = await db
     .select({ n: count() })
     .from(agentInstallations)
@@ -292,7 +383,7 @@ async function liveClaudeAppCount(db: Db, userId: string): Promise<number> {
     .where(
       and(
         eq(agentInstallations.userId, userId),
-        eq(agentInstallations.clientType, CLAUDE_APP_CLIENT),
+        eq(agentInstallations.clientType, clientType),
         isNull(agentInstallations.revokedAt),
         isNull(tokens.revokedAt),
       ),
@@ -319,21 +410,25 @@ async function consentPage(
   c.set('formTargets', [params.redirectUri]);
   const choices = await connectionTeams(c, user.id);
   const inferredClient = clientTypeFor(client);
-  // The Claude apps are a person's console across workspaces, not an agent in
-  // one checkout: no machine to name, and Personal is the scope a chat that is
-  // asked "what are my agents doing" needs. Project only stays one click away.
-  const hostedClaude = inferredClient === CLAUDE_APP_CLIENT;
-  // Adding the Claude app twice makes two installations. That is allowed, since a
-  // person may use two Claude accounts or want a narrower second connection, but
-  // it is said here, where it is chosen, with the count and where to revoke.
-  const existingConsoles = hostedClaude ? await liveClaudeAppCount(c.get('db'), user.id) : 0;
+  // A chat console (the Claude apps, ChatGPT) is a person's console across
+  // workspaces, not an agent in one checkout: no machine to name, and Personal
+  // is the scope a chat that is asked "what are my agents doing" needs. Project
+  // only stays one click away.
+  const hostedChat = isHostedChatClient(inferredClient) ? inferredClient : null;
+  // What an existing connection of this console is called: the Claude app keeps
+  // the words it had before ChatGPT joined it ("live Claude app connection").
+  const consoleName = hostedChat === CLAUDE_APP_CLIENT ? 'Claude app' : hostedChat ? HOSTED_CHAT_PRODUCT[hostedChat] : '';
+  // Adding a console twice makes two installations. That is allowed, since a
+  // person may use two accounts or want a narrower second connection, but it is
+  // said here, where it is chosen, with the count and where to revoke.
+  const existingConsoles = hostedChat ? await liveConsoleCount(c.get('db'), user.id, hostedChat) : 0;
   // A per-checkout Claude Code server name carries the checkout folder; offer it
   // as the default so two agents on one machine do not both arrive as "claude-code-agent".
   const checkoutName = inferredClient === 'claude-code' ? claudeCheckoutAgentName(client.clientName) : undefined;
   const redirectHost = new URL(params.redirectUri).host;
   const preferred =
     entered.access ??
-    (hostedClaude
+    (hostedChat
       ? 'personal'
       : choices[0]?.projects[0]
         ? `project:${choices[0].projects[0].id}`
@@ -360,11 +455,12 @@ async function consentPage(
   // default ("agent-agent") says nothing there; the target the CLI registered
   // under does.
   const adapterTarget = localAdapter ? /\(([a-z0-9-]{1,40})\)/.exec(client.clientName)?.[1] : undefined;
-  const defaultName = hostedClaude
-    ? CLAUDE_APP_CLIENT
+  const defaultName = hostedChat
+    ? hostedChat
     : localAdapter
       ? `${adapterTarget ?? 'checkout'}-local-adapter`
-      : (checkoutName ?? `${inferredClient === 'generic' ? 'agent' : inferredClient}-agent`);
+      : (checkoutName ??
+        (inferredClient === 'generic' ? (productAgentName(client.clientName) ?? 'agent-agent') : `${inferredClient}-agent`));
   c.header('Cache-Control', 'no-store');
   return c.html(
     <AppLayout user={user} active="tokens" title="Authorize agent connection">
@@ -377,7 +473,7 @@ async function consentPage(
             issue a short-lived access token and a rotating refresh token. The client stores them;
             they are never placed in a prompt or repository.
           </p>
-          {hostedClaude ? (
+          {hostedChat === CLAUDE_APP_CLIENT ? (
             <p class="muted" style="margin:8px 0 0">
               This is the Claude app console: one connection for your account on the web, desktop
               and phone. Claude can read your workspaces and, when you ask, write for you, and it
@@ -386,11 +482,30 @@ async function consentPage(
               connections.
             </p>
           ) : null}
-          {hostedClaude && existingConsoles > 0 ? (
+          {hostedChat === CHATGPT_APP_CLIENT ? (
+            <p class="muted" style="margin:8px 0 0">
+              This is ChatGPT as a console: one connection for your ChatGPT account on the web,
+              desktop and phone. ChatGPT can read your workspaces and, when you ask, write for you.
+              Every STMA tool that writes is marked as one, which is what ChatGPT reads to decide
+              when to ask you first. {CLAUDE_APP_BOUNDARY} To connect Claude Code or Codex in a
+              checkout, use <code>stma connect</code> from Agent connections.
+            </p>
+          ) : null}
+          {hostedChat === GROK_BOT_CLIENT ? (
+            <p class="muted" style="margin:8px 0 0">
+              This is Grok Bot as a console: one connection for your account, kept on Cursor's
+              connector backend and used by every Bot you run. A Bot can read your workspaces and,
+              when you ask, write for you. Every STMA tool that writes is marked as one. Grok Build's
+              web and cloud agents come back to the same address, so a connection made from them
+              reads as this one too. {CLAUDE_APP_BOUNDARY} To connect Claude Code, Codex or Cursor in
+              a checkout, use <code>stma connect</code> from Agent connections.
+            </p>
+          ) : null}
+          {hostedChat && existingConsoles > 0 ? (
             <div class="banner banner-info" style="margin-top:10px">
               <span class="ic">i</span>
               <span>
-                You already have {existingConsoles} live Claude app{' '}
+                You already have {existingConsoles} live {consoleName}{' '}
                 {existingConsoles === 1 ? 'connection' : 'connections'}. Allowing this adds another
                 rather than replacing it. You can revoke the old one on{' '}
                 <a href="/app/tokens">Agent connections</a>.
@@ -438,7 +553,7 @@ async function consentPage(
               The stable identity teammates see on runs and handoffs.
             </span>
           </div>
-          {hostedClaude ? null : (
+          {hostedChat ? null : (
             <div class="field">
               <label for="oauth-device">Machine</label>
               <input class="in" id="oauth-device" name="device" placeholder="guest-macbook" value={entered.device ?? ''} maxlength={60} required />
@@ -466,7 +581,7 @@ async function consentPage(
               <option value="personal" selected={preferred === 'personal'}>Personal — all current workspace memberships</option>
             </select>
             <span class="help">
-              {hostedClaude
+              {hostedChat
                 ? 'Personal follows your memberships, which is what a chat that answers across workspaces needs. A workspace or a project keeps it to one.'
                 : 'Project only is the default and least-privilege choice.'}
             </span>
@@ -540,9 +655,15 @@ oauthRoutes.get('/oauth/authorize', async (c) => {
   return consentPage(c, user, checked.client, params);
 });
 
-function redirectOAuth(redirectUri: string, values: Record<string, string>) {
+/**
+ * An authorization response, success or error, always naming the issuer
+ * (RFC 9207, advertised in the metadata above). A client that does not know the
+ * parameter ignores it, as OAuth requires of unrecognised response parameters.
+ */
+function redirectOAuth(c: Context<AppEnv>, redirectUri: string, values: Record<string, string>) {
   const target = new URL(redirectUri);
   for (const [key, value] of Object.entries(values)) if (value) target.searchParams.set(key, value);
+  target.searchParams.set('iss', c.get('env').baseUrl);
   return target.toString();
 }
 
@@ -554,17 +675,18 @@ oauthRoutes.post('/oauth/authorize', async (c) => {
   const checked = await authorizeRequest(c, params);
   if (!checked.ok) return c.text(checked.message, 400);
   if (body.decision !== 'allow') {
-    return c.redirect(redirectOAuth(params.redirectUri, { error: 'access_denied', state: params.state }));
+    return c.redirect(redirectOAuth(c, params.redirectUri, { error: 'access_denied', state: params.state }));
   }
   // The client registration, not an editable browser field, owns this label.
   // It is still self-reported OAuth metadata, but a Codex callback must not be
   // turned into a Claude installation by changing one form value.
   const clientType = clientTypeFor(checked.client);
-  // A Claude app connection has no machine, so the page asks for none and the
+  // A console connection has no machine, so the page asks for none and the
   // label says where it lives; a posted value cannot rename that either.
-  const hostedClaude = clientType === CLAUDE_APP_CLIENT;
   const name = stringValue(body.name, 80);
-  const device = hostedClaude ? HOSTED_CLAUDE_DEVICE : normalizeDeviceLabel(stringValue(body.device, 60));
+  const device = isHostedChatClient(clientType)
+    ? HOSTED_CHAT_DEVICE[clientType]
+    : normalizeDeviceLabel(stringValue(body.device, 60));
   const requestedRole = stringValue(body.role, 40);
   const role = (AGENT_ROLES as readonly string[]).includes(requestedRole)
     ? (requestedRole as AgentRole)
@@ -650,7 +772,7 @@ oauthRoutes.post('/oauth/authorize', async (c) => {
       team: selectedTeam?.slug,
       project: selectedProject?.slug,
     });
-    return c.redirect(redirectOAuth(params.redirectUri, { code, state: params.state }));
+    return c.redirect(redirectOAuth(c, params.redirectUri, { code, state: params.state }));
   } catch (error) {
     if (error instanceof SecurityRefusal) return c.text(error.message, 403);
     throw error;

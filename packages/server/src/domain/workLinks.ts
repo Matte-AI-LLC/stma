@@ -16,7 +16,9 @@ import {
   users,
   workItems,
   workLinks,
+  workRevisions,
 } from '../db/schema';
+import { knowledgeReadableBy } from './knowledgeAccess';
 import type { Env } from '../env';
 import { isCanonicalUuid } from '../lib/ids';
 import { logLine } from '../lib/log';
@@ -209,6 +211,9 @@ async function targetInReach(
         eq(knowledgeItems.teamId, ctx.teamId),
         eq(knowledgeItems.state, 'active'),
         eq(knowledgeVersions.status, 'published'),
+        // A record restricted from this principal is NOT_FOUND like one that
+        // does not exist: linking it would put its id on the work.
+        knowledgeReadableBy(principal.userId),
         or(
           eq(knowledgeVersions.audienceType, 'workspace_members'),
           sql`exists (
@@ -461,6 +466,13 @@ export interface WorkAssignment {
   events: WorkEventDraft[];
 }
 
+/** The delivery kind that the assignment's pinned contract names. */
+export async function workAssignmentArtifactKind(db: Db, workId: string, specRevision: number) {
+  const [row] = await db.select({ kind: workRevisions.artifactKind }).from(workRevisions)
+    .where(and(eq(workRevisions.workId, workId), eq(workRevisions.revision, specRevision))).limit(1);
+  return row?.kind ?? null;
+}
+
 /**
  * The part both doors share once the draft exists: the work is executable on
  * the revision the caller read, the handoff allowance is charged, the
@@ -489,7 +501,12 @@ export async function assignWorkInTransaction(
 
   const draft: AssignmentDraft = {
     ...input.draft,
-    work: { id: work.id, key: work.displayKey, specRevision: work.specRevision },
+    work: {
+      id: work.id,
+      key: work.displayKey,
+      specRevision: work.specRevision,
+      artifactKind: await workAssignmentArtifactKind(tx, work.id, work.specRevision),
+    },
   };
   const ids = { sessionId: randomUUID(), handoffId: randomUUID() };
   const created = await writeAssignment(tx, input.env, draft, ids);
@@ -632,6 +649,7 @@ export async function assignWork(
       },
       hook_will_announce: assigned.hookWillAnnounce,
       start_with: assigned.created.startCall,
+      ...(assigned.created.briefRedacted ? { brief_redacted: true } : {}),
     },
     afterCommit: announceWorkAssignment(env, team, assigned),
   };

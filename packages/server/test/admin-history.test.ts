@@ -880,6 +880,7 @@ describe('membership history', () => {
   it('pins every file that writes memberships, and what it owes', () => {
     const writers = new Map<string, string>([
       ['packages/server/src/domain/invites.ts', 'invite redemption — records on the transaction'],
+      ['packages/server/src/domain/membershipMutation.ts', 'serialized browser leave, role and remove — caller records the returned mutation'],
       ['packages/server/src/routes/dashboard.tsx', 'create, leave, role, remove, team delete, account delete — records all but the team delete, which it could not outlive'],
       ['packages/server/src/routes/admin.tsx', 'operator add, role, remove — records all three'],
       ['packages/server/src/domain/demoWorkspace.ts', "the operator's demo workspace, owned by the account — records the owner row"],

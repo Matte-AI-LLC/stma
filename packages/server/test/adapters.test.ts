@@ -12,6 +12,7 @@ import {
   atomicWriteJson,
   enqueueHookEvent,
   installAdapter,
+  installedHookCount,
   loadAdapterProfile,
   mergeAdapterHooks,
   migrateLegacyProfile,
@@ -110,6 +111,16 @@ describe('native lifecycle adapters', () => {
       expect(JSON.stringify(result.hooks)).toContain('adapter hook --event start');
       expect(() => readFileSync(result.hookPath)).toThrow();
     }
+  });
+
+  it('counts only hook definitions the selected client recognizes', () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'stma-adapter-'));
+    temporaryRoots.push(root);
+    const profile = 'payments-implementer';
+    const codex = installAdapter({ root, config: config(profile), command: 'stma', apply: true });
+    const cursor = mergeAdapterHooks('cursor', {}, 'stma', profile);
+    writeFileSync(codex.hookPath, JSON.stringify({ hooks: { ...codex.hooks.hooks, ...cursor.hooks } }));
+    expect(installedHookCount(root, codex.config)).toBe(3);
   });
 
   it('merges into an existing Cursor project config when applied', () => {
@@ -460,6 +471,27 @@ describe('a checkout whose MCP entry is gone while its hooks remain', () => {
     expect(mcpEntryLoads({ mcpAlias: 'stma-x', clientType: 'cursor' }, () => ({ status: 1 }))).toBeUndefined();
     // An alias that is not one is never interpolated into a command.
     expect(mcpEntryLoads({ mcpAlias: 'rm -rf /', clientType: 'claude-code' }, () => ({ status: 1 }))).toBeUndefined();
+  });
+
+  it('checks only the current Claude Code checkout in the selected configuration without running the client', () => {
+    const home = mkdtempSync(path.join(os.tmpdir(), 'stma-doctor-claude-'));
+    temporaryRoots.push(home);
+    const previous = process.env.CLAUDE_CONFIG_DIR;
+    process.env.CLAUDE_CONFIG_DIR = home;
+    const file = path.join(home, '.claude.json');
+    const entry = { [claudeState.mcpAlias]: { type: 'http', url: 'https://stma.example/mcp' } };
+    try {
+      expect(mcpEntryLoads(claudeState)).toBeUndefined();
+      writeFileSync(file, JSON.stringify({ mcpServers: entry, projects: { [home]: { mcpServers: entry } } }));
+      expect(mcpEntryLoads(claudeState)).toBe(false);
+      writeFileSync(file, JSON.stringify({ projects: { [process.cwd()]: { mcpServers: entry } } }));
+      expect(mcpEntryLoads(claudeState)).toBe(true);
+      writeFileSync(file, '{');
+      expect(mcpEntryLoads(claudeState)).toBeUndefined();
+    } finally {
+      if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+      else process.env.CLAUDE_CONFIG_DIR = previous;
+    }
   });
 
   it('reads the Codex entry out of the config file that client actually loads', () => {

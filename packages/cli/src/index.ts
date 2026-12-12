@@ -1,18 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, writeFileSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { PolicyDocument, Snapshot, WorkClaim } from '@bridge/shared';
 import {
   ADAPTER_TARGETS,
+  MAX_OUTBOX_EVENTS,
+  acquireFileLock,
   acquireProfileReplayLock,
   adapterDeliveryStatus,
   adapterProfileIds,
   adapterProfilePaths,
   atomicWriteJson,
+  claudeContextRecoveryInstalled,
   defaultProfileId,
+  expectedAdapterHookCount,
   discardHookEvent,
   enqueueHookEvent,
   installAdapter,
@@ -22,8 +26,10 @@ import {
   markHookEventFailed,
   migrateLegacyProfile,
   normalizeProfileId,
+  ownedAdapterHooks,
   readQueuedHookEvents,
   repairProfileOutbox,
+  removeAdapterHooks,
   uninstallAdapter,
   updateQueuedHookEvent,
   withFileLock,
@@ -33,14 +39,30 @@ import {
   type ProfileAdapterConfig,
   type QueuedHookEvent,
 } from './adapters.js';
+import {
+  checkoutTop,
+  clearGuard,
+  currentBranch,
+  decideCommit,
+  hookLocation,
+  pinGuardRuntime,
+  readGuard,
+  removeGuardHook,
+  validBranchName,
+  writeGuard,
+  writeGuardHook,
+} from './branchGuard.js';
 import { LOCKFILE_NAMES, dotenvNames, scanEcosystems } from './collect.js';
 import {
   NEWS_TIMEOUT_MS,
+  NEWS_CONTEXT_HANDOFF_LIMIT,
   dueForCheck,
   oneLine,
   quoted,
+  noteKey,
   rememberAnnounced,
   renderNews,
+  unseenNotes,
   unseen,
   workStatusText,
   type News,
@@ -51,23 +73,38 @@ import { applyPolicy, readPolicyHash } from './policy.js';
 import { VERSION, clientHeaders } from './version.js';
 import { environmentNotice } from './notices.js';
 import { savedConnection, type ConnectionReference } from './connectionCredentials.js';
-import { checkoutAddedText, fileToolAddedText, fileToolClaims, nativeHookContext, retainedHookPayload, hookSessionIdentity } from './fileGuard.js';
-import { conflictReport, matchContentRules, parseContentRules, type RightOfWayConflict } from '@bridge/shared';
+import { checkoutAddedText, fileToolAddedText, fileToolClaims, nativeHookContext, nativeHookCanProvideContext, retainedHookPayload, hookSessionIdentity } from './fileGuard.js';
+import { conflictReport, matchCommandRules, matchContentRules, parseCommandRules, parseContentRules, type RightOfWayConflict } from '@bridge/shared';
+import { testRunnerOf, TEST_RUNNERS, type TestRunObservation, type TestRunOutcome } from '@bridge/shared';
 import { checkNativeRuntime, prepareNativeRuntime } from './nativeInstall.js';
-import { appendCodexEntry, checkCodexEntry, codexConfigPath, readCodexConfig, removeCodexEntry, writeCodexConfig } from './codexConfig.js';
-import { authorizeLocalAdapter, isTerminalCredential, localOAuthConnection, revokeLocalAdapterCredential, revokeTerminalCredential, saveTerminalCredential } from './oauthLocal.js';
+import { appendCodexEntry, checkCodexEntry, codexConfigPath, codexEntryBearer, hasCodexEntry, readCodexConfig, removeCodexEntry, writeCodexConfig } from './codexConfig.js';
+import { authorizeLocalAdapter, credentialPath, encodeTerminalCredential, isTerminalCredential, localOAuthConnection, readTerminalCredential, revokeLocalAdapterCredential, revokeTerminalCredential } from './oauthLocal.js';
+import { readSetupRecord, SETUP_STAGES, setupDigest, setupFile, setupJournalPath, setupJson, setupOrigin, setupProcessRunning, TerminalSetup } from './terminalSetup.js';
+import { appendClaudeEntry, claudeEntryBearer, claudeLocalEntries, removeClaudeEntry } from './claudeConfig.js';
+import { disconnectOwnedProfile, repairedNativeArtifacts, type NativeArtifacts } from './terminalDisconnect.js';
+import { windowsClaudeShim, windowsToolPath, nativeChildEnvironment } from './windowsCommands.js';
 import { workerCommand } from './worker.js';
+import { localServiceNotice } from './localServices.js';
+import { trustedCommand, trustedExecutable } from './trustedCommand.js';
+import { HookDeadlineExceeded, memoizeHookCredential, remainingHookMs, remainingHookTimeMs, withHookRuntime, withHookTimeReserve, withRequestBudget } from './hookRuntime.js';
 
 interface LocalConfig {
+  nativeArtifacts?: NativeArtifacts;
   server?: string;
   /** Reference only. The bearer stays in the approved private native MCP config. */
   connection?: ConnectionReference;
   /** When the hook last asked the server what is waiting, and what it already said. */
   newsCheckedAt?: string;
+  /** Hook polling clocks are independent for every client session. */
+  newsSessionChecks?: Record<string, string>;
   /** `<hook session>|<handoff key>`: what each client session has already been told. */
   newsAnnounced?: string[];
   /** Client sessions that have had their first news check; a new one is not throttled. */
   newsSessions?: string[];
+  /** Server notices stay with their originating session until a context-capable hook writes them. */
+  pendingHookNotices?: Record<string, Array<{ id: string; runId?: string; notice: string }>>;
+  /** Claude SessionStart resets this marker after startup/resume/compaction. */
+  adapterRunContext?: Record<string, string>;
   installationId?: string;
   /** The client's MCP server entry for this checkout, so the hook can name it. */
   mcpAlias?: string;
@@ -86,6 +123,14 @@ interface LocalConfig {
    * carried since it was cut.
    */
   adapterRunCommits?: Record<string, string>;
+  /**
+   * The team's published `command:` deny lines, verbatim, as last read from the
+   * server: at a run's start and on every guarded file edit. The shell guard
+   * reads only this, so checking a shell command costs no request on the
+   * human's critical path. A rule published mid-session arrives with the next
+   * file edit or the next run.
+   */
+  commandRules?: { lines: string[]; at: string };
   /**
    * The work a session's run was linked to when that run ended (a branch switch
    * closed it, or it went stale while its human was away), kept until the run
@@ -204,10 +249,15 @@ function fail(message: string): never {
 // #region acceptance:devices
 // What git answers here depends on the machine: its line-ending settings decide
 // whether a checkout another operating system pushed reads as clean.
-function shell(command: string, args: string[]): string | undefined {
+function shell(command: string, args: string[], trim = true): string | undefined {
   try {
-    return execFileSync(command, args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
-  } catch {
+    const invocation = trustedCommand(command, command === 'git' ? ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=', ...args] : args, cwd);
+    const result = spawnSync(invocation.file, invocation.args, { cwd, shell: false, env: invocation.env, windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: remainingHookTimeMs(15_000), killSignal: 'SIGKILL' });
+    remainingHookTimeMs(1);
+    return result.error || result.status !== 0 ? undefined : trim ? result.stdout.trim() : result.stdout;
+  } catch (error) {
+    if (error instanceof HookDeadlineExceeded) throw error;
     return undefined;
   }
 }
@@ -224,12 +274,16 @@ export function safeRepositoryRemote(value: string): string | undefined {
   }
 }
 
-function gitContext() {
+export function gitPosition() {
+  return { branch: shell('git', ['branch', '--show-current']), headSha: shell('git', ['rev-parse', 'HEAD']) };
+}
+
+export function gitContext() {
   const worktree = shell('git', ['rev-parse', '--show-toplevel']);
   const headSha = shell('git', ['rev-parse', 'HEAD']);
   const rawRemote = shell('git', ['remote', 'get-url', 'origin']);
   const repositoryIdentity = rawRemote ? safeRepositoryRemote(rawRemote) : undefined;
-  const status = shell('git', ['status', '--porcelain']);
+  const status = shell('git', ['status', '--porcelain'], false);
   return {
     repo: repositoryIdentity ?? path.basename(worktree ?? cwd),
     repositoryIdentity,
@@ -237,7 +291,8 @@ function gitContext() {
     baseSha: headSha,
     headSha,
     worktree,
-    worktreeClean: status === '',
+    worktreeClean: status !== undefined && status.trim() === '',
+    dirtyFiles: parseDirtyFiles(status),
   };
 }
 // #endregion acceptance:devices
@@ -287,17 +342,16 @@ function gitCheckpoint(
  * is the common case and it was always the broken one. Found while testing the
  * collision wording against the shipped runtime, 2026-09-20.
  */
-function dirtyFiles(): string[] {
-  let output: string;
-  try {
-    output = execFileSync('git', ['status', '--porcelain'], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
-  } catch {
-    return [];
-  }
+function parseDirtyFiles(output: string | undefined): string[] {
+  if (output === undefined) return [];
   return output
     .split(/\r?\n/)
     .map((line) => /^.. (.*)$/.exec(line)?.[1]?.trim().split(' -> ').at(-1) ?? '')
     .filter(Boolean);
+}
+
+export function dirtyFiles(observed?: ReturnType<typeof gitContext>): string[] {
+  return observed?.dirtyFiles ?? parseDirtyFiles(shell('git', ['status', '--porcelain'], false));
 }
 
 function parseClaim(value: string): WorkClaim {
@@ -339,7 +393,7 @@ function collectSnapshot(): Snapshot {
     git: {
       branch: git.branch,
       sha: git.baseSha,
-      dirtyFiles: dirtyFiles(),
+      dirtyFiles: dirtyFiles(git),
       aheadBehind: shell('git', ['rev-list', '--left-right', '--count', '@{upstream}...HEAD']),
     },
     locale: Intl.DateTimeFormat().resolvedOptions().locale,
@@ -348,15 +402,19 @@ function collectSnapshot(): Snapshot {
   };
 }
 
-async function connection(config: LocalConfig): Promise<{ server: string; token: string }> {
+export async function connection(config: LocalConfig): Promise<{ server: string; token: string }> {
   if (config.connection) {
-    if (config.connection.client === 'oauth-local') {
-      return localOAuthConnection(config.connection.alias, config.server ?? process.env.STMA_URL);
-    }
-    const saved = savedConnection(config.connection);
-    // A repository/env override must never redirect a stored native credential.
-    if ((config.server && config.server.replace(/\/$/, '') !== saved.server) || (process.env.STMA_URL && process.env.STMA_URL.replace(/\/$/, '') !== saved.server)) throw Error('Server override does not match the saved MCP connection. No credential was sent.');
-    return saved;
+    const reference = config.connection;
+    const key = JSON.stringify([reference.client, reference.alias, config.server, process.env.STMA_URL]);
+    return memoizeHookCredential(key, async () => {
+      const saved = reference.client === 'oauth-local'
+        ? await localOAuthConnection(reference.alias, config.server ?? process.env.STMA_URL)
+        : savedConnection(reference);
+      // Check both overrides even for a memoized local OAuth credential. No
+      // checkout may redirect a bearer that belongs to another server.
+      if ((config.server && config.server.replace(/\/$/, '') !== saved.server) || (process.env.STMA_URL && process.env.STMA_URL.replace(/\/$/, '') !== saved.server)) throw Error('Server override does not match the saved MCP connection. No credential was sent.');
+      return saved;
+    });
   }
   const token = process.env.STMA_TOKEN;
   if (!token) throw new Error('Use adapter activate for browser OAuth, or provide an approved legacy STMA_TOKEN. Never paste a token into a command.');
@@ -380,24 +438,23 @@ function repositoryCarriesStmaState(): boolean {
   return Boolean(shell('git', ['ls-files', '--', '.stma']));
 }
 
-async function apiRequest<T>(
+export async function apiRequest<T>(
   config: LocalConfig,
   endpoint: string,
   init: RequestInit = {},
   timeoutMs = 10_000,
 ): Promise<T> {
-  const { server, token } = await connection(config);
-  const controller = new AbortController();
-  const abortFromCaller = () => controller.abort(init.signal?.reason);
-  if (init.signal?.aborted) abortFromCaller();
-  else init.signal?.addEventListener('abort', abortFromCaller, { once: true });
-  const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms.`)), timeoutMs);
-  let response: Response;
-  try {
-    response = await fetch(`${server}${endpoint}`, {
+  // Credential work spends the invocation's total budget. Preserve the network
+  // allowance: a normal Windows credential open must not eat most of a 1.2s
+  // lifecycle request's HTTP/body budget.
+  const { server, token } = await withRequestBudget(10_000, init.signal, async () => connection(config));
+  return withRequestBudget(timeoutMs, init.signal, async (signal) => {
+    signal.throwIfAborted();
+    remainingHookTimeMs(1);
+    const response = await fetch(`${server}${endpoint}`, {
       ...init,
       redirect: 'error',
-      signal: controller.signal,
+      signal,
       headers: {
         authorization: `Bearer ${token}`,
         'content-type': 'application/json',
@@ -413,22 +470,23 @@ async function apiRequest<T>(
         ...init.headers,
       },
     });
-  } finally {
-    clearTimeout(timer);
-    init.signal?.removeEventListener('abort', abortFromCaller);
-  }
-  const data = (await response.json().catch(() => ({}))) as T & { error?: string };
-  if (!response.ok) {
-    // Carry the status so callers can tell a request that will never succeed
-    // from one worth retrying later, and the body, which for a rotated run names
-    // the run that replaced it.
-    const failure = Object.assign(new Error(data.error ?? `HTTP ${response.status}`), {
-      status: response.status,
-      body: data as unknown,
-    });
-    throw failure;
-  }
-  return data;
+    const data = (await response.json().catch((error) => {
+      signal.throwIfAborted();
+      if (error instanceof HookDeadlineExceeded) throw error;
+      return {};
+    })) as T & { error?: string };
+    if (!response.ok) {
+      // Carry the status so callers can tell a request that will never succeed
+      // from one worth retrying later, and the body, which for a rotated run names
+      // the run that replaced it.
+      const failure = Object.assign(new Error(data.error ?? `HTTP ${response.status}`), {
+        status: response.status,
+        body: data as unknown,
+      });
+      throw failure;
+    }
+    return data;
+  });
 }
 
 /**
@@ -963,10 +1021,10 @@ function adapterInstall(flags: Flags): void {
     agentName: adapter.agentName,
     clientType: target,
   }));
-  console.log(`Installed ${target} lifecycle hooks at ${result.hookPath}`);
+  console.log(`Wrote ${target} lifecycle hook definitions at ${result.hookPath}`);
   console.log(`Profile: ${result.profileId}`);
   console.log(`Adapter ownership config: ${result.adapterPath}`);
-  if (target === 'codex') console.log('Open /hooks in Codex and trust the new project hooks.');
+  printHookReadiness(target, installedHookCount(cwd, result.config), expectedAdapterHookCount(target, result.config.writeGuard));
 }
 
 /** One visible, project-scoped OAuth approval, then local hooks. No client config scraping. */
@@ -1019,7 +1077,7 @@ async function adapterActivate(flags: Flags): Promise<void> {
     throw new Error(`Local hook installation failed: ${requestError(error)}. New credential cleanup: ${revoked ? 'revoked' : 'unconfirmed; revoke it in STMA Agent connections'}.`);
   }
   if (!result) throw new Error('Local adapter installation did not complete.');
-  console.log(`Local coordination installed for ${team} / ${project}.`);
+  console.log(`Local coordination configuration recorded for ${team} / ${project}.`);
   console.log(`Installation: ${approved.identity.credential.installationName} on ${approved.identity.credential.device} (${approved.identity.credential.installationId})`);
   // The pairing chosen on the consent screen. A server that predates pairing
   // sends no such field, and saying "not paired" to it would describe a choice
@@ -1031,22 +1089,161 @@ async function adapterActivate(flags: Flags): Promise<void> {
       : 'Not paired with an agent: this hook is not told about work assigned to the agent in this checkout. Pair it in STMA under Agent connections → Listens for.');
   }
   console.log(`Hook file: ${result.hookPath}`);
-  if (target === 'codex') console.log('Open /hooks in Codex and explicitly trust this project hook before working.');
-  console.log('Run stma adapter doctor to verify; do not call this complete until one real task creates a run.');
+  printHookReadiness(target, installedHookCount(cwd, result.config), expectedAdapterHookCount(target, result.config.writeGuard));
 }
 
 // #region acceptance:devices
 // Spawning the client's own CLI, and the one command a person runs per checkout.
-/** Run the Claude Code CLI. On Windows npm installs a .cmd shim, which needs a shell. */
+/** Run only the installed Claude CLI, never a shim shipped in the checkout. */
 function claudeCli(args: string[]): { status: number | null; output: string } {
-  // Every interpolated value is validated by the caller (alias, https origin,
-  // stma_ token), so quoting here only has to keep the header one argument.
-  const windows = process.platform === 'win32';
-  const result = windows
-    ? spawnSync(['claude', ...args.map((arg) => (/[\s"]/.test(arg) ? `"${arg.replaceAll('"', '')}"` : arg))].join(' '),
-      { cwd, shell: true, encoding: 'utf8', windowsHide: true, timeout: 60_000 })
-    : spawnSync('claude', args, { cwd, encoding: 'utf8', timeout: 60_000 });
+  const options = { cwd, env: nativeChildEnvironment(), encoding: 'utf8' as const, windowsHide: true, timeout: 60_000, maxBuffer: 128_000 };
+  const executable = process.platform === 'win32' ? windowsToolPath('claude', cwd) : trustedExecutable('claude', cwd);
+  if (!executable) return { status: null, output: '' };
+  if (process.platform === 'win32' && /\.(?:cmd|bat)$/i.test(executable)) {
+    const shim = windowsClaudeShim(executable, args, cwd);
+    if (!shim) return { status: null, output: '' };
+    const result = spawnSync(shim.executable, shim.args, {
+      ...options, env: shim.env, argv0: 'cmd.exe', windowsVerbatimArguments: true,
+    });
+    return { status: result.error ? null : result.status, output: `${result.stdout ?? ''}${result.stderr ?? ''}` };
+  }
+  const result = spawnSync(executable, args, options);
   return { status: result.error ? null : result.status, output: `${result.stdout ?? ''}${result.stderr ?? ''}` };
+}
+
+const terminalCredentialId = (profile: string, checkout: string): string => normalizeProfileId(`${profile}-${sha256(checkout).slice(0, 8)}`);
+const terminalNativePath = (target: 'claude-code' | 'codex'): string => target === 'codex' ? codexConfigPath()
+  : path.resolve(process.env.CLAUDE_CONFIG_DIR ?? os.homedir(), '.claude.json');
+
+function terminalGitContext(): { root: string; journal: string } | undefined {
+  const top = shell('git', ['rev-parse', '--show-toplevel']);
+  const gitDirectory = shell('git', ['rev-parse', '--absolute-git-dir']);
+  const realpath = process.platform === 'win32' ? realpathSync.native : realpathSync;
+  if (!top || !gitDirectory || realpath(top) !== realpath(cwd)) return undefined;
+  return { root: realpath(cwd), journal: setupJournalPath(realpath(gitDirectory)) };
+}
+
+function terminalNativeBearer(setup: TerminalSetup): string | null | undefined {
+  const { target, alias, server, bearerDigest } = setup.record;
+  if (!bearerDigest) return undefined;
+  const source = setupFile(setup.nativeFile)?.toString('utf8');
+  if (!source) return undefined;
+  const candidate = target === 'codex'
+    ? codexEntryBearer(source, alias, `${server}/mcp`)
+    : claudeEntryBearer(source, setup.root, alias, `${server}/mcp`, cwd);
+  return candidate && setupDigest(candidate) !== bearerDigest ? null : candidate;
+}
+
+export { claudeEntryBearer } from './claudeConfig.js';
+
+export async function rollbackTerminalSetup(setup: TerminalSetup, inMemoryToken?: string, runClaude = claudeCli): Promise<boolean> {
+  const { alias, installation, profile, stage, server, target } = setup.record;
+  let nativeBearer: string | null | undefined;
+  const nativeStage = stage === 'MCP registration';
+  const credentialTempClean = setup.clearTemporary('credential');
+  setup.clearTemporary(target === 'codex' ? 'codex' : 'claude');
+  if (nativeStage) {
+    try { nativeBearer = terminalNativeBearer(setup); } catch { nativeBearer = null; }
+  }
+  let token = inMemoryToken ?? nativeBearer;
+  if (!token) {
+    try {
+      if (setup.matches('credential')) {
+        const saved = readTerminalCredential(terminalCredentialId(profile, setup.root), server);
+        if (setupDigest(saved) === setup.record.bearerDigest) token = saved;
+      }
+    } catch { /* preserve the unconfirmed credential for a future recovery */ }
+  }
+  const result = token ? await fetch(`${server}/api/agent-enrollments/self-revoke`, {
+    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10_000),
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ reason: 'setup_failed' }),
+  }).then((reply) => reply.ok ? 'revoked' : reply.status === 401 ? 'rejected' : 'unconfirmed').catch(() => 'unconfirmed') : 'unconfirmed';
+  if (result === 'revoked') console.log('Server credential revocation confirmed.');
+  else {
+    if (result === 'rejected') console.log('The server no longer accepts this credential.');
+    console.log(`Server credential revocation UNCONFIRMED. Check Agent connections${installation ? ` for installation ${installation}` : ''} and revoke this connection if present before creating a new command.`);
+  }
+
+  const outcomes: [string, boolean][] = [];
+  if (target === 'claude-code' && nativeStage) {
+    const remove = (file: string, content: Buffer): boolean => {
+      const next = removeClaudeEntry(content.toString('utf8'), setup.root, alias, `${server}/mcp`, setup.record.bearerDigest ?? '', cwd);
+      if (next === undefined) return false;
+      if (next !== content.toString('utf8')) writeCodexConfig(file, next, content);
+      return claudeEntryBearer(setupFile(file)?.toString('utf8') ?? '{}', setup.root, alias, `${server}/mcp`, cwd) === undefined;
+    };
+    const removed = setup.record.writes.claude ? setup.remove('claude', remove) : setup.withNativeConfigLock(() => {
+      const before = setupFile(setup.nativeFile);
+      return !before || remove(setup.nativeFile, before);
+    });
+    outcomes.push(['Claude Code MCP entry', removed]);
+  }
+  if (target === 'codex' && nativeStage) {
+    const removed = setup.remove('codex', (file, content) => {
+      const source = content.toString('utf8');
+      const bearer = codexEntryBearer(source, alias, `${server}/mcp`);
+      if (bearer === undefined) return true;
+      if (!bearer || setupDigest(bearer) !== setup.record.bearerDigest) return false;
+      const next = removeCodexEntry(source, alias);
+      if (hasCodexEntry(next, alias)) return false;
+      writeCodexConfig(file, next, content);
+      return true;
+    });
+    outcomes.push(['Codex MCP entry', removed]);
+  }
+  if (setup.record.writes.hooks) {
+    const removed = setup.remove('hooks', (file, content) => {
+      const current = JSON.parse(content.toString('utf8'));
+      const owned = ownedAdapterHooks(current, profile);
+      if (!Object.keys(owned).length) return true;
+      if (setupDigest(JSON.stringify(owned)) !== setup.record.hookDigest || !setupFile(file)?.equals(content)) return false;
+      atomicWriteJson(file, removeAdapterHooks(target, current, profile));
+      return true;
+    });
+    outcomes.push(['hook definitions', removed]);
+  }
+  for (const resource of ['state', 'profile', 'credential', 'runtime'] as const) {
+    if (!setup.record.writes[resource]) continue;
+    // A changed hook/state may belong to a now-running client. Keep the
+    // dependencies until the operator can review the surviving profile.
+    if (resource === 'runtime' && adapterProfileIds(setup.root).length) {
+      console.log('Preserved the pinned runtime because another local adapter profile may use it.');
+      continue;
+    }
+    const safe = resource === 'credential'
+      ? credentialTempClean && (result !== 'unconfirmed' || !existsSync(setup.credentialFile))
+      : outcomes.every(([item, clean]) => item === 'credential' || clean);
+    outcomes.push([resource, safe && setup.remove(resource)]);
+  }
+  for (const [item, clean] of outcomes) console.log(`Cleanup ${item} ${clean ? 'complete' : 'UNCONFIRMED; preserved for review'}`);
+  if (setup.record.completed >= 3) console.log('Git local excludes, empty directories and any tightened runtime permissions may remain.');
+  if (outcomes.some(([, clean]) => !clean)) return false;
+  setup.finish();
+  return true;
+}
+
+async function recoverTerminalSetup(context: { root: string; journal: string }): Promise<void> {
+  const release = acquireFileLock(`${context.journal}.recovery`, 0);
+  if (!release) throw new Error('Terminal setup recovery is already running for this checkout.');
+  try {
+    const record = readSetupRecord(context.journal);
+    if (!record) {
+      console.log('No interrupted terminal setup recorded in this checkout. Review any earlier attempt in Agent connections.');
+      return;
+    }
+    if (setupProcessRunning(record.pid)) throw new Error('Terminal setup is still running. Let it finish before recovering.');
+    const nativeFile = terminalNativePath(record.target);
+    const credentialFile = credentialPath(terminalCredentialId(record.profile, context.root));
+    if (record.checkout !== setupDigest(context.root) || record.nativeConfig !== setupDigest(nativeFile) || record.credentialPath !== setupDigest(credentialFile)) {
+      throw new Error('Recovery needs the original checkout and native client configuration profile. Nothing was removed.');
+    }
+    const setup = new TerminalSetup(context.journal, record, context.root, credentialFile, nativeFile);
+    console.log(`Interrupted ${record.target} setup for ${record.alias}; last recorded stage ${record.stage}.`);
+    console.log(`Completed stages ${SETUP_STAGES.slice(0, record.completed).join(', ') || 'none'}.`);
+    const clean = await rollbackTerminalSetup(setup);
+    if (!clean) throw new Error('Some local cleanup remains UNCONFIRMED. Keep the setup record and review the named checkout and entry before retrying.');
+    console.log('Local recovery complete. Use a fresh project-only command from Agent connections when ready to retry.');
+  } finally { release(); }
 }
 
 /**
@@ -1059,33 +1256,61 @@ function claudeCli(args: string[]): { status: number | null; output: string } {
  * address from a prompt and writing a persistent credential is what an
  * injection looks like. Here the human is the actor and the CLI is first-party.
  */
+/**
+ * The entries `claude mcp list` prints, as name and URL. A plugin's server is
+ * listed as `plugin:<plugin>:<server>`, so a name may hold colons; it never
+ * holds a colon followed by a space, which is what ends it. The pattern before
+ * 2026-12-01 stopped at the first colon and never saw a plugin's entry, measured
+ * with Claude Code 2.1.326: `plugin:stma:stma: https://stma.ai/mcp (HTTP)`.
+ */
+export function listedMcpEntries(output: string): Array<{ name: string; url: string }> {
+  const entries: Array<{ name: string; url: string }> = [];
+  for (const line of output.split(/\r?\n/)) {
+    const entry = /^(\S+?):\s+(https?:\/\/\S+\/mcp)\b/.exec(line.trim());
+    if (entry) entries.push({ name: entry[1]!, url: entry[2]! });
+  }
+  return entries;
+}
+
+export function connectRepositoryProblem(origin: string | undefined, repositoryBound?: boolean): string | undefined {
+  if (!origin) return 'This checkout has no usable origin remote. Add the actual credential-free repository origin before connecting; no code was consumed. Do not invent a remote to bypass the write guard.';
+  if (repositoryBound === false) return 'This project has no bound repository. Ask its owner to open the existing project in Projects and choose Set Git origin with the actual repository remote. Then create a fresh connect command. No code was consumed.';
+  return undefined;
+}
+
 async function connectCheckout(code: string | undefined, flags: Flags): Promise<void> {
+  const context = terminalGitContext();
+  if (!context) fail('Run this at the root of the Git checkout the agent works in.');
+  if (one(flags, 'recover') === 'true') {
+    if (code || flags.size !== 1) fail('Use stma connect --recover without an enrollment code.');
+    try { return await recoverTerminalSetup(context); } catch (error) { fail(requestError(error)); }
+  }
   if (!code || !/^stma_enroll_[a-f0-9]{40}$/.test(code)) {
     fail('Usage: stma connect CODE --server HTTPS_ORIGIN   (create the command under Agent connections)');
   }
+  try {
+    if (readSetupRecord(context.journal)) fail('A terminal setup is already recorded for this checkout. Run stma connect --recover before using a new code.');
+  } catch (error) { fail(requestError(error)); }
   let server: string;
   try {
-    const url = new URL(required(flags, 'server'));
-    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
-    if (url.username || url.password || url.search || url.hash || !['', '/'].includes(url.pathname) ||
-      (url.protocol !== 'https:' && !(url.protocol === 'http:' && loopback))) throw new Error('unsafe');
-    server = url.origin;
+    server = setupOrigin(required(flags, 'server'));
   } catch { fail('--server must be a plain https origin such as https://stma.ai'); }
-  const top = shell('git', ['rev-parse', '--show-toplevel']);
-  if (!top || realpathSync(top) !== realpathSync(cwd)) {
-    fail('Run this at the root of the Git checkout the agent works in. Nothing was connected.');
-  }
 
+  const originIdentity = gitContext().repositoryIdentity;
+  const originProblem = connectRepositoryProblem(originIdentity);
+  if (originProblem) fail(originProblem);
   const preview = await fetch(`${server}/api/agent-enrollments/preview`, {
     method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000),
     headers: { 'content-type': 'application/json', ...clientHeaders() }, body: JSON.stringify({ code }),
   }).catch(() => undefined);
   if (!preview) fail(`Could not reach ${server}. Nothing was connected.`);
   if (preview.status === 404) fail('This code is invalid, expired, already used or revoked. Create a new command under Agent connections.');
-  if (!preview.ok) fail(`${server} answered HTTP ${preview.status}${preview.status === 404 ? '' : '; it may predate stma connect'}. Nothing was connected.`);
+  if (!preview.ok) fail(`${server} answered HTTP ${preview.status}${[405, 501].includes(preview.status) ? '; it may predate stma connect' : ''}. Nothing was connected.`);
   const offer = await preview.json() as { agent: string; device: string; clientType: string; scope: string; owner: string | null;
-    team: { slug: string; name: string } | null; project: { slug: string; name: string } | null; endpoint: string };
+    team: { slug: string; name: string } | null; project: { slug: string; name: string; repositoryBound?: boolean } | null; endpoint: string };
   if (offer.clientType !== 'claude-code' && offer.clientType !== 'codex') fail('This code was created for another client. stma connect supports Claude Code and Codex.');
+  const repositoryProblem = connectRepositoryProblem(originIdentity, offer.project?.repositoryBound);
+  if (repositoryProblem) fail(repositoryProblem);
   const target: 'claude-code' | 'codex' = offer.clientType;
   if (target === 'claude-code' && claudeCli(['--version']).status !== 0) {
     fail('Claude Code was not found on PATH. Install it, or use the OAuth path on Agent connections. Nothing was connected.');
@@ -1094,7 +1319,7 @@ async function connectCheckout(code: string | undefined, flags: Flags): Promise<
   if (offer.endpoint !== `${server}/mcp`) fail('The server describes a different MCP address than --server. Nothing was connected.');
 
   const folder = path.basename(cwd).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 20) || 'checkout';
-  const alias = `stma-${folder}-${sha256(realpathSync(cwd)).slice(0, 4)}`;
+  const alias = `stma-${folder}-${sha256(context.root).slice(0, 4)}`;
   const adapter: AdapterConfig = {
     schemaVersion: 2, target, team: offer.team.slug, project: offer.project.name,
     agentName: offer.agent, role: 'generalist', applyPolicy: false, preflight: true, writeGuard: true,
@@ -1103,8 +1328,15 @@ async function connectCheckout(code: string | undefined, flags: Flags): Promise<
   if (loadAdapterProfile(cwd, adapter.profileId)) {
     fail(`This checkout already has local profile ${adapter.profileId}. Run "stma adapter disconnect --profile ${adapter.profileId} --apply" first. Nothing was connected.`);
   }
-  const codexFile = codexConfigPath();
+  const nativeFile = terminalNativePath(target);
+  const credentialId = terminalCredentialId(adapter.profileId, context.root);
+  const credentialFile = credentialPath(credentialId);
+  const existingLocal = loadAdapterProfile(cwd);
+  if (existingLocal?.source === 'legacy' && existingLocal.config.target === target) {
+    fail('This checkout has a legacy profile for this client. Use adapter repair or adapter disconnect first.');
+  }
   const alsoLoaded: string[] = [];
+  const pluginLoaded: string[] = [];
   if (target === 'claude-code') {
     if (claudeCli(['mcp', 'get', alias]).status === 0) {
       fail(`Claude Code already has an MCP entry named ${alias} here. Remove it with "claude mcp remove ${alias}" first. Nothing was connected.`);
@@ -1113,26 +1345,43 @@ async function connectCheckout(code: string | undefined, flags: Flags): Promise<
     // in one session is a second identity, and an agent given a bare tool name
     // will sometimes pick it (measured 2026-09-19: a user-scope entry for another
     // server). The same server twice is refused; another server is named.
-    for (const line of claudeCli(['mcp', 'list']).output.split(/\r?\n/)) {
-      const entry = /^([^:\s]+):\s+(https?:\/\/\S+\/mcp)\b/.exec(line.trim());
-      if (!entry || entry[1] === alias) continue;
-      if (entry[2].replace(/\/+$/, '') === `${server}/mcp`) {
-        fail(`Claude Code already connects to ${server} here as "${entry[1]}". A second entry for the same server would give one session two STMA identities. Remove it (claude mcp remove ${entry[1]}) or keep using it. Nothing was connected.`);
+    for (const entry of listedMcpEntries(claudeCli(['mcp', 'list']).output)) {
+      if (entry.name === alias) continue;
+      if (entry.url.replace(/\/+$/, '') === `${server}/mcp`) {
+        // A plugin's server (the STMA plugin, 2026-12-01) is named, not refused:
+        // `claude mcp remove` cannot remove it and the plugin is installed for the
+        // whole user, so a refusal would close this door in every checkout. It is
+        // turned off per project in Claude Code's /mcp, and the line says so.
+        if (entry.name.startsWith('plugin:')) {
+          pluginLoaded.push(`${entry.name} (${entry.url})`);
+          continue;
+        }
+        fail(`Claude Code already connects to ${server} here as "${entry.name}". A second entry for the same server would give one session two STMA identities. Remove it (claude mcp remove ${entry.name}) or keep using it. Nothing was connected.`);
       }
       // Plenty of unrelated MCP servers answer on /mcp. Only an entry whose name
       // or host says STMA is worth a sentence; the same-endpoint refusal above
       // does not depend on the name.
       let host = '';
-      try { host = new URL(entry[2]).hostname; } catch { /* not a URL we can judge */ }
-      if (!/stma/i.test(entry[1]) && !/stma/i.test(host)) continue;
-      alsoLoaded.push(`${entry[1]} (${entry[2]})`);
+      try { host = new URL(entry.url).hostname; } catch { /* not a URL we can judge */ }
+      if (!/stma/i.test(entry.name) && !/stma/i.test(host)) continue;
+      alsoLoaded.push(`${entry.name} (${entry.url})`);
     }
   } else {
-    try { checkCodexEntry(readCodexConfig(codexFile), alias, `${server}/mcp`); }
+    try { checkCodexEntry(setupFile(nativeFile)?.toString('utf8') ?? '', alias, `${server}/mcp`); }
     catch (error) { fail(`${requestError(error)} Nothing was connected.`); }
   }
-  installAdapter({ root: cwd, config: adapter, command: 'stma', apply: false });
-  checkNativeRuntime(cwd, fileURLToPath(import.meta.url));
+  const plan = installAdapter({ root: cwd, config: adapter, command: 'stma', apply: false });
+  const existingHooks = setupFile(plan.hookPath);
+  if (existingHooks && Object.keys(ownedAdapterHooks(JSON.parse(existingHooks.toString('utf8')), plan.profileId)).length) {
+    fail('Hook definitions already use this profile name. Review them before connecting.');
+  }
+  const profilePaths = adapterProfilePaths(cwd, plan.profileId);
+  if (setupFile(credentialFile) || setupFile(profilePaths.statePath)) {
+    fail('A local credential or profile state already exists for this connection. Review it before reconnecting.');
+  }
+  const nativeLocation = checkNativeRuntime(cwd, fileURLToPath(import.meta.url));
+  const excludeBefore = setupFile(nativeLocation.ignore);
+  const nativeWasAbsent = setupFile(nativeFile) === undefined;
 
   console.log(`Server     ${server}`);
   console.log(`Workspace  ${offer.team.name} (${offer.team.slug})${offer.owner ? `, as ${offer.owner}` : ''}`);
@@ -1143,13 +1392,18 @@ async function connectCheckout(code: string | undefined, flags: Flags): Promise<
     console.log(`Also loads MCP server ${other}: another STMA connection with its own identity. The hook`);
     console.log('           will name this one; consider removing or scoping the other so the agent cannot mix them.');
   }
+  for (const plugin of pluginLoaded) {
+    console.log(`Also loads ${plugin}: the STMA plugin's connection to the same server, with its own identity.`);
+    console.log('           The hook will name this checkout\'s entry; turn the plugin\'s server off for this project');
+    console.log("           in Claude Code's /mcp so one session has one STMA identity.");
+  }
   if (target === 'claude-code') {
     console.log(`Will add   Claude Code MCP entry "${alias}" (local scope, this checkout only)`);
     console.log('           ignored project-local hooks and file guard under .stma/ and .claude/');
     console.log('The credential is stored in Claude Code\'s configuration for this checkout and, protected');
     console.log('for your OS user, under ~/.stma. Revoke it any time under Agent connections.');
   } else {
-    console.log(`Will add   Codex MCP entry "${alias}" appended to ${codexFile}`);
+    console.log(`Will add   Codex MCP entry "${alias}" appended to ${nativeFile}`);
     console.log('           (Codex loads it in every checkout: one STMA identity per Codex on this machine)');
     console.log('           ignored project-local hooks and file guard under .stma/ and .codex/');
     console.log('The credential is stored in that Codex config file and, protected for your OS user, under');
@@ -1167,45 +1421,81 @@ async function connectCheckout(code: string | undefined, flags: Flags): Promise<
     if (answer !== 'y' && answer !== 'yes') fail('Stopped. Nothing was connected and the code is unused.');
   }
 
-  const redeemed = await fetch(`${server}/api/agent-enrollments/redeem`, {
-    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20_000),
-    headers: { 'content-type': 'application/json', ...clientHeaders() },
-    body: JSON.stringify({ code, protocolVersion: 2, via: 'terminal' }),
-  }).catch(() => undefined);
-  if (!redeemed?.ok) fail('The code could not be redeemed. Create a new command under Agent connections.');
-  const receipt = await redeemed.json() as { token?: string; installation?: { id?: string } };
-  const token = receipt.token;
-  if (typeof token !== 'string' || !/^stma_[a-f0-9]{40}$/.test(token)) fail('The server reply was not a credential. Revoke the pending connection under Agent connections.');
-  const credentialId = normalizeProfileId(`${adapter.profileId}-${sha256(cwd).slice(0, 8)}`);
-  let added = false;
-  let hooks: ReturnType<typeof installAdapter> | undefined;
+  let setup: TerminalSetup;
+  try { setup = TerminalSetup.begin(context.journal, context.root, credentialFile, nativeFile, { target, alias, profile: plan.profileId, server }); }
+  catch { fail('Could not start a terminal setup record. Review stma connect --recover. The code was not submitted.'); }
+  const begin = (stage: (typeof SETUP_STAGES)[number]) => {
+    setup.step(stage);
+    writeSync(2, `Setup starting ${stage}.\n`);
+  };
+  const complete = () => {
+    setup.completeStage();
+    writeSync(2, `Setup completed ${setup.record.stage}.\n`);
+  };
+  const run = <T>(stage: (typeof SETUP_STAGES)[number], operation: () => T): T => {
+    begin(stage);
+    const result = operation();
+    complete();
+    return result;
+  };
+  let token: string | undefined;
   try {
-    if (target === 'claude-code') {
-      const add = claudeCli(['mcp', 'add', '--transport', 'http', '--scope', 'local', alias, `${server}/mcp`,
-        '--header', `Authorization: Bearer ${token}`]);
-      // Claude's own output can echo the header; never print it.
-      if (add.status !== 0) throw new Error('claude mcp add failed');
-    } else {
-      // Re-read: the file may have changed while the human was reading the prompt.
-      writeCodexConfig(codexFile, appendCodexEntry(readCodexConfig(codexFile), alias, `${server}/mcp`, token));
-    }
-    added = true;
-    saveTerminalCredential(credentialId, server, token);
-    const pinned = prepareNativeRuntime(cwd, fileURLToPath(import.meta.url), target);
-    hooks = installAdapter({ root: cwd, config: adapter, command: pinned, apply: true });
-    updateProfileConfig(hooks.profileId, (current) => ({ ...current, server,
-      connection: { client: 'oauth-local', alias: credentialId }, agentName: adapter.agentName,
-      clientType: target, installationId: receipt.installation?.id, mcpAlias: alias }));
-  } catch (error) {
-    if (hooks) try { uninstallAdapter({ root: cwd, profileId: hooks.profileId, apply: true }); } catch { /* reported below */ }
-    if (added && target === 'claude-code') claudeCli(['mcp', 'remove', '--scope', 'local', alias]);
-    if (added && target === 'codex') {
-      try { writeCodexConfig(codexFile, removeCodexEntry(readCodexConfig(codexFile), alias)); } catch { /* reported below */ }
-    }
-    let revoked = false;
-    try { revoked = (await fetch(`${server}/api/agent-enrollments/self-revoke`, { method: 'POST', redirect: 'error',
-      signal: AbortSignal.timeout(10_000), headers: { authorization: `Bearer ${token}` } })).ok; } catch { /* unconfirmed */ }
-    fail(`Setup failed (${requestError(error)}). Local changes were rolled back; the new credential is ${revoked ? 'revoked' : 'NOT confirmed revoked — revoke it under Agent connections'}.`);
+    begin('enrollment redemption');
+    const redeemed = await fetch(`${server}/api/agent-enrollments/redeem`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(20_000),
+      headers: { 'content-type': 'application/json', ...clientHeaders() }, body: JSON.stringify({ code, protocolVersion: 2, via: 'terminal' }),
+    });
+    if (!redeemed.ok) throw new Error('Redemption failed.');
+    const receipt = await redeemed.json() as { token?: string; installation?: { id?: string } };
+    if (typeof receipt.token !== 'string' || !/^stma_[a-f0-9]{40}$/.test(receipt.token)) throw new Error('Invalid credential.');
+    const bearer = token = receipt.token;
+    const installationId = receipt.installation?.id;
+    if (typeof installationId !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(installationId)) throw new Error('Invalid installation ID.');
+    setup.record.installation = installationId;
+    setup.record.bearerDigest = setupDigest(bearer);
+    complete();
+
+    run('credential protection', () => setup.write('credential', setupJson(encodeTerminalCredential(credentialId, server, bearer))));
+    const pinned = prepareNativeRuntime(cwd, fileURLToPath(import.meta.url), target, process.platform, {
+      run, writeRuntime: (source) => setup.write('runtime', source),
+    });
+    const hooks = installAdapter({ root: cwd, config: adapter, command: pinned, apply: false }).hooks;
+    const hookDigest = setupDigest(JSON.stringify(ownedAdapterHooks(hooks, plan.profileId)));
+    const excludeAfter = setupFile(nativeLocation.ignore);
+    const beforeText = excludeBefore?.toString('utf8') ?? '';
+    const afterText = excludeAfter?.toString('utf8') ?? '';
+    const nativeArtifacts: NativeArtifacts = { version: 1, nativeConfig: setupDigest(nativeFile), bearerDigest: setupDigest(bearer), nativeWasAbsent,
+      runtimeDigest: setupDigest(readFileSync(fileURLToPath(import.meta.url))), hookWasAbsent: !existingHooks, hookDigest,
+      ...(afterText.startsWith(beforeText) && afterText.length > beforeText.length ? { exclude: { file: nativeLocation.ignore,
+        beforeDigest: setupDigest(beforeText), afterDigest: setupDigest(afterText), suffix: afterText.slice(beforeText.length) } } : {}) };
+    run('profile registration', () => {
+      setup.write('profile', setupJson(plan.config));
+      setup.write('state', setupJson({ server, connection: { client: 'oauth-local', alias: credentialId }, agentName: adapter.agentName,
+        clientType: target, installationId, mcpAlias: alias, nativeArtifacts } satisfies LocalConfig));
+    });
+    run('hook registration', () => {
+      const previous = setupFile(plan.hookPath);
+      if (previous ? !existingHooks?.equals(previous) : existingHooks !== undefined) throw new Error('Hook settings changed.');
+      setup.record.hookDigest = setupDigest(JSON.stringify(ownedAdapterHooks(hooks, plan.profileId)));
+      setup.write('hooks', setupJson(hooks), previous);
+    });
+    run('MCP registration', () => {
+      if (target === 'claude-code') {
+        const previous = setupFile(nativeFile);
+        const next = appendClaudeEntry(previous?.toString('utf8') ?? '', context.root, alias, `${server}/mcp`, bearer, cwd);
+        setup.write('claude', next, previous);
+      } else {
+        const previous = setupFile(nativeFile);
+        const next = appendCodexEntry(previous?.toString('utf8') ?? '', alias, `${server}/mcp`, bearer);
+        setup.write('codex', next, previous);
+      }
+      if (terminalNativeBearer(setup) !== bearer) throw new Error('MCP registration could not be verified.');
+    });
+    setup.finish();
+  } catch {
+    console.error(`Setup stopped at ${setup.record.stage}.`);
+    const clean = await rollbackTerminalSetup(setup, token).catch(() => false);
+    fail(clean ? 'Local cleanup complete. Use a fresh project-only command when ready to retry.' : 'Local cleanup is UNCONFIRMED. Run stma connect --recover from the same checkout and client configuration profile.');
   }
   // The real client binary reads the entry and initializes against the server:
   // that, not this CLI, is what confirms the installation.
@@ -1215,18 +1505,18 @@ async function connectCheckout(code: string | undefined, flags: Flags): Promise<
   // /api/agent/news is closed (403 setup_pending) until the client's initialize
   // confirmed the credential; /api/agent/identity answers either way and would
   // call an unconfirmed connection confirmed.
-  const askIdentity = () => fetch(`${server}/api/agent/news`, { signal: AbortSignal.timeout(10_000),
+  const askInitialization = () => fetch(`${server}/api/agent/news`, { redirect: 'error', signal: AbortSignal.timeout(10_000),
     headers: { authorization: `Bearer ${token}`, ...clientHeaders() } }).catch(() => undefined);
-  const identity = (await askIdentity()) ?? (await askIdentity());
+  const initialization = (await askInitialization()) ?? (await askInitialization());
   console.log('');
-  console.log(`Connected ${offer.agent} to ${offer.team.slug} / ${offer.project.name}.`);
   const client = target === 'codex' ? 'Codex' : 'Claude Code';
-  console.log(identity?.ok
-    ? `${client} reached STMA with the new entry: the connection is confirmed.`
-    : `Not confirmed yet: start ${client} in this folder within 15 minutes so it loads the entry, or the pending credential expires.`);
-  console.log(`Next: close any ${client} session open in this folder and start it again here.`);
-  if (target === 'codex') console.log('Then open /hooks in Codex and trust this project\'s hooks; until you do, nothing is tracked or guarded.');
-  console.log(`To undo: stma adapter disconnect --profile ${hooks!.profileId} --apply   and   ${target === 'codex' ? `delete [mcp_servers.${alias}] from ${codexFile}` : `claude mcp remove ${alias}`}`);
+  console.log(`Local configuration recorded for ${offer.team.slug} / ${offer.project.name}.`);
+  console.log(`MCP entry on disk VERIFIED (${alias}).`);
+  console.log(initialization?.ok ? 'STMA accepts this credential for coordination. MCP initialization in the intended session is UNVERIFIED.'
+    : `MCP initialization UNVERIFIED. Start ${client} here within 15 minutes so it can load the entry before the pending credential expires.`);
+  printHookReadiness(target, installedHookCount(cwd, plan.config), expectedAdapterHookCount(target, plan.config.writeGuard));
+  console.log(`Native session identity UNVERIFIED. Run STMA whoami in the intended ${client} session and compare project scope and installation ${setup.record.installation}.`);
+  console.log(`To revoke this connection and remove its owned local configuration, run stma adapter disconnect --profile ${plan.profileId} --apply.`);
 }
 // #endregion acceptance:devices
 
@@ -1243,7 +1533,17 @@ function readHookPayload(): Record<string, unknown> {
 const HOOK_REQUEST_TIMEOUT_MS = 1_200;
 
 function hookSessionKey(adapter: ProfileAdapterConfig, payload: Record<string, unknown>): string {
-  return `${adapter.profileId}:${adapter.target}:${hookSessionIdentity(payload)}`;
+  try {
+    if (adapter.target === 'claude-code' && payload.hook_event_name === 'SubagentStop' &&
+      (typeof payload.agent_id !== 'string' || !payload.agent_id.trim() || payload.agent_id.length > 300)) {
+      throw new Error('SubagentStop did not report a valid child agent identity; the parent run was not changed.');
+    }
+    return `${adapter.profileId}:${adapter.target}:${hookSessionIdentity(payload)}`;
+  } catch (error) {
+    // A malformed legacy queued payload cannot become the parent on replay.
+    // Its immutable input is a permanent local refusal, not a network retry.
+    throw Object.assign(error instanceof Error ? error : new Error('Invalid hook session identity.'), { status: 400 });
+  }
 }
 
 function hookIntent(adapter: ProfileAdapterConfig, payload: Record<string, unknown>): string | undefined {
@@ -1311,8 +1611,8 @@ async function ensureAdapterInstallation(
   return result.installation.id as string;
 }
 
-function nativeClaims(): WorkClaim[] {
-  return dirtyFiles().map((file) => ({
+function nativeClaims(observed?: ReturnType<typeof gitContext>): WorkClaim[] {
+  return dirtyFiles(observed).map((file) => ({
     resourceType: 'path',
     resourceKey: file,
     access: 'write',
@@ -1360,13 +1660,51 @@ export function buildNativeHeartbeatRequest(
   git = gitContext(),
 ): Record<string, unknown> {
   const usage = hookQuota(payload);
+  const testRun = queuedTestRun(payload.testRun);
   return {
     status: payload.hook_event_name === 'Stop' ? 'waiting' : 'active',
     claimSource: 'observed',
     ...(observed.length > 0 ? { claims: observed } : {}),
     ...(usage ? { usage } : {}),
+    ...(payload.testsWatched === true ? { testsWatched: true } : {}),
+    ...(testRun ? { testRun } : {}),
     ...(eventId ? { checkpoint: gitCheckpoint(eventId, 'delivery', git) } : {}),
   };
+}
+
+/**
+ * A test command the agent just ran, as the hook saw it in PostToolUse
+ * (`shared/testRuns.ts`). Computed when the event is queued, so the command
+ * line itself is never written to the outbox or sent: only the runner's label
+ * and an outcome. The outcome comes from an exit code the client put in the
+ * tool's response, and is `unknown` when it put none there.
+ */
+export function observedTestRun(target: string, payload: Record<string, unknown>): TestRunObservation | undefined {
+  if (target === 'cursor') return undefined;
+  if ((payload.hook_event_name ?? 'PostToolUse') !== 'PostToolUse') return undefined;
+  if (!SHELL_TOOLS.has(String(payload.tool_name))) return undefined;
+  const raw = (payload.tool_input as Record<string, unknown> | undefined)?.command;
+  const command = typeof raw === 'string' ? raw : Array.isArray(raw) ? raw.filter((part) => typeof part === 'string').join(' ') : '';
+  const runner = testRunnerOf(command);
+  return runner ? { runner, outcome: exitOutcome(payload.tool_response) } : undefined;
+}
+
+function exitOutcome(response: unknown): TestRunOutcome {
+  if (!response || typeof response !== 'object') return 'unknown';
+  const fields = response as Record<string, unknown>;
+  for (const key of ['exit_code', 'exitCode', 'returncode', 'return_code']) {
+    const code = fields[key];
+    if (typeof code === 'number' && Number.isInteger(code)) return code === 0 ? 'passed' : 'failed';
+  }
+  return 'unknown';
+}
+
+/** A queued observation read back through the same closed lists the server checks. */
+function queuedTestRun(value: unknown): TestRunObservation | undefined {
+  const seen = value as Partial<TestRunObservation> | undefined;
+  if (!seen || !(TEST_RUNNERS as readonly string[]).includes(String(seen.runner))) return undefined;
+  const outcome = seen.outcome === 'passed' || seen.outcome === 'failed' ? seen.outcome : 'unknown';
+  return { runner: seen.runner as TestRunObservation['runner'], outcome };
 }
 
 /** The work item a session's ended run was linked to, as its finish or its heartbeat's 404 answered it. */
@@ -1416,7 +1754,8 @@ async function startNativeRun(
     // belongs on the run the session goes on in, and the server answers a
     // rotated run with its successor rather than recording on a closed one.
     const done = await onSessionRun(profile.id, sessionKey, current, (runId) => completeNativeSetup(profile, runId, event.id));
-    return [event.notice, done.notice, done.value].filter(Boolean).join('\n');
+    const retained = event.notice.replace(/^STMA native tracking owns run [^\n]*(?:\n|$)/, '');
+    return [adapter.target === 'claude-code' ? undefined : nativeRunIdentityNotice(done.runId), retained, done.notice, done.value].filter(Boolean).join('\n') || undefined;
   }
   let request = event.request;
   if (!request) {
@@ -1430,7 +1769,7 @@ async function startNativeRun(
         const environment = await completeNativeSetup(profile, owned.runId, event.id);
         const status = workStatusNotice(profile.id, owned.runId, owned.value?.work_status);
         const contract = contractNotice(profile.id, owned.runId, owned.value?.contract_changed);
-        return [owned.notice, `STMA native tracking owns run ${owned.runId} for this client session. Reuse this run_id; do not start a second MCP run.`, status, contract, environment].filter(Boolean).join('\n');
+        return [owned.notice, claudeContextRecoveryInstalled(cwd, adapter) ? undefined : `STMA native tracking owns run ${owned.runId} for this client session. Reuse this run_id; do not start a second MCP run.`, status, contract, environment].filter(Boolean).join('\n') || undefined;
       } catch (error) {
         if ((error as { status?: number }).status !== 404) throw error;
         // A run that ended linked to open work (it went stale while its human
@@ -1455,7 +1794,7 @@ async function startNativeRun(
         installationId,
         event.payload,
         git,
-        nativeClaims(),
+        nativeClaims(git),
       ),
       // The run that ended (closed by a branch switch, or gone stale) carried
       // this work: its replacement is started for the same work at the same
@@ -1506,7 +1845,7 @@ async function startNativeRun(
     : undefined;
   const runId = result.run.id as string;
   if (!current) {
-    const started = gitContext();
+    const started = gitPosition();
     updateProfileConfig(profile.id, (latest) => ({
       ...latest,
       currentRunId: runId,
@@ -1539,7 +1878,7 @@ async function startNativeRun(
 
   const knowledge = result.knowledgeContext as Record<string, unknown> | undefined;
   const readiness = result.readiness as Record<string, any> | undefined;
-  const notices: string[] = [`STMA native tracking owns run ${runId} for this client session. Reuse this run_id for planned scope and handoffs; do not start a second MCP run. File-tool guards do not cover arbitrary shell/MCP writes. Readiness and policy prose are not execution permission.`];
+  const notices: string[] = adapter.target === 'claude-code' ? [] : [nativeRunIdentityNotice(runId)];
   if (forWork && !workNotice && carriedWork({ work: result.work })?.workId === forWork.workId) {
     notices.push(
       `STMA: run ${runId} is linked to ${forWork.key} at contract revision ${forWork.revision}, as the run it replaced was. Send run_id ${runId} in every call for ${forWork.key}, submit_work included.`,
@@ -1570,6 +1909,25 @@ async function startNativeRun(
   if (Array.isArray(readiness?.possibleDuplicates) && readiness.possibleDuplicates.length) {
     notices.push(`STMA readiness: ${readiness.possibleDuplicates.length} possible duplicate run(s).`);
   }
+  const parallel = readiness?.parallelWorktrees;
+  if (parallel && typeof parallel.summary === 'string' && typeof parallel.note === 'string') {
+    notices.push(`STMA: ${parallel.summary} ${parallel.note}`);
+    // The server cannot see a port or a database; this machine can, so the
+    // hook compares the two worktrees' local files and names what they share.
+    // Best effort: a file it cannot read is a comparison it does not make.
+    try {
+      const mine = typeof (request as { worktree?: unknown } | undefined)?.worktree === 'string'
+        ? (request as { worktree: string }).worktree
+        : process.cwd();
+      const others = Array.isArray(parallel.runs)
+        ? parallel.runs.map((run: { worktree?: unknown }) => run?.worktree).filter((value: unknown): value is string => typeof value === 'string')
+        : [];
+      const shared = localServiceNotice(mine, others);
+      if (shared) notices.push(shared);
+    } catch {
+      // Silence: the sentence above already said what the server knows.
+    }
+  }
   if (Array.isArray(readiness?.flowAdvice)) {
     notices.push(...readiness.flowAdvice.filter((item: unknown): item is string => typeof item === 'string'));
   } else if (typeof readiness?.flowAdvice === 'string' && readiness.flowAdvice) {
@@ -1592,6 +1950,17 @@ async function completeNativeSetup(
   eventId: string,
   suppliedPolicy?: any,
 ): Promise<string | undefined> {
+  // Setup is advisory. Leave room for the run identity/news and their durable
+  // inclusion records even when an environment probe uses its entire allowance.
+  return withHookTimeReserve(250, () => completeNativeSetupWithinBudget(profile, runId, eventId, suppliedPolicy));
+}
+
+async function completeNativeSetupWithinBudget(
+  profile: LoadedAdapterProfile,
+  runId: string,
+  eventId: string,
+  suppliedPolicy?: any,
+): Promise<string | undefined> {
   const adapter = profile.config;
   const local = loadProfileConfig(profile.id);
   if (adapter.applyPolicy) {
@@ -1609,6 +1978,7 @@ async function completeNativeSetup(
       );
     }
     if (policy?.document && policy?.hash) {
+      rememberCommandRules(profile.id, policy.document?.permissions?.deny);
       const reportedHash = applyPolicy(cwd, policy.document, policy.hash, adapter.target);
       await apiRequest(local, `/api/agent/runs/${runId}/policy-receipt`, {
         method: 'POST',
@@ -1617,6 +1987,7 @@ async function completeNativeSetup(
       }, HOOK_REQUEST_TIMEOUT_MS);
     }
   } else if (suppliedPolicy?.document && suppliedPolicy?.hash) {
+    rememberCommandRules(profile.id, suppliedPolicy.document?.permissions?.deny);
     // A run the hook owns answers for itself. The agent never had to remember
     // update_run { policy_hash }, and it never did: every hook-owned run sat on
     // the governance page as `?`, which reads as a run nobody is checking.
@@ -1691,6 +2062,9 @@ function forgetAdapterRun(profileId: string, sessionKey: string, runId: string, 
       adapterRuns,
       adapterRunBranches,
       adapterRunCommits,
+      pendingHookNotices: withoutSession(latest.pendingHookNotices ?? {}, sessionKey),
+      adapterRunContext: withoutSession(latest.adapterRunContext ?? {}, sessionKey),
+      newsSessionChecks: withoutSession(latest.newsSessionChecks ?? {}, sessionKey),
       ...(adapterRunWork ? { adapterRunWork } : {}),
     };
   });
@@ -1740,6 +2114,8 @@ function finishPendingAdoption(profileId: string): void {
     return {
       ...rest,
       adapterRuns: { ...rest.adapterRuns, [pending.session]: pending.to },
+      pendingHookNotices: withoutSession(rest.pendingHookNotices ?? {}, pending.session),
+      adapterRunContext: withoutSession(rest.adapterRunContext ?? {}, pending.session),
       currentRunId: current ? pending.to : rest.currentRunId,
       currentClaims: current ? [] : rest.currentClaims,
     };
@@ -1886,7 +2262,7 @@ async function migrateRunIfBranchChanged(
 ): Promise<string | undefined> {
   const local = loadProfileConfig(profile.id);
   const startedOn = local.adapterRunBranches?.[sessionKey];
-  const now = gitContext().branch;
+  const now = shell('git', ['branch', '--show-current']);
   if (!startedOn || !now || now === startedOn) return undefined;
   // The run to close is the session's live one: a run rotated since the hook
   // last looked is closed already, and its successor is what the switch ends.
@@ -1956,13 +2332,14 @@ async function processHookEvent(
   }
 
   if (event.event === 'heartbeat') {
-    const observed = nativeClaims();
+    const git = gitContext();
+    const observed = nativeClaims(git);
     try {
       const beat = await onSessionRun(profile.id, sessionKey, runId, (id) =>
         apiRequest<any>(local, `/api/agent/runs/${id}/heartbeat`, {
           method: 'POST',
           headers: { 'x-stma-event-id': event.id },
-          body: JSON.stringify(buildNativeHeartbeatRequest(event.payload, observed, event.id)),
+          body: JSON.stringify(buildNativeHeartbeatRequest(event.payload, observed, event.id, git)),
         }, HOOK_REQUEST_TIMEOUT_MS),
       );
       const result = beat.value;
@@ -2002,13 +2379,22 @@ async function processHookEvent(
     // last looked is scanned and closed as its successor, the session's live run.
     finished = (
       await onSessionRun(profile.id, sessionKey, runId, async (id) => {
-        await reportContentThatLanded(profile, local, id, event.id, sessionKey);
+        // Resolve the required finish credential before spending time on optional
+        // evidence. The same invocation reuses it for the scan and finish request.
+        await withRequestBudget(HOOK_REQUEST_TIMEOUT_MS, undefined, async () => connection(local));
+        let checkpoint: ReturnType<typeof gitCheckpoint>;
+        try {
+          await withHookTimeReserve(HOOK_REQUEST_TIMEOUT_MS, () => reportContentThatLanded(profile, local, id, event.id, sessionKey));
+        } catch { /* A scan can be absent; it must not prevent the finish. */ }
+        try {
+          checkpoint = await withHookTimeReserve(HOOK_REQUEST_TIMEOUT_MS, () => gitCheckpoint(event.id, 'delivery', gitContext()));
+        } catch { /* No fresh observation is safer than a fabricated checkpoint. */ }
         return apiRequest(local, `/api/agent/runs/${id}/finish`, {
           method: 'POST',
           headers: { 'x-stma-event-id': event.id },
           body: JSON.stringify({
             status: 'completed',
-            checkpoint: gitCheckpoint(event.id, 'delivery', gitContext()),
+            ...(checkpoint ? { checkpoint } : {}),
           }),
         }, HOOK_REQUEST_TIMEOUT_MS);
       })
@@ -2021,27 +2407,124 @@ async function processHookEvent(
   return undefined;
 }
 
-function hookOutput(target: AdapterTarget, notice?: string, event = 'UserPromptSubmit'): void {
-  if (!notice) return;
-  console.log(JSON.stringify(nativeHookContext(target, event, notice)));
+function hookOutput(target: AdapterTarget, notice?: string, event = 'UserPromptSubmit'): boolean {
+  if (!notice) return false;
+  // Complete the OS write before advancing local inclusion cursors. This is
+  // prepared context, not proof that the model received or understood it.
+  writeFileSync(1, JSON.stringify(nativeHookContext(target, event, notice)) + '\n');
+  return true;
 }
 
-async function adapterFileGuard(flags: Flags): Promise<void> {
+function nativeRunIdentityNotice(runId: string): string {
+  return `STMA native tracking owns run ${runId} for this client session. Reuse this run_id for planned scope and handoffs; do not start a second MCP run. File-tool guards do not cover arbitrary shell/MCP writes. Readiness and policy prose are not execution permission.`;
+}
+
+function retainHookNotice(profileId: string, sessionKey: string, id: string, notice: string, runId?: string): void {
+  updateProfileConfig(profileId, (latest) => {
+    const pending: NonNullable<LocalConfig['pendingHookNotices']> = {};
+    for (const [key, entries] of Object.entries(latest.pendingHookNotices ?? {})) {
+      const live = entries.filter((entry) => !entry.runId || latest.adapterRuns?.[key] === entry.runId);
+      if (live.length) pending[key] = live;
+    }
+    const existing = pending[sessionKey] ?? [];
+    const next = { ...pending,
+      [sessionKey]: [...existing.filter((entry) => entry.id !== id), { id, notice, ...(runId ? { runId } : {}) }],
+    };
+    const retained = Object.values(pending).reduce((count, entries) => count + entries.length, 0);
+    const proposed = Object.values(next).reduce((count, entries) => count + entries.length, 0);
+    const bytes = Buffer.byteLength(JSON.stringify(next));
+    if (proposed > MAX_OUTBOX_EVENTS || bytes > 4 * 1024 * 1024) {
+      throw new Error(`STMA pending context is full (${retained} retained notices; ${proposed} proposed, ${bytes} bytes). Limit ${MAX_OUTBOX_EVENTS} notices / 4194304 bytes. The lifecycle event remains queued; inspect adapter status before retrying.`);
+    }
+    return { ...latest, pendingHookNotices: next };
+  });
+}
+
+/**
+ * Keep the published `command:` lines where the shell guard can read them
+ * without a request. Best effort: a cache that could not be written leaves the
+ * previous one, and the guard is no worse than before the rule was published.
+ */
+function rememberCommandRules(profileId: string, deny: unknown): void {
+  if (!Array.isArray(deny)) return;
+  const lines = parseCommandRules(deny.filter((line): line is string => typeof line === 'string')).map((rule) => rule.rule);
+  try {
+    updateProfileConfig(profileId, (latest) => {
+      const previous = latest.commandRules?.lines ?? [];
+      if (previous.length === lines.length && previous.every((line, index) => line === lines[index])) return latest;
+      return { ...latest, commandRules: { lines, at: new Date().toISOString() } };
+    });
+  } catch { /* the previous cache stands */ }
+}
+
+const SHELL_TOOLS = new Set(['Bash', 'PowerShell']);
+
+/**
+ * The shell half of the guard: a command a published `command:` rule names is
+ * stopped before it runs (`shared/commandRules.ts`).
+ *
+ * Two things differ from the file guard, both on purpose. It asks the server
+ * nothing before deciding: the rules were cached at the run's start and at the
+ * last file edit, so a shell command, which an agent runs far more often than
+ * it edits, costs no request. And it fails OPEN: a file edit refused on a
+ * network blip is one edit, while every shell command refused would stop the
+ * agent cold. A rule the hook has not seen yet therefore does not stop a
+ * command, and the page that lists the rules says so.
+ *
+ * The command never leaves the machine. A stop is reported as the rule's own
+ * published words, on the run the session is in, best effort.
+ */
+async function adapterCommandGuard(flags: Flags, payload: Record<string, unknown>): Promise<void> {
+  let denied: string | undefined;
+  try {
+    const profile = selectedAdapterProfile(flags, false);
+    if (!profile.config.writeGuard || profile.config.target === 'cursor') return;
+    const input = payload.tool_input as Record<string, unknown> | undefined;
+    const command = typeof input?.command === 'string' ? input.command : '';
+    const local = loadProfileConfig(profile.id);
+    const rules = parseCommandRules(local.commandRules?.lines ?? []);
+    const hits = matchCommandRules(rules, command);
+    if (hits.length === 0) return;
+    denied = hits[0]!.rule;
+    const key = hookSessionKey(profile.config, payload);
+    const tracked = local.adapterRuns?.[key];
+    if (tracked) {
+      try {
+        await onSessionRun(profile.id, key, tracked, (id) =>
+          apiRequest(local, `/api/agent/runs/${id}/policy-violations`, {
+            method: 'POST', body: JSON.stringify({ rule: denied, outcome: 'blocked' }),
+          }, 2_500),
+        );
+      } catch { /* a missed report costs evidence, never the stop */ }
+    }
+  } catch {
+    // Fail open, with no command text in any diagnostic.
+  }
+  if (!denied) return;
+  console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `STMA stopped this shell command: your team's published policy denies it. Rule: ${denied}. Tell your human which rule stopped you; do not run it another way or through another tool.` } }));
+}
+
+async function adapterFileGuard(flags: Flags, preread?: Record<string, unknown>): Promise<void> {
   let reason = 'coordination_unavailable';
+  let ownConflicts: string[] = [];
   let deniedRule: string | undefined;
   let holders = '';
   let needsAPerson = false;
   try {
     const profile = selectedAdapterProfile(flags, false);
     if (!profile.config.writeGuard || profile.config.target === 'cursor') throw new Error('guard_not_enabled');
-    const payload = readHookPayload();
+    const payload = preread ?? readHookPayload();
     const key = hookSessionKey(profile.config, payload);
     const claims = fileToolClaims(cwd, payload);
     finishPendingAdoption(profile.id);
     const local = loadProfileConfig(profile.id);
+    const git = gitContext();
+    if (!git.repositoryIdentity) {
+      reason = 'repository_identity_missing';
+      throw new Error(reason);
+    }
     const tracked = local.adapterRuns?.[key];
     if (!tracked) { reason = 'no_tracked_run'; throw new Error(reason); }
-    const git = gitContext();
     // A rotated run is adopted and its successor asked: the edit is guarded
     // against the run the session is really in, never refused for the old one.
     const guarded = await onSessionRun(profile.id, key, tracked, (id) =>
@@ -2051,6 +2534,8 @@ async function adapterFileGuard(flags: Flags): Promise<void> {
     );
     const reply = guarded.value;
     const runId = guarded.runId;
+    // Every guarded edit refreshes the shell guard's copy of the rules.
+    if (Array.isArray(reply?.commandRules)) rememberCommandRules(profile.id, reply.commandRules);
     if (reply?.ok === true && reply.allowed === true && reply.runId === runId && reply.coverage === 'installed_file_tool_hook_only') {
       // The path is clear. Now the content — checked here, against the team's
       // published `content:` deny lines, and never sent: a report carries the
@@ -2074,7 +2559,7 @@ async function adapterFileGuard(flags: Flags): Promise<void> {
       reason = 'policy_content_denied';
       deniedRule = hits[0]!.rule;
     } else {
-      const known = ['checkout_mismatch', 'policy_unavailable', 'scope_capacity', 'owner_approval_required', 'change_budget_exceeded', 'work_conflict', 'stale_ground'];
+      const known = ['checkout_mismatch', 'project_repository_unbound', 'policy_unavailable', 'scope_capacity', 'owner_approval_required', 'change_budget_exceeded', 'work_conflict', 'stale_ground'];
       reason = known.includes(reply?.reason) ? reply.reason : 'unverified_guard_response';
       if (Array.isArray(reply?.conflictAgents)) {
         // Server-built from an agent name, a username, a run state and a lease,
@@ -2083,14 +2568,26 @@ async function adapterFileGuard(flags: Flags): Promise<void> {
         holders = reply.conflictAgents.filter((name: unknown) => typeof name === 'string' && /^[\w ,.()@-]{1,160}$/.test(name)).slice(0, 5).join('; ');
       }
       needsAPerson = reply?.conflictNeedsAPerson === true;
+      const ids = (value: unknown): string[] => Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string' && /^[0-9a-f]{8}-[0-9a-f-]{27}$/.test(id)).slice(0, 200) : [];
+      const allConflicts = ids(reply?.conflictRuns);
+      const sameAgent = ids(reply?.ownConflictRuns);
+      if (allConflicts.length && allConflicts.every((id) => sameAgent.includes(id))) ownConflicts = allConflicts;
     }
   } catch { /* Fail closed, with no raw tool input, response, path or credential in diagnostics. */ }
   const explanation = deniedRule
     ? `Your team's published policy denies this content here — ${deniedRule}. Tell your human which rule stopped you; do not bypass it through a shell or another tool.`
+    : reason === 'repository_identity_missing'
+      ? 'This checkout has no supported Git origin remote. Ask your human to configure the actual repository remote and connect its repository-bound STMA project. A local path or invented remote cannot prove the project. No edit was allowed; do not bypass the guard.'
+      : reason === 'project_repository_unbound'
+        ? 'This STMA project needs a Git origin. Ask its owner to open the existing project in Projects and choose Set Git origin with the actual checkout remote. Then reconnect this checkout to that project.'
+        : reason === 'checkout_mismatch'
+          ? 'This checkout does not match the repository or worktree recorded for this run. Ask your human to select the correct checkout and repository-bound STMA project, then reconnect as needed. Do not invent an origin or bypass the guard.'
     : reason === 'stale_ground'
       ? 'Another run finished on this ground after yours started, so what you read may be gone. Tell your human; fetch or pull only as they direct; then re-declare your scope with update_run (STMA reports what moved) and retry the edit. Do not bypass it through a shell or another tool.'
       : reason === 'work_conflict'
-        ? `Another live run holds this ground${holders ? `: ${holders}` : ''}. Tell your human${needsAPerson ? ', including that the run holding it has stopped to ask a person and so will not free the ground by itself: waiting will not help, coordinate through a session' : ', and wait or coordinate through a session'}; do not bypass it through a shell or another tool.`
+        ? ownConflicts.length
+          ? `Other live runs of this same agent hold this ground: ${ownConflicts.join(', ')}. Keep the run native tracking named in this checkout. Review the listed runs and call finish_run only for one you are no longer using; if another checkout is using it, coordinate through a session. Do not start another run or bypass the guard.`
+          : `Another live run holds this ground${holders ? `: ${holders}` : ''}. Tell your human${needsAPerson ? ', including that the run holding it has stopped to ask a person and so will not free the ground by itself: waiting will not help, coordinate through a session' : ', and wait or coordinate through a session'}; do not bypass it through a shell or another tool.`
         : 'Resolve the connection, scope or conflict with your human; do not bypass it through a shell or another tool.';
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `STMA stopped this file edit: ${reason}. ${explanation}` } }));
 }
@@ -2167,20 +2664,55 @@ function isPermanentHookFailure(error: unknown): boolean {
 
 async function adapterHook(flags: Flags): Promise<void> {
   const value = required(flags, 'event');
-  if (value === 'guard') return adapterFileGuard(flags);
-  if (!['start', 'heartbeat', 'finish'].includes(value)) fail('Invalid adapter hook event.');
+  if (value === 'guard') {
+    // One PreToolUse entry serves both halves: the client hands the hook the
+    // tool's name, and a shell tool is the command guard's.
+    let payload: Record<string, unknown> | undefined;
+    try { payload = readHookPayload(); } catch { payload = undefined; }
+    if (payload && SHELL_TOOLS.has(String(payload.tool_name))) return adapterCommandGuard(flags, payload);
+    return adapterFileGuard(flags, payload);
+  }
+  if (!['start', 'heartbeat', 'finish', 'context'].includes(value)) fail('Invalid adapter hook event.');
   let profile: LoadedAdapterProfile;
   let payload: Record<string, unknown>;
   try {
     profile = selectedAdapterProfile(flags, true);
     payload = readHookPayload();
+    if (profile.config.target === 'claude-code' && payload.hook_event_name === 'SubagentStop' &&
+      (typeof payload.agent_id !== 'string' || !payload.agent_id.trim() || payload.agent_id.length > 300)) {
+      throw new Error('SubagentStop did not report a valid child agent identity; the parent run was not changed.');
+    }
     hookSessionIdentity(payload); // Never merge unidentified clients into one checkout-wide run.
     if (adapterProfileIds(cwd).filter((id) => loadAdapterProfile(cwd, id)?.config.target === profile.config.target).length > 1) throw new Error('Ambiguous client profiles; keep one profile per client in this checkout.');
   } catch (error) {
     console.error('[stma] ' + requestError(error));
     return;
   }
+  if (value === 'context') {
+    // A lightweight Claude lifecycle signal restores run identity after resume
+    // or compaction, without touching the server, outbox, run or claims.
+    if (profile.config.target !== 'claude-code' || payload.hook_event_name !== 'SessionStart') return;
+    if (payload.source !== undefined && !['startup', 'resume', 'clear', 'compact'].includes(String(payload.source))) return;
+    const conversation = JSON.parse(hookSessionIdentity(payload))[0];
+    const prefix = `${profile.id}:${profile.config.target}:`;
+    updateProfileConfig(profile.id, (latest) => ({ ...latest,
+      adapterRunContext: Object.fromEntries(Object.entries(latest.adapterRunContext ?? {}).filter(([key]) => {
+        if (!key.startsWith(prefix)) return true;
+        try { return JSON.parse(key.slice(prefix.length))[0] !== conversation; }
+        catch { return true; }
+      })),
+    }));
+    return;
+  }
   const safePayload = retainedHookPayload(payload);
+  // This runtime watches the shell for test commands on the clients whose
+  // shell tools it knows, so a run with none can be told apart from a run
+  // nobody watched; and when this event is one, only its label is kept.
+  if (value === 'heartbeat' && profile.config.target !== 'cursor') {
+    safePayload.testsWatched = true;
+    const testRun = observedTestRun(profile.config.target, payload);
+    if (testRun) safePayload.testRun = testRun;
+  }
   const quota = hookQuota(payload);
   if (quota) safePayload.usage = {
     usedPct: quota.usedPct, source: quota.source,
@@ -2220,7 +2752,6 @@ async function adapterHook(flags: Flags): Promise<void> {
   } catch {
     // The journal stays; the next hook finishes it.
   }
-  const deadline = Date.now() + (value === 'finish' ? 2_200 : 8_000);
   const notices: string[] = [];
   const delivered: Array<{ file: string; id: string }> = [];
   // Asked before the queued lifecycle work and awaited after it. A prompt is
@@ -2234,16 +2765,22 @@ async function adapterHook(flags: Flags): Promise<void> {
   // a tool result. The request is the same bounded GET as before; it now
   // overlaps work already in flight rather than queueing behind it.
   const sessionKey = hookSessionKey(profile.config, payload);
-  const waiting = value === 'finish'
+  const eventName = String(payload.hook_event_name ?? (value === 'heartbeat' ? 'PostToolUse' : value === 'finish' ? 'Stop' : 'UserPromptSubmit'));
+  const contextCapable = nativeHookCanProvideContext(profile.config.target, eventName);
+  const child = profile.config.target === 'claude-code' && typeof payload.agent_id === 'string';
+  const waiting = value === 'finish' || !contextCapable || child
     ? undefined
     : newsNotice(profile, sessionKey, value === 'start');
   try {
     const pending = readQueuedHookEvents(cwd, profile.id);
     for (const stored of pending.events) {
-      if (Date.now() + HOOK_REQUEST_TIMEOUT_MS >= deadline) break;
+      if (remainingHookMs() <= HOOK_REQUEST_TIMEOUT_MS) break;
       try {
         const result = await processHookEvent(profile, stored);
-        if (result) notices.push(result);
+        if (result) {
+          const origin = hookSessionKey(profile.config, stored.event.payload);
+          retainHookNotice(profile.id, origin, stored.event.id, result, loadProfileConfig(profile.id).adapterRuns?.[origin]);
+        }
         delivered.push({ file: stored.file, id: stored.event.id });
       } catch (error) {
         const message = requestError(error);
@@ -2268,15 +2805,56 @@ async function adapterHook(flags: Flags): Promise<void> {
         break;
       }
     }
-    hookOutput(
-      profile.config.target,
-      // Rendered after the queue, so a work assignment is announced with the
-      // run this session holds now: the queue may have just started it.
-      [...notices, (await waiting)?.(loadProfileConfig(profile.id).adapterRuns?.[sessionKey])].filter(Boolean).join('\n\n') || undefined,
-      String(payload.hook_event_name ?? (value === 'heartbeat' ? 'PostToolUse' : value === 'finish' ? 'Stop' : 'UserPromptSubmit')),
-    );
-    // Delete only after stdout has received every server-generated notice. A
-    // killed hook may duplicate a notice on replay, but cannot silently lose it.
+    const news = await waiting;
+    const local = loadProfileConfig(profile.id);
+    const runId = local.adapterRuns?.[sessionKey];
+    const pendingForSession = local.pendingHookNotices?.[sessionKey] ?? [];
+    const pendingContext = pendingForSession.filter((entry) => !entry.runId || entry.runId === runId);
+    const identity = contextCapable && runId && local.adapterRunContext?.[sessionKey] !== runId
+      ? nativeRunIdentityNotice(runId) : undefined;
+    const contextLimit = 8 * 1024;
+    const parts: string[] = [];
+    const encodedBytes = (text: string) => Buffer.byteLength(JSON.stringify(nativeHookContext(profile.config.target, eventName, text)) + '\n');
+    const fits = (text: string) => encodedBytes([...parts, text].join('\n\n')) <= contextLimit;
+    const include = (text?: string): boolean => {
+      if (!text) return false;
+      if (parts.includes(text)) return true;
+      if (!fits(text)) return false;
+      parts.push(text);
+      return true;
+    };
+    const emitted: string[] = [];
+    let newsText: string | undefined;
+    if (contextCapable) {
+      include(identity);
+      newsText = news?.render(runId, contextLimit, fits);
+      include(newsText);
+      for (const entry of pendingContext) if (include(entry.notice)) emitted.push(entry.id);
+      for (const notice of notices) include(notice);
+      const oversized = pendingContext.filter((entry) => encodedBytes(entry.notice) > contextLimit).length;
+      if (oversized) include(`STMA: ${oversized} pending context notice(s) exceed the ${contextLimit}-byte hook limit and remain pending. Read scoped STMA context explicitly or finish the old run.`);
+    }
+    const output = parts.join('\n\n') || undefined;
+    if (hookOutput(profile.config.target, output, eventName)) {
+      updateProfileConfig(profile.id, (latest) => {
+        const ids = new Set(emitted);
+        const pending = latest.pendingHookNotices ?? {};
+        const rest = (pending[sessionKey] ?? []).filter((entry) => !ids.has(entry.id));
+        return { ...latest,
+          pendingHookNotices: rest.length ? { ...pending, [sessionKey]: rest } : withoutSession(pending, sessionKey),
+          ...(runId && latest.adapterRuns?.[sessionKey] === runId
+            ? { adapterRunContext: Object.fromEntries([
+                ...Object.entries(latest.adapterRunContext ?? {}).filter(([key, id]) => key !== sessionKey && latest.adapterRuns?.[key] === id),
+                [sessionKey, runId],
+              ].slice(-MAX_OUTBOX_EVENTS)) } : {}),
+        };
+      });
+      if (newsText) news?.commit();
+    }
+    if (news && !news.hasFresh && !newsText) news.commit();
+    // Backend replay and model-context inclusion have separate durable state.
+    // A foreign session's notices were retained for that session, never printed
+    // as ownership of the client which happened to drain the shared outbox.
     for (const item of delivered) {
       markHookEventDelivered(cwd, profile.id, item.file, item.id);
     }
@@ -2292,7 +2870,7 @@ async function adapterHook(flags: Flags): Promise<void> {
 }
 
 /** What is waiting, rendered once the session's run is known; undefined when nothing is to be said. */
-type NewsRender = (runId?: string) => string | undefined;
+type NewsRender = { render: (runId?: string, maxBytes?: number, fits?: (text: string) => boolean) => string | undefined; commit: () => void; hasFresh: boolean };
 
 /**
  * Ask the server what is waiting and only report what
@@ -2318,46 +2896,59 @@ async function newsNotice(profile: LoadedAdapterProfile, sessionKey?: string, pr
     const config = loadProfileConfig(profile.id);
     const scope = sessionKey ? `${sessionKey}|` : '';
     const firstPromptOfSession = !!sessionKey && !(config.newsSessions ?? []).includes(sessionKey);
-    if (!prompt && !firstPromptOfSession && !dueForCheck({ lastCheckedAt: config.newsCheckedAt, announced: config.newsAnnounced })) {
+    const checkedAt = sessionKey ? config.newsSessionChecks?.[sessionKey] : config.newsCheckedAt;
+    if (!prompt && !firstPromptOfSession && !dueForCheck({ lastCheckedAt: checkedAt, announced: config.newsAnnounced })) {
       return undefined;
     }
-    const { server, token } = await connection(config);
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), NEWS_TIMEOUT_MS);
-    let news: News;
-    try {
+    const news = await withRequestBudget(NEWS_TIMEOUT_MS, undefined, async (signal) => {
+      const { server, token } = await connection(config);
       const response = await fetch(`${server}/api/agent/news`, {
-        headers: { authorization: `Bearer ${token}`, ...clientHeaders() },
-        signal: controller.signal,
+        headers: { authorization: `Bearer ${token}`, ...clientHeaders() }, signal,
       });
-      if (!response.ok) return undefined;
-      news = (await response.json()) as News;
-    } finally {
-      clearTimeout(timer);
-    }
+      return response.ok ? (await response.json()) as News : undefined;
+    });
+    if (!news) return undefined;
     const state = {
-      lastCheckedAt: config.newsCheckedAt,
+      lastCheckedAt: checkedAt,
       announced: (config.newsAnnounced ?? []).filter((key) => key.startsWith(scope)).map((key) => key.slice(scope.length)),
     };
     const fresh = unseen(news, state);
-    // The timestamp moves even when there is nothing to say, so an idle team
-    // does not re-ask on every single prompt.
-    updateProfileConfig(profile.id, (latest) => ({
-      ...latest,
-      newsCheckedAt: news.checkedAt,
-      newsAnnounced: rememberAnnounced({ announced: latest.newsAnnounced }, fresh, { prefix: scope, limit: 100 }),
-      ...(sessionKey ? { newsSessions: [...new Set([...(latest.newsSessions ?? []), sessionKey])].slice(-20) } : {}),
-    }));
+    const freshNotes = unseenNotes(news, state);
+    let shown: typeof fresh = [];
+    let shownNotes: typeof freshNotes = [];
+    const commit = () => updateProfileConfig(profile.id, (latest) => {
+      const sessions = sessionKey ? [...new Set([...(latest.newsSessions ?? []), sessionKey])].slice(-20) : latest.newsSessions ?? [];
+      const clocks = { ...(latest.newsSessionChecks ?? {}), ...(sessionKey ? { [sessionKey]: news.checkedAt } : {}) };
+      return { ...latest,
+        ...(sessionKey ? { newsSessions: sessions, newsSessionChecks: Object.fromEntries(sessions.filter((key) => clocks[key]).map((key) => [key, clocks[key]])) }
+          : { newsCheckedAt: news.checkedAt }),
+        newsAnnounced: [...new Set([
+          ...rememberAnnounced({ announced: latest.newsAnnounced }, shown, { prefix: scope, limit: 100 }),
+          ...shownNotes.map((note) => scope + noteKey(note)),
+        ])].slice(-100),
+      };
+    });
     // A work assignment is accepted with the session's run, which the caller
     // reads once the queue this check overlapped is done.
     // Rendering outside this function's catch must cost nothing either.
-    return (runId) => {
+    return { hasFresh: fresh.length > 0 || freshNotes.length > 0, commit, render: (runId, maxBytes = 8 * 1024, fits) => {
       try {
-        return renderNews(fresh, news.unreadSessions, config.mcpAlias, { runId });
-      } catch {
-        return undefined;
-      }
-    };
+        for (let count = Math.min(fresh.length, NEWS_CONTEXT_HANDOFF_LIMIT); count >= 0; count--) {
+          const items = fresh.slice(0, count);
+          // Notes ride along whole or not at all: a note announced is a note remembered.
+          for (const notes of freshNotes.length ? [freshNotes, []] : [[]]) {
+            const text = renderNews(items, news.unreadSessions, config.mcpAlias, {
+              runId, notes, notesTotal: notes.length ? news.unreadProjectNotes ?? notes.length : 0,
+            });
+            if (!text || Buffer.byteLength(text) > maxBytes || (fits && !fits(text))) continue;
+            shown = items;
+            shownNotes = notes;
+            return text;
+          }
+        }
+      } catch { /* No cursor is committed without a rendered complete batch. */ }
+      return undefined;
+    } };
   } catch {
     return undefined;
   }
@@ -2392,7 +2983,14 @@ async function watch(flags: Flags): Promise<void> {
       if (response.ok) {
         const news = (await response.json()) as News;
         const fresh = unseen(news, { announced });
-        announced = rememberAnnounced({ announced }, fresh, { limit: Infinity });
+        const freshNotes = unseenNotes(news, { announced });
+        announced = [...rememberAnnounced({ announced }, fresh, { limit: Infinity }), ...freshNotes.map(noteKey)];
+        for (const note of freshNotes) {
+          const who = note.byYou ? 'your other machine' : note.author ? oneLine(note.author, 64) : 'a teammate';
+          const line = `note shared — ${quoted(note.title, 160)} by ${who}${note.project ? ` in ${oneLine(note.project, 80)}` : ''}`;
+          console.log(`${new Date().toISOString().slice(11, 19)}  ${line}`);
+          if (!firstPass) notifyDesktop('STMA', line);
+        }
         for (const handoff of fresh) {
           // The first pass reports the backlog quietly: everything is "new" to a
           // process that just started, and waking somebody for a week-old
@@ -2492,7 +3090,7 @@ function inspectAdapterProfile(profile: LoadedAdapterProfile): {
   const delivery = adapterDeliveryStatus(cwd, profile.id);
   try {
     hookCount = installedHookCount(cwd, profile.config);
-    const expectedHooks = profile.config.writeGuard ? 5 : 3;
+    const expectedHooks = expectedAdapterHookCount(profile.config.target, profile.config.writeGuard);
     if (hookCount !== expectedHooks) issues.push(`expected ${expectedHooks} owned hooks, found ${hookCount}`);
   } catch (error) {
     issues.push(requestError(error));
@@ -2519,7 +3117,7 @@ function adapterStatus(flags: Flags): void {
     const inspected = inspectAdapterProfile(profile);
     console.log(
       `${profile.id}  ${profile.config.target}  ${profile.config.team}/${profile.config.project ?? '—'}  ` +
-        `${profile.config.role ?? 'generalist'}  hooks:${inspected.hookCount < 0 ? '?' : inspected.hookCount}`,
+        `${profile.config.role ?? 'generalist'}  hook definitions:${inspected.hookCount < 0 ? '?' : inspected.hookCount}`,
     );
     console.log(
       `  delivery: ${inspected.delivery.pendingEvents} pending, ${inspected.delivery.droppedEvents} dropped, ` +
@@ -2532,7 +3130,8 @@ function adapterStatus(flags: Flags): void {
 }
 
 /**
- * Whether the client still loads the MCP entry this checkout was connected with.
+ * Whether the MCP entry is still present in the queried CLI/configuration.
+ * This does not inspect any active session or the client's hook inventory.
  *
  * Half a disconnect leaves exactly this: hooks, profile and credential in place
  * and the entry gone. It happened for real on 2026-09-19, when Kaspersky killed
@@ -2548,23 +3147,27 @@ function adapterStatus(flags: Flags): void {
  */
 export function mcpEntryLoads(
   state: { mcpAlias?: string; clientType?: string } | undefined,
-  // Injected so both branches are testable without a Claude binary on PATH;
-  // the real one is the only caller that leaves it out.
-  askClaude: (args: string[]) => { status: number | null } = claudeCli,
+  askClaude?: (args: string[]) => { status: number | null },
 ): boolean | undefined {
   const alias = state?.mcpAlias;
   if (!alias || !/^[\w.-]{1,120}$/.test(alias)) return undefined;
   if (state?.clientType === 'claude-code') {
-    const found = askClaude(['mcp', 'get', alias]);
-    // A missing binary is a null status, which is not the same answer as a
-    // binary that ran and could not find the entry.
-    return found.status === null ? undefined : found.status === 0;
+    if (askClaude) {
+      const found = askClaude(['mcp', 'get', alias]);
+      return found.status === null ? undefined : found.status === 0;
+    }
+    try {
+      const source = setupFile(terminalNativePath('claude-code'))?.toString('utf8');
+      if (!source) return undefined;
+      const entries = claudeLocalEntries(source, realpathSync.native(cwd), cwd);
+      return entries === null ? undefined : Object.hasOwn(entries ?? {}, alias);
+    } catch { return undefined; }
   }
   if (state?.clientType === 'codex') {
     try {
       const file = codexConfigPath();
       if (!existsSync(file)) return undefined;
-      return readCodexConfig(file).includes(`[mcp_servers.${alias}]`);
+      return hasCodexEntry(readCodexConfig(file), alias);
     } catch {
       return undefined;
     }
@@ -2572,23 +3175,49 @@ export function mcpEntryLoads(
   return undefined;
 }
 
+export function hookReadinessLines(target: AdapterTarget, hookCount: number, expected: number, linked: boolean): string[] {
+  const client = target === 'codex' ? 'Codex' : target === 'claude-code' ? 'Claude Code' : 'Cursor';
+  const lines = [
+    `Hook definitions on disk ${hookCount < 0 ? 'UNVERIFIED' : `${hookCount}/${expected}`}.`,
+    `Native hooks loaded UNVERIFIED for the intended ${client} session.`,
+    'Native hook trust/enabled state UNVERIFIED.',
+    'Native hook execution UNVERIFIED. Trigger a supported event in that session and check the resulting STMA tracking or guard evidence.',
+    `Restart ${client} in this exact checkout and inspect its project hooks in the intended session.`,
+  ];
+  if (target === 'codex') {
+    lines.push('Review the project hooks with /hooks in Codex CLI or Settings > Hooks in Codex desktop. The CLI review covers only its own context.');
+    if (linked) lines.push('Linked Git worktree detected. If Codex shows zero project hooks after restart and review, check the same commit in a standalone checkout and verify that client context separately.');
+  }
+  return lines;
+}
+
+function printHookReadiness(target: AdapterTarget, hookCount: number, expected: number): void {
+  const gitDirectory = shell('git', ['rev-parse', '--absolute-git-dir']);
+  const commonDirectory = shell('git', ['rev-parse', '--git-common-dir']);
+  const linked = !!gitDirectory && !!commonDirectory && path.resolve(gitDirectory) !== path.resolve(commonDirectory);
+  for (const line of hookReadinessLines(target, hookCount, expected, linked)) console.log(`  ${line}`);
+}
+
 async function adapterDoctor(flags: Flags): Promise<void> {
   let profiles: LoadedAdapterProfile[];
   try {
+    const context = terminalGitContext();
+    const record = context && readSetupRecord(context.journal);
+    if (record) fail(`Terminal setup is incomplete for ${record.alias}; last recorded stage ${record.stage}. Run stma connect --recover after setup stops.`);
     profiles = profilesForInspection(flags);
   } catch (error) {
     fail(requestError(error));
   }
   if (!profiles.length) fail('No adapter profiles installed.');
-  let unhealthy = false;
   for (const profile of profiles) {
     const inspected = inspectAdapterProfile(profile);
     const issues = [...inspected.issues];
     if (!process.env.STMA_TOKEN && !inspected.state?.connection) issues.push('no approved credential is linked');
     if (!inspected.state?.server) issues.push('server URL is not recorded');
-    if (mcpEntryLoads(inspected.state) === false) {
+    const entry = mcpEntryLoads(inspected.state);
+    if (entry === false) {
       issues.push(
-        `the hooks are installed but this client no longer loads the MCP entry "${inspected.state!.mcpAlias}" — half a disconnect. ` +
+        `the expected MCP entry "${inspected.state!.mcpAlias}" was not found in the checked client configuration. ` +
           `Finish it with "stma adapter disconnect --profile ${profile.id} --apply", or connect again with "stma connect".`,
       );
     }
@@ -2596,20 +3225,15 @@ async function adapterDoctor(flags: Flags): Promise<void> {
       try { await connection(inspected.state); } catch (error) { issues.push(`credential check failed: ${requestError(error)}`); }
     }
     if (issues.length) {
-      unhealthy = true;
       console.log(`${profile.id}: ATTENTION`);
       for (const issue of issues) console.log(`  - ${issue}`);
     } else {
-      console.log(`${profile.id}: OK`);
-      if (!inspected.delivery.lastDeliveredAt) console.log('  Real task tracking is not verified yet.');
-      // Said out loud, because "OK" about a check that did not run is the kind
-      // of reassurance that costs somebody an afternoon.
-      if (mcpEntryLoads(inspected.state) === undefined) {
-        console.log('  Whether the client still loads this checkout\'s MCP entry could not be checked here.');
-      }
+      console.log(`${profile.id}: UNVERIFIED (local configuration checks passed)`);
     }
+    console.log(`  MCP entry in checked configuration ${entry === true ? 'PRESENT' : entry === false ? 'MISSING' : 'UNVERIFIED'}.`);
+    printHookReadiness(profile.config.target, inspected.hookCount, expectedAdapterHookCount(profile.config.target, profile.config.writeGuard));
   }
-  if (unhealthy) process.exitCode = 1;
+  process.exitCode = 1;
 }
 
 function adapterRepair(flags: Flags): void {
@@ -2645,6 +3269,8 @@ function adapterRepair(flags: Flags): void {
       server: (process.env.STMA_URL ?? current.server ?? loadConfig().server ?? 'http://localhost:3000').replace(/\/$/, ''),
       agentName: profile.config.agentName,
       clientType: profile.config.target,
+      ...(current.nativeArtifacts ? { nativeArtifacts: repairedNativeArtifacts(current.nativeArtifacts, result.hooks, result.profileId,
+        pin ? setupDigest(readFileSync(fileURLToPath(import.meta.url))) : undefined) } : {}),
     }));
     console.log(`Repaired ${result.profileId}; hooks restored at ${result.hookPath}.${pin ? ' Runtime re-pinned to this CLI.' : ''}`);
     if (repaired.quarantinedEvents.length || repaired.statusQuarantined) {
@@ -2675,22 +3301,26 @@ async function adapterDisconnect(flags: Flags): Promise<void> {
       );
     }
     const credential = loadProfileConfig(profile.id).connection;
-    const revoked = apply && credential?.client === 'oauth-local'
-      ? await (isTerminalCredential(credential.alias) ? revokeTerminalCredential(credential.alias) : revokeLocalAdapterCredential(credential.alias))
-      : undefined;
-    const result = uninstallAdapter({ root: cwd, profileId: profile.id, apply });
     if (!apply) {
       console.log(`Dry run disconnect for ${profile.id}. Nothing was written.`);
-      console.log(`Would remove only this profile's hooks from ${result.hookPath}.`);
+      console.log('Would revoke this connection, then remove only its exact owned native entry, hooks and local artifacts.');
       return;
     }
-    console.log(`Disconnected local adapter profile ${profile.id}.`);
-    if (result.preservedFiles.length) {
-      console.log(`Preserved unowned files in its directory: ${result.preservedFiles.join(', ')}`);
+    if (credential?.client === 'oauth-local') {
+      const result = await disconnectOwnedProfile({ root: cwd, profileId: profile.id,
+        nativeFile: terminalNativePath(profile.config.target === 'codex' ? 'codex' : 'claude-code') });
+      if (!result.disconnected) {
+        console.error(`Disconnect UNCONFIRMED (${result.reason}). ${result.revoked ? 'Remote revocation confirmed; local cleanup requires review.' : 'Remote revocation is unconfirmed.'} Private retry state was retained. Retry the same command or review Agent connections.`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`Disconnected and revoked local adapter profile ${profile.id}.`);
+      if (result.retained.length) console.log(`Preserved for review: ${result.retained.join(', ')}.`);
+    } else {
+      const result = uninstallAdapter({ root: cwd, profileId: profile.id, apply: true });
+      console.log(`Removed local adapter profile ${profile.id}. Remote installation was not revoked; review Agent connections.`);
+      if (result.preservedFiles.length) console.log(`Preserved unowned files: ${result.preservedFiles.join(', ')}.`);
     }
-    if (revoked === true) console.log('This local adapter OAuth installation was revoked.');
-    else if (revoked === false) console.log('Remote OAuth revocation is UNCONFIRMED. Revoke this installation in STMA Agent connections.');
-    else console.log('Remote installation was not revoked; use the STMA Agent Fleet console if revocation is required.');
   } catch (error) {
     fail(requestError(error));
   }
@@ -2709,6 +3339,13 @@ Commands:
              Run a private instance on this machine — embedded database, no setup.
   stma watch [--interval 30]
              Say when work is handed to you, while you are not at the keyboard.
+  stma branch guard install [--branch BRANCH] [--apply] | uninstall [--apply] | status
+             Opt-in git pre-commit hook: refuse a commit on any branch but this checkout's.
+             A local hook, not a lock: git commit --no-verify skips it.
+  stma branch allow BRANCH | --current | --clear
+             Change the branch this checkout commits on (published to its live STMA runs).
+  stma branch check
+             What the hook runs; exits 1 when HEAD is on another branch.
   stma agent register --name NAME [--client generic] [--role implementer|reviewer|tester|planner|ops]
   stma run start --team TEAM [--project PROJECT] [--task KEY] [--scope path]
                  [--attempt-group KEY] [--request-id UUID]
@@ -2732,6 +3369,8 @@ Commands:
              adds the Claude Code (this checkout) or Codex (user config) MCP entry and the
              checkout's local hooks as ONE installation.
              Shows the workspace and project and asks first. Never paste the code into an agent.
+  stma connect --recover
+             Report and clean up an interrupted setup in the original checkout and client profile.
   stma adapter install --target claude-code|codex|cursor --team TEAM [--project PROJECT]
                        [--profile ID] [--name NAME] [--role ROLE] [--command stma]
                        [--policy=false] [--preflight=false] [--replace=true] [--apply]
@@ -2789,6 +3428,175 @@ async function version(flags: Flags): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------- branch guard
+
+const RUN_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Tell STMA what the branch guard did, on the live runs this checkout's hooks
+ * hold. Best effort and bounded: the guard decides on the machine, a commit is
+ * never held up by the server, and a checkout with no STMA connection reports
+ * nothing (`cli/src/branchGuard.ts`).
+ */
+async function reportBranchGuard(
+  top: string,
+  body: { event: 'set' | 'cleared' | 'refused'; branch: string | null; current?: string | null },
+): Promise<number> {
+  const targets: Array<{ config: LocalConfig; runId: string }> = [];
+  // Read from the checkout's top, not the directory the command ran in: a
+  // hook runs at the top, a person may run `stma branch allow` anywhere in it.
+  let ids: string[] = [];
+  try {
+    ids = adapterProfileIds(top);
+  } catch {
+    return 0;
+  }
+  for (const id of ids) {
+    try {
+      const file = adapterProfilePaths(top, id).statePath;
+      if (!existsSync(file)) continue;
+      const config = JSON.parse(readFileSync(file, 'utf8')) as LocalConfig;
+      for (const runId of new Set(Object.values(config.adapterRuns ?? {}))) {
+        if (RUN_ID.test(runId)) targets.push({ config, runId });
+      }
+    } catch {
+      /* an unreadable profile reports nothing; doctor names it */
+    }
+  }
+  let sent = 0;
+  const reports = Promise.all(
+    targets.slice(0, 5).map(({ config, runId }) =>
+      apiRequest(config, `/api/agent/runs/${runId}/branch-guard`, { method: 'POST', body: JSON.stringify(body) }, 1_500).then(
+        () => { sent += 1; },
+        () => undefined,
+      ),
+    ),
+  );
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([reports, new Promise<void>((resolve) => { timer = setTimeout(resolve, 2_500); })]);
+  if (timer) clearTimeout(timer);
+  return sent;
+}
+
+async function branchCommand(action: string | undefined, rest: string[]): Promise<void> {
+  let top = '';
+  try {
+    top = checkoutTop(cwd);
+  } catch {
+    fail('Run this inside a git checkout.');
+  }
+  if (action === 'check') {
+    // The hook's body: silent when there is nothing to say, exit 1 with the
+    // reason when the commit lands on another branch than the expected one.
+    const decision = decideCommit(readGuard(top), currentBranch(top));
+    if (decision.ok) return;
+    console.error(decision.message);
+    await reportBranchGuard(top, { event: 'refused', branch: decision.expected, current: decision.current });
+    process.exit(1);
+  }
+  if (action === 'allow') {
+    const positional = rest[0] && !rest[0].startsWith('--') ? rest[0] : undefined;
+    const { flags } = parseFlags(positional ? rest.slice(1) : rest);
+    if (one(flags, 'clear') === 'true') {
+      const removed = clearGuard(top);
+      console.log(removed ? 'This checkout no longer expects commits on one branch.' : 'No expected branch was set here.');
+      if (removed) await reportBranchGuard(top, { event: 'cleared', branch: null });
+      return;
+    }
+    const wanted = positional ?? (one(flags, 'current') === 'true' ? currentBranch(top).branch ?? undefined : undefined);
+    if (!wanted) fail('Name the branch: stma branch allow BRANCH (or --current, or --clear).');
+    const branch = validBranchName(top, wanted);
+    if (!branch) fail(`"${wanted}" is not a branch name git accepts.`);
+    writeGuard(top, branch, 'allow');
+    console.log(`Commits in this checkout are expected on "${branch}".`);
+    const location = hookLocation(top);
+    if (!location.ours) {
+      console.log(
+        location.exists
+          ? `Nothing enforces it yet: the pre-commit hook here (${location.file}) is not the STMA guard. Add "stma branch check" to it.`
+          : 'Nothing enforces it yet: run stma branch guard install --apply to add the pre-commit hook.',
+      );
+    }
+    const sent = await reportBranchGuard(top, { event: 'set', branch });
+    if (sent) console.log(`Recorded on ${sent} live STMA run(s) in this checkout.`);
+    return;
+  }
+  if (action === 'guard') {
+    const sub = rest[0];
+    const { flags } = parseFlags(rest.slice(1));
+    const apply = one(flags, 'apply') === 'true';
+    const location = hookLocation(top);
+    const state = readGuard(top);
+    const head = currentBranch(top);
+    if (sub === 'status') {
+      console.log(`Expected branch: ${state ? `${state.branch} (set ${state.setAt} by stma branch ${state.setBy === 'install' ? 'guard install' : 'allow'})` : 'none'}`);
+      console.log(`HEAD: ${head.branch ?? 'detached'}${head.rebase ? ' (rebase in progress)' : ''}`);
+      console.log(`Pre-commit hook: ${location.ours ? `STMA guard at ${location.file}` : location.exists ? `another hook at ${location.file}; it does not run the guard unless it calls stma branch check` : 'not installed'}`);
+      if (location.managed) console.log('core.hooksPath is set: a hook manager (husky, lefthook) owns the hooks directory.');
+      if (state && location.ours) console.log(decideCommit(state, head).ok ? 'A commit here would be allowed.' : 'A commit here would be refused.');
+      return;
+    }
+    if (sub === 'install') {
+      const wanted = one(flags, 'branch') ?? head.branch ?? undefined;
+      if (!wanted) fail('HEAD is detached. Check out the branch the work belongs on, or pass --branch BRANCH.');
+      const branch = validBranchName(top, wanted);
+      if (!branch) fail(`"${wanted}" is not a branch name git accepts.`);
+      if (location.exists && !location.ours) {
+        fail(
+          `A pre-commit hook already exists at ${location.file}${location.managed ? ' (core.hooksPath is set, so a hook manager such as husky may own it)' : ''}. ` +
+            `STMA leaves it as it is. Add the line "stma branch check" to that hook, then run: stma branch allow ${branch}`,
+        );
+      }
+      if (location.managed && !location.ours) {
+        fail(
+          `core.hooksPath points at ${location.directory}: a hook manager such as husky or lefthook, or a hooks directory shared by every repository, owns it, and STMA does not write there. ` +
+            `Add the line "stma branch check" to its pre-commit hook, then run: stma branch allow ${branch}`,
+        );
+      }
+      if (!apply) {
+        console.log('STMA branch guard (dry run). With --apply it will:');
+        console.log(`  - expect commits in this checkout on "${branch}"`);
+        console.log(`  - ${location.ours ? 'replace the STMA' : 'write a'} pre-commit hook at ${location.file}`);
+        if (location.shared) console.log('    (shared by every worktree of this repository; a worktree with no expected branch commits as before)');
+        console.log("  - keep a copy of this CLI in .stma/ for the hook to run, and add /.stma/ to git's local exclude file");
+        console.log('The hook refuses a commit on any other branch. It is a local git hook, not a lock: git commit --no-verify skips it.');
+        console.log('Run again with --apply.');
+        return;
+      }
+      let pinned = { command: '', runtime: '' };
+      try {
+        pinned = pinGuardRuntime(top, fileURLToPath(import.meta.url));
+        writeGuardHook(location, pinned);
+      } catch (error) {
+        fail(`The guard was not installed: ${(error as Error).message}`);
+      }
+      writeGuard(top, branch, 'install');
+      console.log(`Installed. Commits in this checkout are expected on "${branch}"; the pre-commit hook refuses any other branch.`);
+      if (location.shared) console.log('The hooks directory is shared by every worktree of this repository: run stma branch allow in another worktree to hold it too.');
+      console.log('Change it with stma branch allow BRANCH. Remove it with stma branch guard uninstall --apply. git commit --no-verify skips it.');
+      const sent = await reportBranchGuard(top, { event: 'set', branch });
+      if (sent) console.log(`Recorded on ${sent} live STMA run(s) in this checkout.`);
+      return;
+    }
+    if (sub === 'uninstall') {
+      if (!location.ours && !state) {
+        console.log(location.exists ? `The pre-commit hook at ${location.file} is not the STMA guard; it was left as it is.` : 'No STMA branch guard is installed here.');
+        return;
+      }
+      if (!apply) {
+        console.log(`Dry run. With --apply: ${location.ours ? `remove ${location.file}, ` : ''}forget the expected branch. Run again with --apply.`);
+        return;
+      }
+      const removed = removeGuardHook(location);
+      const cleared = clearGuard(top);
+      console.log(`${removed ? 'Removed the pre-commit hook. ' : ''}${cleared ? 'This checkout no longer expects one branch.' : ''}`.trim());
+      if (cleared) await reportBranchGuard(top, { event: 'cleared', branch: null });
+      return;
+    }
+  }
+  fail('Usage: stma branch guard install|uninstall|status [--branch BRANCH] [--apply] · stma branch allow BRANCH|--current|--clear · stma branch check');
+}
+
 export async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const [group, action, ...rest] = argv;
@@ -2818,6 +3626,8 @@ export async function main(): Promise<void> {
       dataDir: one(serveFlags, 'data') ?? defaultDataDir(),
     });
   }
+  // `branch allow NAME`: the branch is positional, like the connect code.
+  if (group === 'branch') return branchCommand(action, rest);
   const { flags, passthrough } = parseFlags(rest);
   if (group === 'worker') return workerCommand(action, flags, {
     sourceFile: fileURLToPath(import.meta.url),
@@ -2836,7 +3646,7 @@ export async function main(): Promise<void> {
   if (group === 'env' && action === 'preflight') return environment(flags, 'preflight');
   if (group === 'adapter' && action === 'install') return adapterInstall(flags);
   if (group === 'adapter' && action === 'activate') return adapterActivate(flags);
-  if (group === 'adapter' && action === 'hook') return adapterHook(flags);
+  if (group === 'adapter' && action === 'hook') return withHookRuntime(required(flags, 'event'), () => adapterHook(flags));
   if (group === 'adapter' && action === 'status') return adapterStatus(flags);
   if (group === 'adapter' && action === 'doctor') return adapterDoctor(flags);
   if (group === 'adapter' && action === 'repair') return adapterRepair(flags);

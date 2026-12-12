@@ -14,6 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import { remainingHookTimeMs } from './hookRuntime.js';
 
 export const ADAPTER_TARGETS = ['claude-code', 'codex', 'cursor'] as const;
 export type AdapterTarget = (typeof ADAPTER_TARGETS)[number];
@@ -224,7 +225,7 @@ function sleepSync(milliseconds: number): void {
 
 export function acquireFileLock(file: string, waitMs = 750): (() => void) | undefined {
   mkdirSync(path.dirname(file), { recursive: true });
-  const deadline = Date.now() + waitMs;
+  const deadline = Date.now() + remainingHookTimeMs(waitMs);
   for (;;) {
     try {
       const descriptor = openSync(file, 'wx', 0o600);
@@ -272,7 +273,7 @@ export function withFileLock<T>(file: string, operation: () => T): T {
 
 function handler(
   command: string,
-  event: 'start' | 'heartbeat' | 'finish' | 'guard',
+  event: 'start' | 'heartbeat' | 'finish' | 'guard' | 'context',
   nested: boolean,
   profileId: string,
 ) {
@@ -366,7 +367,7 @@ export function mergeAdapterHooks(
   const postMatcher =
     target === 'codex'
       ? 'Bash|apply_patch|Edit|Write|mcp__.*'
-      : 'Bash|Edit|Write|NotebookEdit|mcp__.*';
+      : 'Bash|PowerShell|Edit|Write|NotebookEdit|mcp__.*';
   if (target === 'codex') {
     next.description ??= 'Project lifecycle hooks, including STMA agent coordination.';
   }
@@ -379,10 +380,18 @@ export function mergeAdapterHooks(
     replaceLegacy,
   );
   replaceEvent(hooks, 'Stop', handler(command, options.writeGuard ? 'heartbeat' : 'finish', true, profileId), profileId, replaceLegacy);
+  if (target === 'claude-code') {
+    replaceEvent(hooks, 'SubagentStop', handler(command, 'finish', true, profileId), profileId, replaceLegacy);
+    replaceEvent(hooks, 'SessionStart', {
+      matcher: 'startup|resume|clear|compact',
+      ...handler(command, 'context', true, profileId),
+    }, profileId, replaceLegacy);
+  }
   if (options.writeGuard) {
     replaceEvent(hooks, 'SessionEnd', handler(command, 'finish', true, profileId), profileId, replaceLegacy);
     replaceEvent(hooks, 'PreToolUse', {
-      matcher: target === 'codex' ? '^(apply_patch|Edit|Write)$' : '^(Edit|Write|MultiEdit|NotebookEdit)$',
+      // File tools for the write guard; shell tools for `command:` rules.
+      matcher: target === 'codex' ? '^(apply_patch|Edit|Write|Bash)$' : '^(Edit|Write|MultiEdit|NotebookEdit|Bash|PowerShell)$',
       ...handler(command, 'guard', true, profileId),
     }, profileId, replaceLegacy);
   } else {
@@ -390,6 +399,27 @@ export function mergeAdapterHooks(
     removeEvent(hooks, 'SessionEnd', profileId, replaceLegacy);
   }
   return next;
+}
+
+const PROJECT_HOOK_EVENTS = ['UserPromptSubmit', 'PostToolUse', 'Stop', 'PreToolUse', 'SessionEnd', 'SubagentStop', 'SessionStart'];
+const CURSOR_HOOK_EVENTS = ['beforeSubmitPrompt', 'postToolUse', 'stop'];
+
+export function expectedAdapterHookCount(target: AdapterTarget, writeGuard = false): number {
+  return target === 'cursor' ? 3 : (writeGuard ? 5 : 3) + (target === 'claude-code' ? 2 : 0);
+}
+
+/** The owned context-reset hook is the capability marker; old profiles keep reminders. */
+export function claudeContextRecoveryInstalled(root: string, config: ProfileAdapterConfig): boolean {
+  if (config.target !== 'claude-code') return false;
+  const entries = ownedAdapterHooks(readObject(targetPath(root, config.target)), config.profileId, config.target).SessionStart ?? [];
+  return entries.some((entry) => {
+    if (!entry || typeof entry !== 'object' || typeof (entry as JsonObject).matcher !== 'string') return false;
+    try {
+      const matcher = new RegExp((entry as JsonObject).matcher);
+      return ['startup', 'resume', 'clear', 'compact'].every((source) => matcher.test(source)) &&
+        hookCommands(entry).some((command) => ownsProfile({ command }, config.profileId) && /--event(?:=|\s+)context(?:\s|$)/.test(command));
+    } catch { return false; }
+  });
 }
 
 export function removeAdapterHooks(
@@ -402,29 +432,27 @@ export function removeAdapterHooks(
   const next = structuredClone(existing);
   const hooks = next.hooks && typeof next.hooks === 'object' ? next.hooks : {};
   next.hooks = hooks;
-  const events =
-    target === 'cursor'
-      ? ['beforeSubmitPrompt', 'postToolUse', 'stop']
-      : ['UserPromptSubmit', 'PostToolUse', 'Stop', 'PreToolUse', 'SessionEnd'];
+  const events = target === 'cursor' ? CURSOR_HOOK_EVENTS : PROJECT_HOOK_EVENTS;
   for (const event of events) removeEvent(hooks, event, profileId, options.removeLegacy === true);
   return next;
 }
 
 export function installedHookCount(root: string, config: ProfileAdapterConfig): number {
-  const current = readObject(targetPath(root, config.target));
+  return Object.values(ownedAdapterHooks(readObject(targetPath(root, config.target)), config.profileId, config.target))
+    .reduce((count, entries) => count + entries.length, 0);
+}
+
+export function ownedAdapterHooks(current: JsonObject, profileId: string, target?: AdapterTarget): Record<string, unknown[]> {
   const hooks = current.hooks && typeof current.hooks === 'object' ? current.hooks : {};
-  const events =
-    config.target === 'cursor'
-      ? ['beforeSubmitPrompt', 'postToolUse', 'stop']
-      : ['UserPromptSubmit', 'PostToolUse', 'Stop', 'PreToolUse', 'SessionEnd'];
-  return events.reduce(
-    (total, event) =>
-      total +
-      (Array.isArray(hooks[event])
-        ? hooks[event].filter((item: unknown) => ownsProfile(item, config.profileId)).length
-        : 0),
-    0,
-  );
+  const events = target === undefined ? [...PROJECT_HOOK_EVENTS, ...CURSOR_HOOK_EVENTS]
+    : target === 'cursor' ? CURSOR_HOOK_EVENTS : PROJECT_HOOK_EVENTS;
+  const owned: Record<string, unknown[]> = {};
+  for (const event of events) {
+    if (!Array.isArray(hooks[event])) continue;
+    const entries = hooks[event].filter((item: unknown) => ownsProfile(item, profileId));
+    if (entries.length) owned[event] = entries;
+  }
+  return owned;
 }
 
 export function targetPath(root: string, target: AdapterTarget): string {
@@ -500,6 +528,7 @@ export function installAdapter(options: AdapterInstallOptions): {
   adapterPath: string;
   profileId: string;
   hooks: JsonObject;
+  config: ProfileAdapterConfig;
 } {
   const config = resolvedConfig(options.config);
   if (config.writeGuard && config.target === 'cursor') throw new Error('The synchronous file guard is currently supported only for Claude Code and Codex. Cursor lifecycle tracking is not enforcement.');
@@ -537,7 +566,7 @@ export function installAdapter(options: AdapterInstallOptions): {
     }
     atomicWriteJson(hookPath, hooks);
   }
-  return { hookPath, previousHookPath, adapterPath: paths.adapterPath, profileId: config.profileId, hooks };
+  return { hookPath, previousHookPath, adapterPath: paths.adapterPath, profileId: config.profileId, hooks, config };
 }
 
 function removeKnownFile(file: string): void {

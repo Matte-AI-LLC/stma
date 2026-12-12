@@ -568,7 +568,7 @@ describe('pagination', () => {
     const first = await html('/app/sessions', owner);
     expect(first).toContain('session-059');
     expect(first).not.toContain('session-000');
-    expect(first).toContain('older sessions are not shown');
+    expect(first).toContain('older conversations are not shown');
     expect(first).toContain('/app/sessions?page=2');
 
     const third = await html('/app/sessions?page=3', owner);

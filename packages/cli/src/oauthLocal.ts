@@ -1,10 +1,13 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
-import { constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, unlinkSync } from 'node:fs';
+import { constants, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { atomicWriteJson, acquireFileLock, normalizeProfileId } from './adapters.js';
+import { windowsSystemExecutable } from './windowsCommands.js';
+import { remainingHookTimeMs } from './hookRuntime.js';
+import { clientHeaders } from './version.js';
 
 /**
  * `stma connect` stores the same bearer the MCP client was given, so the
@@ -19,11 +22,14 @@ type SavedOAuth = {
   accessToken: string;
   refreshToken: string;
   expiresAt: number;
+  revocation?: LocalRevocationScope & { credentialDigest: string };
 };
+
+export interface LocalRevocationScope { server: string; checkout: string; nativeConfig: string; profile: string; alias: string }
 
 const identifier = (value: string) => normalizeProfileId(value);
 const baseDirectory = (home: string) => path.join(home, '.stma', 'oauth');
-const credentialPath = (id: string, home: string) => path.join(baseDirectory(home), `${identifier(id)}.json`);
+export const credentialPath = (id: string, home = os.homedir()) => path.join(baseDirectory(home), `${identifier(id)}.json`);
 
 // Windows does not expose a trustworthy POSIX mode/uid check through Node's
 // stat API. DPAPI binds the stored credential to this Windows user instead.
@@ -38,17 +44,39 @@ const credentialPath = (id: string, home: string) => path.join(baseDirectory(hom
 // with Bypass to unprotect a secret — before it had revoked anything.
 // Two lines on stdin, both base64 so neither can contain a newline: the entropy
 // (the credential id) and the data. Base64 out, so console encoding cannot touch it.
+// Explicit entries are removed by account, never rule by rule: windowsAcl.ts says
+// which entry RemoveAccessRule throws on and where it comes from.
 const dpapiScript = (operation: 'Protect' | 'Unprotect') => `$ErrorActionPreference = 'Stop'
 [void][Reflection.Assembly]::LoadWithPartialName('System.Security')
+# Tighten only STMA-owned credential directories, in the same process as DPAPI.
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$allowed = @($me.Value, 'S-1-5-18', 'S-1-5-32-544', 'S-1-3-0', 'S-1-3-4')
+foreach ($directory in @($env:STMA_CREDENTIAL_PARENT, $env:STMA_CREDENTIAL_DIRECTORY)) {
+  $info = [IO.DirectoryInfo]::new($directory)
+  if (-not $info.Exists -or (($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw 'Unsafe credential directory' }
+  $security = $info.GetAccessControl()
+  if ($allowed -notcontains $security.GetOwner([Security.Principal.SecurityIdentifier]).Value) { throw 'Foreign credential directory owner' }
+  $security.SetAccessRuleProtection($true, $false)
+  foreach ($rule in @($security.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { $security.PurgeAccessRules($rule.IdentityReference) }
+  foreach ($sid in @($me, [Security.Principal.SecurityIdentifier]'S-1-5-18', [Security.Principal.SecurityIdentifier]'S-1-5-32-544')) {
+    $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, [Security.AccessControl.FileSystemRights]::FullControl, ([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit), [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow))
+  }
+  $info.SetAccessControl($security)
+}
+
 $entropy = [Convert]::FromBase64String([Console]::In.ReadLine())
 $data = [Convert]::FromBase64String([Console]::In.ReadLine())
 [Console]::Out.Write([Convert]::ToBase64String([Security.Cryptography.ProtectedData]::${operation}($data, $entropy, [Security.Cryptography.DataProtectionScope]::CurrentUser)))`;
 
-function windowsUserData(operation: 'Protect' | 'Unprotect', id: string, data: Buffer): Buffer {
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', dpapiScript(operation)], {
+function windowsUserData(operation: 'Protect' | 'Unprotect', id: string, data: Buffer, home: string): Buffer {
+  const executable = windowsSystemExecutable('powershell.exe');
+  const result = spawnSync(executable, ['-NoProfile', '-NonInteractive', '-Command', dpapiScript(operation)], {
+    cwd: path.win32.dirname(executable),
+    env: { ...process.env, STMA_CREDENTIAL_PARENT: path.join(home, '.stma'), STMA_CREDENTIAL_DIRECTORY: baseDirectory(home) },
     input: `${Buffer.from(id, 'utf8').toString('base64')}\n${data.toString('base64')}\n`,
-    encoding: 'utf8', windowsHide: true, timeout: 10_000, maxBuffer: 65_536,
+    encoding: 'utf8', windowsHide: true, timeout: remainingHookTimeMs(10_000), killSignal: 'SIGKILL', maxBuffer: 65_536,
   });
+  remainingHookTimeMs(1);
   if (result.error || result.status !== 0 || !result.stdout) {
     // PowerShell diagnostics may include input data; never include them here.
     throw new Error('Windows user-scope credential protection failed. No credential was exposed.');
@@ -61,7 +89,7 @@ function privateDirectory(home: string): void {
     mkdirSync(directory, { mode: 0o700, recursive: true });
     const stat = lstatSync(directory);
     if (process.platform === 'win32') {
-      if (!stat.isDirectory()) throw new Error(`OAuth credential directory is not a regular directory: ${directory}`);
+      if (!stat.isDirectory() || stat.isSymbolicLink()) throw new Error(`OAuth credential directory is not a regular directory: ${directory}`);
       continue;
     }
     // Existing CLI installations may have created ~/.stma as 0755. The
@@ -80,8 +108,8 @@ function readCredential(id: string, home: string): SavedOAuth {
   const fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || (process.platform !== 'win32' &&
-      (stat.uid !== process.getuid?.() || (stat.mode & 0o077) || stat.nlink !== 1)) || stat.size > 8192) {
+    if (!stat.isFile() || stat.nlink !== 1 || (process.platform !== 'win32' &&
+      (stat.uid !== process.getuid?.() || (stat.mode & 0o077))) || stat.size > 8192) {
       throw new Error('OAuth credential file must be a small, private regular file.');
     }
     const stored = JSON.parse(readFileSync(fd, 'utf8')) as SavedOAuth | { format: string; protected: string };
@@ -90,7 +118,7 @@ function readCredential(id: string, home: string): SavedOAuth {
         typeof stored.protected !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(stored.protected)) {
         throw new Error('OAuth credential file is not protected for this Windows user.');
       }
-      return JSON.parse(windowsUserData('Unprotect', identifier(id), Buffer.from(stored.protected, 'base64')).toString('utf8')) as SavedOAuth;
+      return JSON.parse(windowsUserData('Unprotect', identifier(id), Buffer.from(stored.protected, 'base64'), home).toString('utf8')) as SavedOAuth;
     })() : stored as SavedOAuth;
     if (data?.clientId === STATIC_CLIENT && /^stma_[a-f0-9]{40}$/.test(data.accessToken) && data.refreshToken === '') return data;
     if (!data || !/^stma_client_[a-f0-9]{48}$/.test(data.clientId) ||
@@ -103,12 +131,15 @@ function readCredential(id: string, home: string): SavedOAuth {
   }
 }
 
-export function saveCredential(id: string, home: string, data: SavedOAuth): void {
+function encodeCredential(id: string, home: string, data: SavedOAuth): unknown {
   privateDirectory(home);
-  const stored = process.platform === 'win32'
-    ? { format: 'dpapi-current-user-v1', protected: windowsUserData('Protect', identifier(id), Buffer.from(JSON.stringify(data), 'utf8')).toString('base64') }
+  return process.platform === 'win32'
+    ? { format: 'dpapi-current-user-v1', protected: windowsUserData('Protect', identifier(id), Buffer.from(JSON.stringify(data), 'utf8'), home).toString('base64') }
     : data;
-  atomicWriteJson(credentialPath(id, home), stored);
+}
+
+export function saveCredential(id: string, home: string, data: SavedOAuth): void {
+  atomicWriteJson(credentialPath(id, home), encodeCredential(id, home, data));
 }
 
 function serverUrl(raw: string): string {
@@ -121,7 +152,7 @@ function serverUrl(raw: string): string {
 }
 
 async function jsonRequest(url: string, init: RequestInit): Promise<any> {
-  const response = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(10_000) });
+  const response = await fetch(url, { ...init, redirect: 'error', signal: AbortSignal.timeout(remainingHookTimeMs(10_000)) });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(`STMA OAuth request failed (HTTP ${response.status}).`);
   return body;
@@ -237,7 +268,7 @@ export async function localOAuthConnection(id: string, expectedServer?: string, 
   if (current.clientId === STATIC_CLIENT) return { server, token: current.accessToken };
   if (current.expiresAt > Date.now() + 60_000) return { server, token: current.accessToken };
   const lock = credentialPath(id, home) + '.lock';
-  const release = acquireFileLock(lock, 10_000);
+  const release = acquireFileLock(lock, remainingHookTimeMs(10_000));
   if (!release) throw new Error('OAuth refresh is already in progress.');
   try {
     const latest = readCredential(id, home);
@@ -258,9 +289,15 @@ export async function localOAuthConnection(id: string, expectedServer?: string, 
 }
 
 /** The bearer `stma connect` redeemed, kept private for this checkout's hooks. */
-export function saveTerminalCredential(id: string, server: string, token: string, home = os.homedir()): void {
-  saveCredential(id, home, { server: serverUrl(server), clientId: STATIC_CLIENT, accessToken: token,
+export function encodeTerminalCredential(id: string, server: string, token: string, home = os.homedir()): unknown {
+  return encodeCredential(id, home, { server: serverUrl(server), clientId: STATIC_CLIENT, accessToken: token,
     refreshToken: '', expiresAt: Number.MAX_SAFE_INTEGER });
+}
+
+export function readTerminalCredential(id: string, expectedServer: string, home = os.homedir()): string {
+  const current = readCredential(id, home);
+  if (current.clientId !== STATIC_CLIENT || serverUrl(current.server) !== expectedServer) throw new Error('Terminal credential does not match.');
+  return current.accessToken;
 }
 
 /**
@@ -273,16 +310,17 @@ export async function revokeTerminalCredential(
   id: string,
   home = os.homedir(),
   reason: 'setup_failed' | 'disconnected' = 'disconnected',
+  forget = true,
 ): Promise<boolean> {
   const current = readCredential(id, home);
   try {
     const response = await fetch(`${serverUrl(current.server)}/api/agent-enrollments/self-revoke`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5_000),
-      headers: { authorization: `Bearer ${current.accessToken}`, 'content-type': 'application/json' },
+      headers: { ...clientHeaders(), authorization: `Bearer ${current.accessToken}`, 'content-type': 'application/json' },
       body: JSON.stringify({ reason }),
     });
-    if (!response.ok && response.status !== 401) return false;
-    unlinkSync(credentialPath(id, home));
+    if (!response.ok) return false;
+    if (forget) forgetLocalCredential(id, home);
     return true;
   } catch { return false; }
 }
@@ -297,16 +335,46 @@ export const isTerminalCredential = (id: string, home = os.homedir()): boolean =
  * OAuth revocation endpoint, which logs a neutral `token_revoked` either way,
  * so unlike the terminal path it never needed a reason to stop misreporting.
  */
-export async function revokeLocalAdapterCredential(id: string, home = os.homedir()): Promise<boolean> {
+export async function revokeLocalAdapterCredential(id: string, home = os.homedir(), forget = true): Promise<boolean> {
   const current = readCredential(id, home);
   try {
     const response = await fetch(`${serverUrl(current.server)}/oauth/revoke`, {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(5_000),
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      headers: { ...clientHeaders(), 'content-type': 'application/x-www-form-urlencoded' },
       body: new URLSearchParams({ token: current.refreshToken, client_id: current.clientId }),
     });
     if (!response.ok) return false;
-    unlinkSync(credentialPath(id, home));
+    if (forget) forgetLocalCredential(id, home);
     return true;
   } catch { return false; }
+}
+
+/** Called only after remote revocation and owned local teardown have completed. */
+export function forgetLocalCredential(id: string, home = os.homedir()): void {
+  try { unlinkSync(credentialPath(id, home)); } catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  for (const directory of [baseDirectory(home), path.join(home, '.stma')]) {
+    try { rmdirSync(directory); } catch { /* Empty directory cleanup must not orphan a completed credential deletion. */ }
+  }
+}
+
+
+/** Receipt lives outside the checkout and is covered by the credential's OS protection. */
+export function localCredentialForDisconnect(id: string, scope: LocalRevocationScope, home = os.homedir()): {
+  terminal: boolean; bearer?: string; digest: string; revocationConfirmed: boolean;
+} {
+  const current = readCredential(id, home);
+  if (serverUrl(current.server) !== serverUrl(scope.server)) throw new Error('Disconnect credential origin differs from its profile.');
+  const digest = createHash('sha256').update(current.accessToken).digest('hex');
+  const receipt = current.revocation;
+  const revocationConfirmed = !!receipt && receipt.credentialDigest === digest &&
+    (Object.keys(scope) as Array<keyof LocalRevocationScope>).every((key) => receipt[key] === scope[key]);
+  return { terminal: current.clientId === STATIC_CLIENT, ...(current.clientId === STATIC_CLIENT ? { bearer: current.accessToken } : {}), digest, revocationConfirmed };
+}
+
+/** Persist only after a successful revoke response, before deleting any retry state. */
+export function recordLocalCredentialRevocation(id: string, scope: LocalRevocationScope, expectedDigest: string, home = os.homedir()): void {
+  const current = readCredential(id, home);
+  const digest = createHash('sha256').update(current.accessToken).digest('hex');
+  if (serverUrl(current.server) !== serverUrl(scope.server) || digest !== expectedDigest) throw new Error('The disconnect credential changed; remote revocation could not be recorded for it.');
+  saveCredential(id, home, { ...current, revocation: { ...scope, credentialDigest: digest } });
 }

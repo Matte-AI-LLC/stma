@@ -3,6 +3,7 @@ import { spawn, execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { and, desc, eq, gt } from 'drizzle-orm';
 import { loadEnv } from '../src/env';
@@ -303,8 +304,92 @@ it('verifies a resume that comes after the first commit by where the receiving r
   expect(resumed.error, JSON.stringify(resumed.data)).toBe(false);
   expect(resumed.data.handoff.state).toBe('in_progress');
   expect(resumed.data.verification).toMatchObject({ verified: true, commitSha: handedOver, basis: 'receiving_run_start' });
-  expect((await tool(clients[1]!, 'update_handoff', { session_id: session, action: 'complete' })).error).toBe(false);
+  // That resume proved where the work began. Marked as needing attention after it,
+  // the way back is another resume, and the commit is not compared again: the
+  // receiver's commits since are the work, so the reply asks only for what a resume
+  // still checks, the Knowledge link's live run.
+  const stopped = await tool(clients[1]!, 'update_handoff', { session_id: session, action: 'needs_attention' });
+  expect(stopped.error, JSON.stringify(stopped.data)).toBe(false);
+  expect(stopped.data.next.call).toEqual({ tool: 'update_handoff', arguments: { session_id: session, action: 'resume' } });
+  expect(stopped.data.next.alsoSend).toEqual(['run_id of your live run in this project; it needs a start checkpoint']);
+  // Found 2026-12-11: the client session ends, so its run finishes, and the next
+  // session's run begins on a commit of the receiver's own. Compared with the
+  // handed-over commit again, every resume was refused, and complete is refused
+  // from needs_attention, so only the sender could free the handoff, by cancelling it.
   expect((await tool(clients[1]!, 'finish_run', { run_id: receiving.data.runId })).error).toBe(false);
+  const committed = 'b'.repeat(40);
+  const nextSession = await begin('late-resume-next-session', committed);
+  expect(nextSession.error, JSON.stringify(nextSession.data)).toBe(false);
+  const back = await tool(clients[1]!, 'update_handoff', {
+    session_id: session,
+    action: 'resume',
+    repository_identity: REPO,
+    commit_sha: committed,
+    worktree_clean: true,
+    run_id: nextSession.data.runId,
+  });
+  expect(back.error, JSON.stringify(back.data)).toBe(false);
+  expect(back.data.handoff.state).toBe('in_progress');
+  expect(back.data.verification).toMatchObject({ verified: true, commitSha: handedOver, basis: 'earlier_resume' });
+  // The work began when it was first resumed, and the record keeps that time.
+  expect(back.data.handoff.resumedAt).toBe(resumed.data.handoff.resumedAt);
+  // A repeat while it is in progress is answered too, with nothing to report.
+  const repeat = await tool(clients[1]!, 'update_handoff', { session_id: session, action: 'resume', run_id: nextSession.data.runId });
+  expect(repeat.error, JSON.stringify(repeat.data)).toBe(false);
+  expect(repeat.data.handoff.state).toBe('in_progress');
+  expect((await tool(clients[1]!, 'update_handoff', { session_id: session, action: 'complete' })).error).toBe(false);
+  expect((await tool(clients[1]!, 'finish_run', { run_id: nextSession.data.runId })).error).toBe(false);
+});
+
+it('still compares the checkout on the way back from needs_attention when the work was never resumed', async () => {
+  // Only the resume that begins the work proves where it began. Marked as needing
+  // attention straight after the accept, nothing has been proved yet, so the way
+  // back is checked like any first resume and the reply asks for the three fields.
+  const handedOver = '7'.repeat(40);
+  const source = await start(clients[0]!, 'unresumed-source');
+  const offered = await tool(clients[0]!, 'handoff_work', {
+    request_id: randomUUID(),
+    run_id: source.run.id,
+    branch: 'main',
+    summary: 'The receiver picks this up after a question is answered.',
+    next_steps: ['Wait for the answer', 'Finish the change'],
+    reason: 'end_of_day',
+    checkpoint: { request_id: randomUUID(), kind: 'tested', repository_identity: REPO, commit_sha: handedOver, worktree_clean: true, tests: [{ name: 'fixture baseline', state: 'passed' }] },
+  });
+  expect(offered.error, JSON.stringify(offered.data)).toBe(false);
+  const session = offered.data.sessionId as string;
+  const begin = (task: string, commit: string) => tool(clients[1]!, 'start_run', {
+    request_id: randomUUID(), team: 'topology-lab', project: 'parcel-topology', repository_identity: REPO, task,
+    checkpoint: { request_id: randomUUID(), kind: 'start', repository_identity: REPO, commit_sha: commit, worktree_clean: true, tests: [] },
+  });
+  const elsewhere = await begin('unresumed-elsewhere', 'e'.repeat(40));
+  const there = await begin('unresumed-receiver', handedOver);
+  expect((await tool(clients[1]!, 'update_handoff', { session_id: session, action: 'accept' })).error).toBe(false);
+  const stopped = await tool(clients[1]!, 'update_handoff', { session_id: session, action: 'needs_attention' });
+  expect(stopped.error, JSON.stringify(stopped.data)).toBe(false);
+  expect(stopped.data.next.alsoSend.join(' ')).toContain('resume verifies it');
+  const refused = await tool(clients[1]!, 'update_handoff', {
+    session_id: session,
+    action: 'resume',
+    repository_identity: REPO,
+    commit_sha: 'a'.repeat(40),
+    worktree_clean: true,
+    run_id: elsewhere.data.runId,
+  });
+  expect(refused.error).toBe(true);
+  expect(refused.data).toContain('Resume commit mismatch');
+  const resumed = await tool(clients[1]!, 'update_handoff', {
+    session_id: session,
+    action: 'resume',
+    repository_identity: REPO,
+    commit_sha: handedOver,
+    worktree_clean: true,
+    run_id: there.data.runId,
+  });
+  expect(resumed.error, JSON.stringify(resumed.data)).toBe(false);
+  expect(resumed.data.verification).toMatchObject({ verified: true, commitSha: handedOver, basis: 'observed_checkout' });
+  expect((await tool(clients[1]!, 'update_handoff', { session_id: session, action: 'complete' })).error).toBe(false);
+  for (const run of [elsewhere, there]) expect((await tool(clients[1]!, 'finish_run', { run_id: run.data.runId })).error).toBe(false);
 });
 
 it('allows only one of three agents to accept an open handoff, across independent connections', async () => {
@@ -408,13 +493,16 @@ it('executes the shipped native runtime in two isolated checkouts, blocks a real
     expect(script).toBe(artifact.source);
     const downloaded = path.join(root, 'downloaded.mjs');
     writeFileSync(downloaded, script);
-    const run = (index: number, args: string[], payload?: unknown, offline = false) => new Promise<{ stdout: string; stderr: string; code: number | null }>((resolve, reject) => {
+    const run = (index: number, args: string[], payload?: unknown, offline: boolean | { server: string; timeoutMs: number } = false) => new Promise<{ stdout: string; stderr: string; code: number | null; killed: boolean }>((resolve, reject) => {
       const child = spawn(process.execPath, [downloaded, ...args], {
-        cwd: dirs[index], env: { ...process.env, STMA_URL: offline ? 'http://127.0.0.1:1' : a.url, STMA_TOKEN: clients[index]!.token }, stdio: ['pipe', 'pipe', 'pipe'],
+        cwd: dirs[index], env: { ...process.env, STMA_URL: typeof offline === 'object' ? offline.server : offline ? 'http://127.0.0.1:1' : a.url, STMA_TOKEN: clients[index]!.token }, stdio: ['pipe', 'pipe', 'pipe'],
       });
       let stdout = ''; let stderr = '';
+      let killed = false;
+      const timer = typeof offline === 'object' ? setTimeout(() => { killed = true; child.kill('SIGKILL'); }, offline.timeoutMs) : undefined;
       child.stdout.on('data', (chunk) => { stdout += chunk; }); child.stderr.on('data', (chunk) => { stderr += chunk; });
-      child.once('error', reject); child.once('close', (code) => resolve({ stdout, stderr, code }));
+      child.once('error', (error) => { clearTimeout(timer); reject(error); });
+      child.once('close', (code) => { clearTimeout(timer); resolve({ stdout, stderr, code, killed }); });
       child.stdin.end(JSON.stringify(payload ?? {}));
     });
     // A lead's assignment is already waiting when the first sentence is typed in
@@ -505,11 +593,23 @@ it('executes the shipped native runtime in two isolated checkouts, blocks a real
     writeFileSync(path.join(dirs[1]!, 'native.js'), '// untouched\n');
     const offline = await run(0, ['adapter', 'hook', '--event', 'guard', '--profile', 'native'], payload(0), true);
     expect(JSON.parse(offline.stdout).hookSpecificOutput.permissionDecision).toBe('deny');
+    execFileSync('git', ['remote', 'remove', 'origin'], { cwd: dirs[0], stdio: 'pipe' });
+    try {
+      const missingOrigin = await run(0, ['adapter', 'hook', '--event', 'guard', '--profile', 'native'], payload(0));
+      const decision = JSON.parse(missingOrigin.stdout).hookSpecificOutput;
+      expect(decision.permissionDecision).toBe('deny');
+      expect(decision.permissionDecisionReason).toContain('repository_identity_missing');
+      expect(decision.permissionDecisionReason).toContain('actual repository remote');
+      expect(decision.permissionDecisionReason).not.toContain('coordination_unavailable');
+    } finally {
+      execFileSync('git', ['remote', 'add', 'origin', 'https://' + REPO + '.git'], { cwd: dirs[0], stdio: 'pipe' });
+    }
     // A rule a machine can check. The path is this run's own ground, so the
     // server allows it; the shipped runtime then reads the text the edit would
     // add, stops it, and reports the rule and the path — never the text.
     const fontRule = 'content: "Comic Sans" in *.js — not in the design system';
-    const teamPolicy = await publishPolicy(a.db, userId, { team: 'topology-lab', document: policyDocumentSchema.parse({ permissions: { deny: [fontRule] } }) });
+    const forceRule = 'command: "git push --force" # rewrites history others have pulled';
+    const teamPolicy = await publishPolicy(a.db, userId, { team: 'topology-lab', document: policyDocumentSchema.parse({ permissions: { deny: [fontRule, forceRule] } }) });
     expect('error' in teamPolicy).toBe(false);
     const forbidden = await run(0, ['adapter', 'hook', '--event', 'guard', '--profile', 'native'], { session_id: 'session-0', hook_event_name: 'PreToolUse', tool_name: 'Write', tool_input: { file_path: path.join(dirs[0]!, 'native.js'), content: "body { font-family: 'Comic Sans MS'; } /* SECRET-NOT-COLLECTED */" } });
     const contentDeny = JSON.parse(forbidden.stdout).hookSpecificOutput;
@@ -522,6 +622,26 @@ it('executes the shipped native runtime in two isolated checkouts, blocks a real
     expect(reported).toHaveLength(1);
     expect(reported[0]!.detail).toMatchObject({ rule: fontRule, path: 'native.js', outcome: 'blocked', installationId: clients[0]!.id });
     expect(JSON.stringify(reported[0]!.detail)).not.toContain('SECRET');
+    // The shell half. The guarded edit above carried the published `command:`
+    // lines back, so the hook checks a shell command against its own copy and
+    // asks the server nothing before deciding.
+    const shell = (command: string) => run(0, ['adapter', 'hook', '--event', 'guard', '--profile', 'native'], { session_id: 'session-0', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command } });
+    const forced = await shell('cd app && git push origin main --force # SECRET-NOT-COLLECTED');
+    const commandDeny = JSON.parse(forced.stdout).hookSpecificOutput;
+    expect(commandDeny.permissionDecision).toBe('deny');
+    expect(commandDeny.permissionDecisionReason).toContain(forceRule);
+    expect(forced.stdout).not.toContain('SECRET-NOT-COLLECTED');
+    const commandReports = (await a.db.select().from(agentEvents).where(eq(agentEvents.runId, guarded.currentRunId))).filter((row) => row.type === 'policy_violation' && (row.detail as { kind?: string }).kind === 'command');
+    expect(commandReports).toHaveLength(1);
+    expect(commandReports[0]!.detail).toMatchObject({ rule: forceRule, kind: 'command', outcome: 'blocked' });
+    expect(commandReports[0]!.detail).not.toHaveProperty('path');
+    expect(JSON.stringify(commandReports[0]!.detail)).not.toContain('SECRET');
+    // Another spelling of a safer command, and an ordinary one, go through.
+    expect((await shell('git push --force-with-lease origin feature')).stdout.trim()).toBe('');
+    expect((await shell('npm test')).stdout.trim()).toBe('');
+    // Offline costs nothing: the copy is local, so the rule still holds.
+    const offlineShell = await run(0, ['adapter', 'hook', '--event', 'guard', '--profile', 'native'], { session_id: 'session-0', hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_input: { command: 'git push --force' } }, true);
+    expect(JSON.parse(offlineShell.stdout).hookSpecificOutput.permissionDecision).toBe('deny');
     // The same file with compliant content still goes through.
     expect((await run(0, ['adapter', 'hook', '--event', 'guard', '--profile', 'native'], payload(0))).stdout.trim()).toBe('');
     // An upgraded CLI reaches a connected checkout by re-pinning, not by consenting again.
@@ -576,7 +696,50 @@ it('executes the shipped native runtime in two isolated checkouts, blocks a real
         // An untracked file too, which is where a generator's output usually is.
         writeFileSync(path.join(dirs[0]!, 'generated.js'), "/* Comic Sans, again */\n");
       }
-      await run(i, ['adapter', 'hook', '--event', 'finish', '--profile', 'native'], { session_id: `session-${i}`, hook_event_name: 'SessionEnd' });
+      if (i === 1) {
+        // Successful but slow advisory calls used to consume the whole client
+        // timeout before /finish. Exercise the shipped subprocess under the
+        // actual configured 3s parent cap; the reserve must close the run and
+        // leave this optional scan unobserved rather than inventing evidence.
+        writeFileSync(path.join(dirs[i]!, 'slow-advisory.js'), '/* Comic Sans */\n');
+        const proxy = createServer(async (request, response) => {
+          try {
+            if (request.url?.includes('/policies/effective') || request.url?.endsWith('/policy-violations')) {
+              await new Promise((resolve) => setTimeout(resolve, 1_000));
+            }
+            if (response.destroyed) return;
+            const chunks: Buffer[] = [];
+            for await (const chunk of request) chunks.push(Buffer.from(chunk));
+            const headers = new Headers();
+            for (const [key, value] of Object.entries(request.headers)) {
+              if (value !== undefined && key !== 'host') headers.set(key, Array.isArray(value) ? value.join(', ') : value);
+            }
+            const upstream = await fetch(a.url + request.url, {
+              method: request.method,
+              headers,
+              body: ['GET', 'HEAD'].includes(request.method ?? '') ? undefined : Buffer.concat(chunks),
+            });
+            response.writeHead(upstream.status, Object.fromEntries(upstream.headers));
+            response.end(Buffer.from(await upstream.arrayBuffer()));
+          } catch {
+            if (!response.destroyed) { response.writeHead(503); response.end(); }
+          }
+        });
+        await new Promise<void>((resolve) => proxy.listen(0, '127.0.0.1', resolve));
+        try {
+          const address = proxy.address() as { port: number };
+          const ended = await run(i, ['adapter', 'hook', '--event', 'finish', '--profile', 'native'],
+            { session_id: `session-${i}`, hook_event_name: 'SessionEnd' },
+            { server: `http://127.0.0.1:${address.port}`, timeoutMs: 3_000 });
+          expect(ended.killed, ended.stderr).toBe(false);
+          expect(ended.code, ended.stderr).toBe(0);
+        } finally {
+          proxy.closeAllConnections();
+          await new Promise<void>((resolve) => proxy.close(() => resolve()));
+        }
+      } else {
+        await run(i, ['adapter', 'hook', '--event', 'finish', '--profile', 'native'], { session_id: `session-${i}`, hook_event_name: 'SessionEnd' });
+      }
       expect((await a.db.select().from(agentRuns).where(eq(agentRuns.id, row.id)))[0]!.status).toBe('completed');
       if (i === 0) {
         const landed = (await a.db.select().from(agentEvents).where(eq(agentEvents.runId, row.id)))

@@ -49,6 +49,8 @@ export * from './agents';
 export * from './conflicts';
 export * from './policy';
 export * from './contentRules';
+export * from './commandRules';
+export * from './testRuns';
 export * from './readiness';
 export * from './fingerprint';
 export * from './delivery';

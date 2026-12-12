@@ -261,6 +261,9 @@ describe('the demo workspace', () => {
    * managed target or execution history, so listing succeeds empty while dispatch,
    * status and cancellation must say which prerequisite is missing. The demo does
    * not create a fake target or ask the reviewer to configure a local worker.
+   * The two access-changing tools answer once the reviewer has restricted a
+   * Knowledge record and allowed the Claude connection to manage access, both
+   * in the browser; before that they say so, and `get_access` needs nothing.
    */
   it('answers every tool from the reviewer\'s Claude, or says what is missing', async () => {
     const reviewer = await devLogin('demo-tools');
@@ -304,7 +307,9 @@ describe('the demo workspace', () => {
 
     await works('whoami');
     await works('list_teammates', { team: t });
-    await works('list_projects', { team: t });
+    const projectCatalog = await works('list_projects', { team: t });
+    const existingProject = projectCatalog.projects.find((p: any) => p.slug === 'parcel-desk');
+    await works('create_project', { team: t, name: existingProject.name, repository_identity: existingProject.repositoryIdentity });
     await works('get_snapshot_checklist');
     await works('get_snapshot', { team: t, device: 'macbook' });
     await works('compare_env', { team: t, device: 'macbook', their_device: 'desktop' });
@@ -312,7 +317,19 @@ describe('the demo workspace', () => {
     const inbox = await works('inbox', { team: t });
     await works('list_active_agents', { team: t });
     await works('get_policy', { team: t, project: 'parcel-desk' });
-    await works('get_workflow', { team: t, project: 'parcel-desk' });
+    // The reviewer owns this demo, so its Claude may add a project rule.
+    await works('publish_policy', { team: t, project: 'parcel-desk', add: { guidance: ['Review walkthrough: leave the demo data as it is.'] } });
+    const workflow = await works('get_workflow', { team: t, project: 'parcel-desk' });
+    // The demo's flow is the workspace's. Published back as it stands, it saves
+    // nothing, so the walkthrough leaves the demo data as it is.
+    const republished = await works('publish_workflow', {
+      team: t,
+      name: workflow.name,
+      provider: workflow.provider,
+      document: workflow.document,
+      expected_hash: workflow.hash,
+    });
+    expect(republished).toMatchObject({ published: false, version: workflow.version, hash: workflow.hash });
     await works('search_past_issues', { team: t, query: 'label printer' });
     await works('list_sessions', { team: t, status: 'resolved' });
     const pending = (inbox.pendingHandoffs ?? []) as Array<{ sessionId: string; title?: string; task?: string }>;
@@ -329,7 +346,7 @@ describe('the demo workspace', () => {
       context_id: context.contextId ?? context.context?.id,
       manifest_hash: context.manifestHash ?? context.context?.manifestHash,
     });
-    await works('propose_knowledge', {
+    const proposed = await works('propose_knowledge', {
       team: t,
       stable_key: 'notes/review-walkthrough',
       kind: 'reference',
@@ -337,6 +354,53 @@ describe('the demo workspace', () => {
       body: 'Proposed from Claude during a review; an owner publishes it or not.',
       audience: 'workspace_members',
     });
+    await works('publish_knowledge', {
+      team: t, item_id: proposed.draft.itemId, draft_version_id: proposed.draft.versionId,
+      expected_current_version_id: proposed.draft.expectedCurrentVersionId, expected_hash: proposed.draft.hash,
+    });
+
+    // Access. Reading it needs nothing; changing it needs two browser steps the
+    // setup instructions name, and before them the change tools say what is
+    // missing: restrict the walkthrough record under "Who can read" on the
+    // Knowledge page, and allow this Claude connection to manage access on
+    // Agent connections.
+    const own = await works('get_access');
+    expect(own.nodes.map((node: any) => node.ref.kind)).toContain('workspace');
+    const readIt = {
+      scope: { kind: 'workspace', id: t },
+      commands: [{ operation: 'grant_permission', subject: { kind: 'human', id: account!.id }, scope: { kind: 'area', id: proposed.draft.itemId }, action: 'knowledge.read' }],
+    };
+    await refuses('preview_access_change', readIt, /Agent connections page/);
+    await refuses('apply_access_change', { plan_token: 'not-a-plan', request_id: randomUUID() }, /not a plan this server issued/);
+    const restricted = await form(reviewer, `/app/teams/${t}/knowledge/${proposed.draft.itemId}/access`, { op: 'restrict' });
+    expect(where(restricted)).toContain('notice=Restricted');
+    const [app] = await srv.db
+      .select({ tokenId: agentInstallations.tokenId })
+      .from(agentInstallations)
+      .where(and(eq(agentInstallations.userId, account!.id), eq(agentInstallations.clientType, 'claude-app')));
+    const allowedToManage = await form(reviewer, `/app/tokens/${app!.tokenId}/manage-access`, { on: '1', back_team: t });
+    expect(where(allowedToManage)).toContain('ok=');
+    const readers = await works('get_access', { view: 'managed', scope: { kind: 'workspace', id: t }, query: 'Review walkthrough' });
+    expect(readers.nodes).toEqual([{ ref: { kind: 'area', id: proposed.draft.itemId }, label: 'Review walkthrough', available_actions: ['knowledge.read'] }]);
+    const plan = await works('preview_access_change', readIt);
+    expect(plan.changes[0]).toMatchObject({ before: { allowed: true, origins: ['role'] }, after: { allowed: true, origins: ['direct', 'role'] } });
+    await works('apply_access_change', { plan_token: plan.plan_token, request_id: randomUUID() });
+
+    await works('share_project_note', {
+      team: t,
+      project: 'parcel-desk',
+      title: 'Review walkthrough notes',
+      body: 'Tried the tools from Claude during a review.',
+      decisions: ['Notes stay in the project they were written for.'],
+      links: [{ url: 'https://stma.ai/docs#notes', label: 'Project notes' }],
+    });
+    const notes = await works('list_project_notes', { team: t, project: 'parcel-desk' });
+    expect(notes.notes?.[0]?.title).toBe('Review walkthrough notes');
+    // The demo's three agents are the reviewer's own, so the newest run on
+    // another machine is one of theirs, and nothing here is carried as code.
+    const continuation = await works('get_continuation', { team: t, project: 'parcel-desk' });
+    expect(continuation.lastWork?.agent).toBeTruthy();
+    expect(continuation.notCarried.length).toBeGreaterThan(0);
 
     const snapshot = { os: { platform: 'darwin', arch: 'arm64' }, runtimes: { node: '22.4.0' }, envVarNames: ['DATABASE_URL'] };
     await works('push_snapshot', { team: t, device: 'review-laptop', repo: 'parcel-desk', snapshot });

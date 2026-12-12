@@ -108,6 +108,53 @@ export const clientJs = `(function () {
     if (f) f.submit();
   });
 
+  // Without script the disclosure offers the remaining rows. With script only
+  // the rows the person adds enter the form and its keyboard navigation.
+  document.querySelectorAll('details[data-more-criteria]').forEach(function (more) {
+    var summary = more.querySelector('summary');
+    var add = document.createElement('button');
+    add.type = 'button';
+    add.className = summary.className;
+    add.textContent = summary.textContent;
+    more.replaceWith(add);
+    add.addEventListener('click', function () {
+      var row = more.querySelector('fieldset');
+      add.before(row);
+      row.querySelector('textarea').focus();
+      if (!more.querySelector('fieldset')) add.remove();
+    });
+  });
+
+  // The project picker (ui/AudiencePicker.tsx): Global and the projects exclude
+  // each other, and the button says what is ticked, in the words pickerLabel
+  // uses on the server. With no script the boxes post as they are and Global
+  // wins there, so nothing here is needed for the form to work.
+  function pickLabel(pick) {
+    var all = pick.querySelector('[data-pick-all]');
+    if (all && all.checked) return pick.getAttribute('data-global') || 'Global';
+    var names = [];
+    pick.querySelectorAll('[data-pick-one]').forEach(function (one) {
+      if (one.checked) names.push(one.getAttribute('data-name') || one.value);
+    });
+    if (names.length === 0) return pick.getAttribute('data-none') || '';
+    if (names.length <= 2) return names.join(', ');
+    return names.slice(0, 2).join(', ') + ' and ' + (names.length - 2) + ' more';
+  }
+  document.addEventListener('change', function (e) {
+    var box = e.target;
+    var pick = box.closest && box.closest('details[data-pick]');
+    if (!pick) return;
+    if (box.checked && box.hasAttribute('data-pick-all')) {
+      pick.querySelectorAll('[data-pick-one]').forEach(function (one) { one.checked = false; });
+    }
+    if (box.checked && box.hasAttribute('data-pick-one')) {
+      var all = pick.querySelector('[data-pick-all]');
+      if (all) all.checked = false;
+    }
+    var label = pick.querySelector('[data-pick-label]');
+    if (label) label.textContent = pickLabel(pick);
+  });
+
   // Every notice can be put away, and the control is added here rather than in
   // the markup for the reason the scope pickers are <details>: dismissing is a
   // script-only act, so without script there is nothing the button could do and
@@ -138,25 +185,48 @@ export const clientJs = `(function () {
     band.appendChild(x);
   });
 
-  // Scope pickers are <details>, so they work with no script. With one, a click
-  // anywhere else closes them, and opening one closes the other: a menu left
-  // hanging over the page reads as a page that is stuck. The rail's workspace
-  // switcher is one of them; as an <a> it has no open attribute to remove, so
-  // naming it here costs nothing when there is nowhere to switch to.
+  // The rail's workspace and project pickers and the person's menu are
+  // <details>, so they work with no script. With one, a click anywhere else
+  // closes them, and opening one closes the others: a menu left hanging over the
+  // page reads as a page that is stuck. A picker with nowhere to switch to is an
+  // <a> with no open attribute to remove, so naming it here costs nothing.
   document.addEventListener('click', function (e) {
-    var inside = e.target.closest && e.target.closest('.scope-pick, details.rail-ws');
-    document.querySelectorAll('.scope-pick[open], details.rail-ws[open]').forEach(function (menu) {
+    var inside = e.target.closest && e.target.closest('details.rail-ws, details.rail-me, details.pick');
+    document.querySelectorAll('details.rail-ws[open], details.rail-me[open], details.pick[open]').forEach(function (menu) {
       if (menu !== inside) menu.removeAttribute('open');
     });
   });
   document.addEventListener('keydown', function (e) {
     if (e.key !== 'Escape') return;
-    document.querySelectorAll('.scope-pick[open], details.rail-ws[open]').forEach(function (menu) {
+    document.querySelectorAll('details.rail-ws[open], details.rail-me[open], details.pick[open]').forEach(function (menu) {
       menu.removeAttribute('open');
     });
   });
 
+  // A pack button only works with script, so it is drawn hidden and shown
+  // here: a control that cannot do anything is worse than no control.
+  document.querySelectorAll('[data-append-lines]').forEach(function (button) {
+    button.hidden = false;
+  });
+
   document.addEventListener('click', function (e) {
+    var append = e.target.closest('[data-append-lines]');
+    if (append) {
+      e.preventDefault();
+      var area = document.getElementById(append.getAttribute('data-append-to'));
+      var lines;
+      try { lines = JSON.parse(append.getAttribute('data-append-lines')); } catch (err) { lines = []; }
+      if (area && Array.isArray(lines)) {
+        var present = area.value.split(/\\r?\\n/).map(function (line) { return line.trim(); });
+        var missing = lines.filter(function (line) { return present.indexOf(line) === -1; });
+        if (missing.length) {
+          var current = area.value.replace(/\\s+$/, '');
+          area.value = (current ? current + '\\n' : '') + missing.join('\\n');
+        }
+        append.textContent = missing.length ? 'Added' : 'Already in Denied';
+        area.focus();
+      }
+    }
     var detailsLink = e.target.closest('[data-open-details]');
     if (detailsLink) {
       var details = document.getElementById(detailsLink.getAttribute('data-open-details'));
@@ -326,6 +396,12 @@ export const clientJs = `(function () {
       });
       es.addEventListener('error', function () {
         // EventSource reconnects by itself; until it does, say so in the strip.
+        live = false;
+        paint();
+      });
+      es.addEventListener('unavailable', function () {
+        // Capacity refusal is polling fallback, not an immediate reconnect loop.
+        es.close();
         live = false;
         paint();
       });

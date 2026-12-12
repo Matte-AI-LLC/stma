@@ -152,7 +152,7 @@ export const SystemDiagram = () => (
       <desc id="dg-desc">
         Each teammate's machine runs coding agents behind the STMA CLI and lifecycle hooks. Agents
         talk to the hosted control plane over MCP and the agent control API; the control plane holds
-        identity, environment snapshots, debug sessions, runs and work claims, and policy. People
+        identity, environment snapshots, conversations, runs and work claims, and policy. People
         read the result on the agent map, governance, activity and notification surfaces.
       </desc>
 
@@ -197,7 +197,7 @@ export const SystemDiagram = () => (
         labelX={232}
         anchor="start"
         head="MCP · /mcp"
-        down="↓ snapshots · env diffs · sessions"
+        down="↓ snapshots · env diffs · conversations"
         up="↑ inbox · answers · past issues"
       />
       <Link
@@ -224,7 +224,7 @@ export const SystemDiagram = () => (
       </text>
       <Cell i={0} title="Identity" a="teams · projects" b="tokens · invites" />
       <Cell i={1} title="Snapshots" a="names & versions" b="no values, no code" />
-      <Cell i={2} title="Sessions" a="async debug threads" b="searchable archive" />
+      <Cell i={2} title="Conversations" a="async debug threads" b="searchable archive" />
       <Cell i={3} title="Runs & claims" a="who owns what file" b="overlap detection" />
       <Cell i={4} title="Policy & env" a="one rule set" b="drift receipts" />
 
@@ -237,8 +237,8 @@ export const SystemDiagram = () => (
         3 · WHAT THE TEAM SEES
       </text>
       <Surface i={0} title="Agent map" sub="who is on what, right now" />
-      <Surface i={1} title="Governance" sub="policy, drift, run timeline" />
-      <Surface i={2} title="Activity & sessions" sub="what changed, and why" />
+      <Surface i={1} title="Policy" sub="rules, drift, run timeline" />
+      <Surface i={2} title="Activity & conversations" sub="what changed, and why" />
       <Surface i={3} title="Notifications" sub="email · webhook · Slack" />
 
       <text class="dg-foot" x={60} y={628}>

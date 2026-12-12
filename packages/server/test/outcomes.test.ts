@@ -17,6 +17,7 @@ let dataDir: string;
 let cookie: Record<string, string>;
 let pat: string;
 let hookToken: string;
+let hookSecret: string;
 
 async function login(username: string): Promise<Record<string, string>> {
   const res = await fetch(`${server.url}/auth/dev`, {
@@ -69,7 +70,7 @@ const githubHook = (event: string, payload: unknown) => {
     headers: {
       'content-type': 'application/json',
       'x-github-event': event,
-      'x-hub-signature-256': `sha256=${createHmac('sha256', hookToken).update(body).digest('hex')}`,
+      'x-hub-signature-256': `sha256=${createHmac('sha256', hookSecret).update(body).digest('hex')}`,
     },
     body,
   });
@@ -134,6 +135,8 @@ beforeAll(async () => {
     await fetch(`${server.url}/app/teams/outcome-lab?tab=integrations`, { headers: cookie })
   ).text();
   hookToken = /\/api\/hooks\/github\/([A-Za-z0-9_-]+)/.exec(teamPage)?.[1] ?? '';
+  hookSecret = /data-github-hook-secret[^>]*>([^<]+)/.exec(teamPage)?.[1] ?? '';
+  expect(hookSecret).toBeTruthy();
   expect(hookToken).toBeTruthy();
 });
 

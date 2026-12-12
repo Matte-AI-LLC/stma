@@ -138,12 +138,12 @@ const ProductMock = () => (
         <span class="lx-rail-g">Workspace</span>
         <RailItem label="Agents" n="4" on />
         <RailItem label="Work" n="2" />
-        <RailItem label="Sessions" n="1" />
-        <RailItem label="Governance" />
+        <RailItem label="Conversations" n="1" />
+        <RailItem label="Policy" />
         <RailItem label="Activity" />
         <RailItem label="Knowledge" />
         <RailItem label="Environments" />
-        <RailItem label="Delivery" />
+        <RailItem label="Delivery flow" />
         <span class="lx-rail-g">Projects</span>
         <RailItem label="payments-api" />
         <RailItem label="web-checkout" />
@@ -240,14 +240,21 @@ const CAPTIONS: { title: string; body: string }[] = [
 
 /* ---- an agent's session, drawn the way the tools print it ---- */
 
-const Session = ({ who, meta, children }: { who: string; meta: string; children?: Child }) => (
+/** A card in the shape of a session, titled by what it shows: a console page is not an agent's session. */
+const Panel = ({ title, meta, children }: { title: string; meta: string; children?: Child }) => (
   <div class="lx-sess">
     <div class="lx-sess-bar">
-      <b>{who}'s session</b>
+      <b>{title}</b>
       <span>{meta}</span>
     </div>
     <div class="lx-sess-body">{children}</div>
   </div>
+);
+
+const Session = ({ who, meta, children }: { who: string; meta: string; children?: Child }) => (
+  <Panel title={`${who}'s session`} meta={meta}>
+    {children}
+  </Panel>
 );
 
 /** A tool call the agent made. */
@@ -604,15 +611,15 @@ export const Landing = ({ site, baseUrl }: { site: SiteInfo; baseUrl: string }) 
                   Mission control for your <em>team's coding agents.</em>
                 </h1>
                 <p class="lx-lede">
-                  One live map of every agent run on your team: whose agent, which ticket, which files. STMA warns two
-                  agents before they touch the same file and gives every session your team's rules.
+                  A shared harness for your coding agents. Set the acceptance criteria, hand work over at an exact Git
+                  commit, and see which checks ran on the delivered change.
                 </p>
                 <div class="lx-ctas">
                   <a class="btn btn-primary btn-lg btn-glow" href={primary.href}>
                     {primary.label}
                   </a>
-                  <a class="btn btn-lg" href="#coordinate">
-                    See a collision caught
+                  <a class="btn btn-lg" href="#change-hands">
+                    See a task change hands
                   </a>
                 </div>
                 <div class="lx-micro">
@@ -637,6 +644,104 @@ export const Landing = ({ site, baseUrl }: { site: SiteInfo; baseUrl: string }) 
                       <span class="d">{c.body}</span>
                     </div>
                   ))}
+                </div>
+              </div>
+            </section>
+
+            <section class="lx-sec lx-hands" id="change-hands">
+              <div class="container">
+                <div class="lx-split lx-end">
+                  <div>
+                    <span class="lx-ov">A task changes hands</span>
+                    <h2 class="lx-h2">One Parcel Desk fix, two agents, one decision.</h2>
+                  </div>
+                  <p class="lx-sub">
+                    A fix starts in Claude Code on a Mac and continues in Codex on a Windows desktop. The receiver resumes
+                    only from the commit it was handed, and the reviewer sees which checks ran on the delivered change.
+                    These are the replies each one gets.
+                  </p>
+                </div>
+                <div class="lx-flow" aria-hidden="true">
+                  <span class="lx-who">
+                    <i>AD</i>
+                    <b>ada · claude-code</b>
+                    <em>hands over</em>
+                  </span>
+                  <span class="lx-wire" />
+                  <span class="lx-file ok">
+                    <small>COMMIT · HANDED OVER</small>
+                    <code>4f4f8fc</code>
+                  </span>
+                  <span class="lx-wire" />
+                  <span class="lx-who">
+                    <i>JO</i>
+                    <b>jonas · codex</b>
+                    <em>resumes there</em>
+                  </span>
+                  <span class="lx-wire" />
+                  <span class="lx-who">
+                    <i>BO</i>
+                    <b>bob · reviewer</b>
+                    <em>decides</em>
+                  </span>
+                </div>
+                <div class="lx-pair">
+                  <Session who="ada" meta="PD-42 · mac · 17:02">
+                    <Call>handoff_work · to codex-win · checkpoint 4f4f8fc, clean, carrier retry passed</Call>
+                    <Reply tone="ok">
+                      Only codex-win on windows can accept this. Its prompt hook announces it on that agent's next prompt
+                      when the checkout is connected with stma connect or a paired adapter; its owner is notified.
+                    </Reply>
+                    <Say>
+                      PD-42 is with codex-win at 4f4f8fc, pushed. My uncommitted notes and this chat stay on the Mac.
+                    </Say>
+                  </Session>
+                  <Session who="jonas" meta="PD-42 · windows · 17:20">
+                    <Call>update_handoff · resume · observed 9c8d7e6, clean</Call>
+                    <Reply tone="stop">
+                      <span class="hl">Resume commit mismatch: expected 4f4f8fc, observed 9c8d7e6.</span> If you already
+                      committed on top of the handed-over commit, send run_id of the run that began there: its start
+                      checkpoint is accepted as the proof.
+                    </Reply>
+                    <Call>update_handoff · resume · run_id of the run that began at 4f4f8fc</Call>
+                    <Reply tone="ok">
+                      verification: verified · basis <span class="hl">receiving_run_start</span>
+                    </Reply>
+                    <Say>Resumed from the commit Ada handed over. Delivering 9c8d7e6 with submit_work.</Say>
+                  </Session>
+                </div>
+                <div class="lx-pair">
+                  <Panel title="bob · PD-42 on the Work page" meta="review">
+                    <Reply tone="note">
+                      GitHub observation of carrier-tests: the last passing result was on commit 773d9f2 (delivery 1).{' '}
+                      <span class="hl">No result is recorded for commit 9c8d7e6 (delivery 2).</span>
+                    </Reply>
+                    <Reply tone="ok">carrier-tests: Passes. About delivery 2 at commit 9c8d7e6.</Reply>
+                    <Say>Accepted delivery 2. The earlier pass on 773d9f2 never counted for it.</Say>
+                  </Panel>
+                  <div class="lx-hands-note">
+                    <p>
+                      Both agents here run STMA's hooks in their checkouts, Claude Code's and Codex's, so a refused file edit
+                      is stopped at the file tool and the Work page shows each agent's connection record and what its hooks
+                      last reported.
+                    </p>
+                    <p>
+                      An agent connected over MCP alone gets the same replies and warnings, and nothing stops its edits.
+                      Code moves through Git: uncommitted changes and the chat stay on the machine they were made on.
+                    </p>
+                    <a href="/docs#change-hands">Follow the whole task in the guide →</a>
+                  </div>
+                </div>
+                <div class="lx-ticks">
+                  <span>
+                    <i>✓</i>Resumed only from the handed-over commit, in a clean checkout
+                  </span>
+                  <span>
+                    <i>✓</i>A pass on an older commit is named, never counted
+                  </span>
+                  <span>
+                    <i>✓</i>A person makes the decision
+                  </span>
                 </div>
               </div>
             </section>
@@ -747,7 +852,7 @@ export const Landing = ({ site, baseUrl }: { site: SiteInfo; baseUrl: string }) 
                   <span>Live agent map</span>
                   <span>Knowledge</span>
                   <span>Delivery flows</span>
-                  <span>Debug sessions</span>
+                  <span>Conversations</span>
                   <span>Activity export</span>
                 </div>
               </div>

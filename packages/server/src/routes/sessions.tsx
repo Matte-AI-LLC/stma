@@ -1,3 +1,4 @@
+import { uuidParams } from '../lib/uuidParams';
 import { membershipUser } from '../lib/securityHooks';
 import { randomUUID } from 'node:crypto';
 import { THREAD_MESSAGE_KINDS, isThreadMessageKind, type ExecutionTargetDto } from '@bridge/shared';
@@ -27,6 +28,7 @@ import { redactSecrets } from '../lib/redact';
 import { track } from '../lib/track';
 import { markRead, sessionForMember, sessionStats, type SessionResolution } from '../lib/sessions';
 import { postWorkQuestion, readWorkQuestionThread } from '../domain/workQuestions';
+import { AgentAssist } from '../ui/AgentAssist';
 import { threadMessageHref, threadMessageId, WorkQuestionMessage, WorkQuestionThread } from '../ui/WorkQuestionThread';
 import type { AppEnv } from '../types';
 import { AppLayout } from '../ui/Layout';
@@ -35,6 +37,7 @@ import { HandoffFlow } from '../ui/HandoffFlow';
 import { workItemHref } from '../ui/WorkPages';
 import { transitionHandoff } from '../domain/collaboration';
 import { handoverFor } from '../domain/evidence';
+import { suggestedHandoffLinks } from '../domain/formOptions';
 import { dispatchExecution, reviewExecutionDispatch } from '../domain/execution';
 import { OPEN_HANDOFF_STATES } from '../domain/workAccess';
 import { humanPrincipal } from '../domain/workTypes';
@@ -298,7 +301,7 @@ const sessionsPage = async (c: Context<AppEnv>) => {
   }
 
   return c.html(
-    <AppLayout user={user} active="sessions" title="Sessions">
+    <AppLayout user={user} active="sessions" title="Conversations">
       {error ? (
         <div class="banner banner-error">
           <span class="ic">!</span>
@@ -318,14 +321,14 @@ const sessionsPage = async (c: Context<AppEnv>) => {
                 scopeTeam,
                 { label: 'People and agents', href: `/app/teams/${scopeTeam.slug}/agents` },
                 { label: person.username, href: personHome },
-                { label: 'Sessions' },
+                { label: 'Conversations' },
               )
-            : scopedTrail({ team: scopeTeam, project: scopeProject }, 'Sessions')
+            : scopedTrail({ team: scopeTeam, project: scopeProject }, 'Conversations')
         }
       />
       <div class="page-head">
         <div>
-          <h1 class="title">{person ? `Debug sessions — ${person.username}` : 'Debug sessions'}</h1>
+          <h1 class="title">{person ? `Conversations · ${person.username}` : 'Conversations'}</h1>
           <p class="sub">
             {person ? (
               <>
@@ -341,7 +344,7 @@ const sessionsPage = async (c: Context<AppEnv>) => {
         </div>
         {mine.length > 0 ? (
           <button class="btn btn-primary" type="button" data-open-dialog="#new-session">
-            New session
+            New conversation
           </button>
         ) : null}
       </div>
@@ -378,7 +381,7 @@ const sessionsPage = async (c: Context<AppEnv>) => {
           <div class="empty">
             <h2>Join a team first</h2>
             <p>
-              Debug sessions live inside a team. <a href="/app">Create or join a team</a>, then come
+              Conversations live inside a team. <a href="/app">Create or join a team</a>, then come
               back here.
             </p>
           </div>
@@ -431,20 +434,20 @@ const sessionsPage = async (c: Context<AppEnv>) => {
                         ? 'No archived match'
                         : `Nothing of ${person.username}'s is resolved here`
                     : status === 'open'
-                      ? 'No open sessions'
+                      ? 'No open conversations'
                       : q
                         ? 'No archived match'
                         : 'Nothing resolved yet'}
                 </h2>
                 <p>
                   {person
-                    ? // Pointing them at "open a session" would be advice for
+                    ? // Pointing them at "open a conversation" would be advice for
                       // somebody else's page; what is missing here is rows, and
                       // the two places the rest of their work is are named.
                       'A thread counts here once they open it or write in it. Work assigned to or by them is on Dispatched, and everything they did is on their own page.'
                     : status === 'open'
-                      ? 'When something "works on my machine", open a session here — or let your agent do it with the open_session tool.'
-                      : 'Resolved sessions keep their root cause and fix, searchable for the next time.'}
+                      ? 'When something "works on my machine", open a conversation here, or let your agent do it with the open_session tool.'
+                      : 'Resolved conversations keep their root cause and fix, searchable for the next time.'}
                 </p>
               </div>
             </div>
@@ -514,7 +517,7 @@ const sessionsPage = async (c: Context<AppEnv>) => {
                   query={filters}
                   window={win}
                   page={paged}
-                  noun="sessions"
+                  noun="conversations"
                 />
               </div>
             </div>
@@ -525,10 +528,17 @@ const sessionsPage = async (c: Context<AppEnv>) => {
             class="formdlg"
             data-auto-open={c.req.query('new') === '1' ? 't' : undefined}
           >
-            <h3>New debug session</h3>
+            <h3>New conversation</h3>
             <p class="dlgsub">
               Describe the problem — teammates' agents will see it in their inbox.
             </p>
+            <AgentAssist
+              inline
+              lead="The coding agent that hit the problem can open this itself, with the error output it already has."
+              prompt="Open an STMA conversation about the error we just hit with open_session: the error output, the steps that reproduce it and what we already ruled out. Never include a secret value."
+              tools={['open_session']}
+              who="Any member's connection can open one in its workspace; teammates' agents see it in their inbox."
+            />
             <form method="post" action="/app/sessions">
               {mine.length > 1 ? (
                 <div class="field">
@@ -571,7 +581,7 @@ const sessionsPage = async (c: Context<AppEnv>) => {
                   ))}
                 </select>
                 <span class="help">
-                  Choose an existing project. Creating one from a typo would split its sessions,
+                  Choose an existing project. Creating one from a typo would split its conversations,
                   activity and conflict history.
                 </span>
               </div>
@@ -589,7 +599,7 @@ const sessionsPage = async (c: Context<AppEnv>) => {
                   Cancel
                 </button>
                 <button class="btn btn-primary" type="submit">
-                  Open session
+                  Open conversation
                 </button>
               </div>
             </form>
@@ -612,7 +622,7 @@ sessionsRoutes.post('/app/sessions', async (c) => {
   const title = typeof body.title === 'string' ? body.title.trim().slice(0, 200) : '';
   const first = typeof body.body === 'string' ? body.body.trim().slice(0, 20_000) : '';
   if (!title) {
-    return c.redirect(`/app/sessions?error=${encodeURIComponent('A session needs a title.')}`);
+    return c.redirect(`/app/sessions?error=${encodeURIComponent('A conversation needs a title.')}`);
   }
   const mine = await myTeams(db, user.id);
   const target =
@@ -625,11 +635,15 @@ sessionsRoutes.post('/app/sessions', async (c) => {
   const requestedProject = typeof body.project === 'string' ? body.project.trim() : '';
   let projectId: string | null = null;
   if (requestedProject) {
-    const selected = await db
-      .select({ id: projects.id })
-      .from(projects)
-      .where(and(eq(projects.id, requestedProject), eq(projects.teamId, target.team.id)))
-      .limit(1);
+    // The form posts a project id. Anything else names no project, and must be
+    // refused in words rather than reach a uuid column and fail as a 500.
+    const selected = isCanonicalUuid(requestedProject)
+      ? await db
+          .select({ id: projects.id })
+          .from(projects)
+          .where(and(eq(projects.id, requestedProject), eq(projects.teamId, target.team.id)))
+          .limit(1)
+      : [];
     if (!selected[0]) {
       return c.redirect(
         `/app/sessions?error=${encodeURIComponent('Pick an existing project from the selected team.')}`,
@@ -661,7 +675,7 @@ sessionsRoutes.post('/app/sessions', async (c) => {
   notifyTeam(
     c.get('env'),
     target.team,
-    `New debug session in ${target.team.slug}: "${title}" — opened by ${user.username}`,
+    `New conversation in ${target.team.slug}: "${title}" — opened by ${user.username}`,
   );
   return c.redirect(`/app/sessions/${session.id}`);
 });
@@ -678,10 +692,10 @@ sessionsRoutes.get('/app/sessions/:id', async (c) => {
       <AppLayout user={user} active="sessions" title="Not found">
         <div class="card card-pad joincard">
           <span class="tile tile-44 tile-gray">×</span>
-          <h2 class="title m0">Session not found</h2>
+          <h2 class="title m0">Conversation not found</h2>
           <p class="m0 sub">Either it does not exist or you are not in its team.</p>
           <a class="btn" href="/app/sessions" style="align-self:flex-start">
-            Back to sessions
+            Back to conversations
           </a>
         </div>
       </AppLayout>,
@@ -714,6 +728,8 @@ sessionsRoutes.get('/app/sessions/:id', async (c) => {
   // The branch lives in the brief's record, which is the thread's first
   // `handoff` message whatever page of the thread is being drawn.
   const handover = offer?.checkpointId ? await handoverFor(db, offer.checkpointId) : null;
+  const [suggestion] = offer?.kind === 'handoff' && session.projectId
+    ? await suggestedHandoffLinks(db, team.id, session.projectId, { handoffId: offer.id }) : [];
   const [brief] = offer
     ? await db
         .select({ payload: messages.payload })
@@ -837,6 +853,11 @@ sessionsRoutes.get('/app/sessions/:id', async (c) => {
                   : null
               }
             />
+            {suggestion && home ? (
+              <a class="btn btn-sm" href={`${workItemHref(team.slug, home.slug, suggestion.key)}?handoff=${suggestion.handoffId}#suggest-${suggestion.handoffId}`}>
+                Review link to {suggestion.key}
+              </a>
+            ) : null}
             {managedTarget ? (
               <a class="btn btn-sm" href={`/app/sessions/${session.id}/dispatch`}>Review execution target</a>
             ) : null}
@@ -851,7 +872,7 @@ sessionsRoutes.get('/app/sessions/:id', async (c) => {
             {' · '}
           </>
         ) : null}
-        <a href="/app/sessions">Sessions</a> / {team.slug}
+        <a href="/app/sessions">Conversations</a> / {team.slug}
       </div>
       <div class="card">
         <div class="card-head" style="align-items:flex-start">
@@ -969,10 +990,17 @@ sessionsRoutes.get('/app/sessions/:id', async (c) => {
       </div>
 
       <dialog id="resolve-dialog" class="formdlg">
-        <h3>Mark session resolved</h3>
+        <h3>Mark conversation resolved</h3>
         <p class="dlgsub">
           Both fields go into the searchable archive, so the next agent hitting this can find it.
         </p>
+        <AgentAssist
+          inline
+          lead="The agent that fixed it already knows both answers and can close this thread."
+          prompt={`Close STMA conversation ${session.id} with resolve_session: what the root cause was and what fixed it, with the PR link if there is one.`}
+          tools={['resolve_session']}
+          who="Any member's connection that can read this conversation can resolve it."
+        />
         <form method="post" action={`/app/sessions/${session.id}/resolve`}>
           <div class="field">
             <label>Root cause</label>
@@ -999,7 +1027,7 @@ sessionsRoutes.get('/app/sessions/:id', async (c) => {
               Cancel
             </button>
             <button class="btn btn-primary" type="submit">
-              Resolve session
+              Resolve conversation
             </button>
           </div>
         </form>
@@ -1074,7 +1102,7 @@ export const dispatchedLedger = async (c: Context<AppEnv>, tabs?: Child) => {
                 </a>
               ) : null}
               <a class="btn" href={sessionsHref}>
-                Sessions
+                Conversations
               </a>
             </>
           }
@@ -1212,7 +1240,7 @@ const DispatchReview = ({ href, title, target, error, assignment, connections }:
   </section>
 );
 
-sessionsRoutes.get('/app/sessions/:id/dispatch', async (c) => {
+sessionsRoutes.get('/app/sessions/:id/dispatch', uuidParams('id'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const db = c.get('db');
@@ -1269,7 +1297,7 @@ sessionsRoutes.post('/app/sessions/:id/dispatch', async (c) => {
   return c.redirect(`${connectionsHref(found.team.slug, project?.slug ?? null)}?execution=${dispatch.job.id}#managed-execution`, 303);
 });
 
-sessionsRoutes.post('/app/sessions/:id/handoff/:action', async (c) => {
+sessionsRoutes.post('/app/sessions/:id/handoff/:action', uuidParams('id'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const action = c.req.param('action');
@@ -1308,7 +1336,7 @@ sessionsRoutes.post('/app/sessions/:id/handoff/:action', async (c) => {
   return c.redirect(`/app/sessions/${c.req.param('id')}?handoff=${action === 'cancel' ? 'cancelled' : 'declined'}`, 303);
 });
 
-sessionsRoutes.post('/app/sessions/:id/messages', async (c) => {
+sessionsRoutes.post('/app/sessions/:id/messages', uuidParams('id'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const db = c.get('db');
@@ -1380,7 +1408,7 @@ sessionsRoutes.post('/app/sessions/:id/messages', async (c) => {
   return c.redirect(`/app/sessions/${found.session.id}`);
 });
 
-sessionsRoutes.post('/app/sessions/:id/resolve', async (c) => {
+sessionsRoutes.post('/app/sessions/:id/resolve', uuidParams('id'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const db = c.get('db');

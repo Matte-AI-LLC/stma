@@ -4,7 +4,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { loadEnv } from '../src/env';
 import { startServer, type StartedServer } from '../src/server';
-import { LX_TAB_KEYS } from '../src/ui/siteStyles';
+import { LX_TAB_KEYS, siteCss } from '../src/ui/siteStyles';
 
 /**
  * The pictures: the system diagram on /docs, the visual agent map, and the
@@ -330,12 +330,15 @@ it('counts each collision once, in the number the strip reports', async () => {
 
 // ---------------------------------------------------------------- admin fleet
 
-it('shows who has which agent in the operator console', async () => {
+it('shows account-level agent clients without custom installation names in the operator console', async () => {
   const html = await (await fetch(`${srv.url}/admin`, { headers: (await signIn('ada')).header() })).text();
   expect(html).toContain('Who has which agent');
   expect(html).toContain('agentchip');
-  expect(html).toContain('ada-claude · claude-code');
-  expect(html).toContain('bo-cursor · cursor');
+  expect(html).toContain('Installation · claude-code');
+  expect(html).toContain('Installation · cursor');
+  expect(html).not.toContain('ada-claude');
+  expect(html).not.toContain('bo-cursor');
+  expect(html).not.toContain('ada-reviewer-idle');
   // Bars for the client mix and for who is running right now.
   expect(html).toContain('Agent clients');
   expect(html).toContain('Running right now');
@@ -385,9 +388,9 @@ it('draws the same console chrome on every signed-in page', async () => {
   for (const path of ['/app', '/app/agents', '/app/tokens', '/app/sessions', '/docs']) {
     const html = await (await fetch(`${srv.url}${path}`, { headers: ada.header() })).text();
     expect(html, `${path} lost the rail`).toContain('class="rail"');
-    expect(html, `${path} lost the scope bar`).toContain('class="scopebar"');
-    // Rail and scope bar are the whole navigation, so every destination must be
-    // on one of them. These are account pages: they offer the workspaces and the
+    expect(html, `${path} lost the person's menu`).toContain('<details class="rail-me');
+    // The rail is the whole navigation, its foot the person's menu (2026-12-05),
+    // so every destination must be on one of them. These are account pages: they offer the workspaces and the
     // person's own pages, and no longer a map or a sessions list that mixes every
     // workspace (phase 4 of the console plan) — those numbers are on /app, per workspace.
     // Agent connections left the account too (2026-09-27): a connection is made inside
@@ -403,8 +406,8 @@ it('draws the same console chrome on every signed-in page', async () => {
 it('counts on the rail agree with the pages behind them', async () => {
   const ada = await signIn('ada');
   const html = await (await fetch(`${srv.url}/app/agents?team=pictures`, { headers: ada.header() })).text();
-  // Two runs are live in this fixture, and the rail says so next to Agent map.
-  expect(/Agent map<span class="rail-badge">2<\/span>/.test(html)).toBe(true);
+  // Two runs are live in this fixture, and the rail says so next to Live agents.
+  expect(/Live agents<span class="rail-badge">2<\/span>/.test(html)).toBe(true);
   // The list of workspaces says the same number for the same workspace, as a link to that map.
   const home = await (await fetch(`${srv.url}/app`, { headers: ada.header() })).text();
   expect(home).toContain('<a href="/app/agents?team=pictures">2</a>');
@@ -497,6 +500,17 @@ it('serves Geist and Geist Mono from this origin, content-hashed and immutable',
 });
 
 // ------------------------------------------------------ the landing page
+
+it('stacks the change-of-hands diagram through tablet widths', async () => {
+  const html = await (await fetch(`${srv.url}/`)).text();
+  const section = html.split('id="change-hands"')[1]?.split('</section>')[0] ?? '';
+  expect(section).toContain('class="lx-flow"');
+  expect(section).toContain('bob · reviewer');
+  const breakpoints = [...siteCss.matchAll(/@media \(max-width: (\d+)px\) \{([^@]+?)\n\}/g)];
+  expect(breakpoints.some(([, width, rules]) =>
+    Number(width) >= 960 && /\.lx-flow \{[^}]*flex-direction: column/.test(rules!),
+  )).toBe(true);
+});
 
 it('says what the product is now, and offers no door that is not there', async () => {
   const html = await (await fetch(`${srv.url}/`)).text();
@@ -597,22 +611,22 @@ it('highlights the rail item you are actually on', async () => {
   const ada = await signIn('ada');
   const expected: Array<[string, string]> = [
     ['/app', 'All workspaces'],
-    ['/app/teams/pictures', 'Overview'],
+    ['/app/teams/pictures', 'Home'],
     // Unscoped, the map and the lists are the account-level view of everything.
     ['/app/agents', 'All workspaces'],
     // One workspace: the old address is the door to that workspace's page.
     ['/app/tokens', 'Agent connections'],
     ['/app/teams/pictures/connections', 'Agent connections'],
     ['/app/tokens?team=pictures', 'Agent connections'],
-    ['/app/agents?team=pictures', 'Agent map'],
-    ['/app/sessions?team=pictures', 'Sessions'],
+    ['/app/agents?team=pictures', 'Live agents'],
+    ['/app/sessions?team=pictures', 'Conversations'],
     ['/app/handoffs?team=pictures', 'Work'],
     // The workspace form of Work is the queue, and it lights the same entry.
     ['/app/teams/pictures/work', 'Work'],
     ['/app/teams/pictures?tab=people', 'Members and invites'],
     ['/app/notifications', 'Notifications'],
     ['/app/sessions', 'All workspaces'],
-    ['/app/teams/pictures/governance', 'Governance'],
+    ['/app/teams/pictures/governance', 'Policy'],
     ['/app/teams/pictures/activity', 'Activity'],
     // This one was wrong: the environment diff highlighted Teams, so the rail
     // said you were somewhere you were not, and clicking Teams looked like it
@@ -621,9 +635,10 @@ it('highlights the rail item you are actually on', async () => {
   ];
   for (const [path, label] of expected) {
     const html = await (await fetch(`${srv.url}${path}`, { headers: ada.header() })).text();
-    const active = [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)/g)].map((m) =>
-      m[1]!.trim(),
-    );
+    // A section lights its rail line; a page of the person's menu lights its line there.
+    const active = [
+      ...html.matchAll(/class="rail-link active"[^>]*>([^<]*)|<a class="on" href="[^"]*">([^<]+)<\/a>/g),
+    ].map((m) => (m[1] ?? m[2])!.trim());
     expect(active, `${path} highlights the wrong rail item`).toEqual([label]);
   }
 });
@@ -633,9 +648,11 @@ it('groups personal controls under Account instead of presenting notifications a
   const page = await (
     await fetch(`${srv.url}/app/notifications`, { headers: ada.header() })
   ).text();
-  // An account page draws the account's rail: the person's own pages, and the
-  // workspaces they can open — not the sections of whichever workspace is newest.
-  expect(page).toContain('<span class="rail-group later">Account</span>');
+  // An account page draws the account's rail: the workspaces the person can open,
+  // not the sections of whichever workspace is newest. Their own pages are in the
+  // menu at the foot of the rail since 2026-12-05.
+  expect(page).toContain('<span class="scope-cap">Account</span>');
+  expect(page).toContain('<a class="on" href="/app/notifications">Notifications</a>');
   expect(page).not.toContain('class="rail-group">Workspace</span>');
   expect(page).toContain('Notification settings');
   expect(page).toContain('not a notification inbox');

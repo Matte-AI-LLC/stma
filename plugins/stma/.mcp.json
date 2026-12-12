@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "stma": {
+      "type": "http",
+      "url": "https://stma.ai/mcp"
+    }
+  }
+}

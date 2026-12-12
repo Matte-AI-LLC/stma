@@ -57,6 +57,8 @@ export const ConnectCheckoutForm = ({
   typed,
   context,
   projectsHref,
+  needsOrigin,
+  canSetOrigin,
   idPrefix = 'tc',
 }: {
   action: string;
@@ -69,6 +71,8 @@ export const ConnectCheckoutForm = ({
   context?: unknown;
   /** Where a project is created, for a workspace that has none yet. */
   projectsHref?: string;
+  needsOrigin?: boolean;
+  canSetOrigin?: boolean;
   /** Two forms can share a page, so ids must not collide. */
   idPrefix?: string;
 }) => {
@@ -78,7 +82,7 @@ export const ConnectCheckoutForm = ({
       <div>
         <span class="overline">Fastest · one terminal command</span>
         <div class="card-title" style="margin-top:4px">Connect a Claude Code or Codex checkout</div>
-        <div class="card-note">
+        {!needsOrigin ? <div class="card-note">
           Choose the {here ? 'agent' : 'project'} here, where you are already signed in, and get one
           command. You run it in a terminal inside the checkout; no browser consent, no login step
           and no model handles the code. It adds the MCP entry for that checkout, installs the
@@ -88,9 +92,14 @@ export const ConnectCheckoutForm = ({
           <code>config.toml</code>) and, protected for your OS user, in <code>~/.stma</code>. It is
           scoped to {here ? <b>{here.project.name}</b> : 'the project you choose'} and you can revoke
           it below. Other clients use the OAuth path.
-        </div>
+        </div> : null}
       </div>
-      {!here && choices.length === 0 ? (
+      {needsOrigin ? (
+        <p class="m0 muted">
+          A terminal connection needs the Git origin of its checkout.{' '}
+          {canSetOrigin && projectsHref ? <a href={projectsHref}>Set Git origin on the project</a> : 'Ask a workspace owner to set the Git origin on the project.'}
+        </p>
+      ) : !here && choices.length === 0 ? (
         <p class="m0 muted">
           This workspace has no project yet, and a command is issued for one project because its
           hooks belong to one checkout.{' '}
@@ -168,8 +177,7 @@ export const ConnectCheckoutForm = ({
                 )}
               </select>
               <span class="help">
-                One project, because the hooks belong to one checkout. Create the project first if
-                it is not listed.
+                Choose the project for this checkout. If it is missing, a workspace owner can create it or set its Git origin in Projects.
               </span>
             </div>
           )}

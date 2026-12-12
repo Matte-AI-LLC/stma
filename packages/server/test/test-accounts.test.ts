@@ -159,7 +159,11 @@ it('rolls back account/workspace creation and credential changes when the audit 
 
 it('lets the operator name the person, workspace and project independently without reconnecting', async () => {
   const account = await create('presentation');
+  expect(account.lastSignedInAt).toBeNull();
   const sid = cookie(await login(account.email!, account.password, '10'));
+  const [signedIn] = await srv.db.select({ lastSignedInAt: users.lastSignedInAt })
+    .from(users).where(eq(users.id, account.id));
+  expect(signedIn!.lastSignedInAt).toBeInstanceOf(Date);
   const active = await connection(account);
   const [workspace] = await srv.db.select().from(teams).where(eq(teams.id, account.testWorkspaceId!));
   const [project] = await srv.db.insert(projects).values({ teamId: workspace!.id, name: 'parcel-desk-demo', slug: 'parcel-desk-demo', repositoryIdentity: 'github.com/example/parcel-desk' }).returning();
@@ -168,7 +172,12 @@ it('lets the operator name the person, workspace and project independently witho
   expect(where(response)).toContain('ok=Names saved');
   const { password: _password, ...stored } = account;
   const [after] = await srv.db.select().from(users).where(eq(users.id, account.id));
-  expect(after).toEqual({ ...stored, username: 'alex-morgan', displayName: 'Alex Morgan' });
+  expect(after).toEqual({
+    ...stored,
+    username: 'alex-morgan',
+    displayName: 'Alex Morgan',
+    lastSignedInAt: signedIn!.lastSignedInAt,
+  });
   expect(await srv.db.select().from(teams).where(eq(teams.id, workspace!.id))).toEqual([{ ...workspace!, name: 'Northstar' }]);
   expect(await srv.db.select().from(projects).where(eq(projects.id, project!.id))).toEqual([{ ...project!, name: 'Parcel Desk' }]);
   const page = await (await get(`/app/teams/${workspace!.slug}/projects/${project!.slug}`, sid)).text();

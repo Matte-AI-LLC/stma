@@ -1,0 +1,1 @@
+ALTER TABLE "notification_prefs" ADD COLUMN "agent_waiting" boolean DEFAULT true NOT NULL;

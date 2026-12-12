@@ -22,8 +22,10 @@ import {
   snapshots,
 } from '../db/schema';
 import { projectForTeam, teamForUser } from '../domain/access';
+import { bindProjectRepository } from '../domain/projectPlanning';
 import { activeRunsForMember, claimsForRuns } from '../domain/agents';
 import { recentAgentEvents } from '../domain/fleetReaders';
+import { recentBranches } from '../domain/formOptions';
 import {
   announceAssignment,
   assignableAgents,
@@ -61,9 +63,14 @@ import type { AppEnv } from '../types';
 import { connectionsHref, sectionHref, type SectionKey } from '../lib/scope';
 import { Band, Field, Lead, PageHead, teamTrail, Vr } from '../ui/Console';
 import { AppLayout } from '../ui/Layout';
+import { AgentAssist } from '../ui/AgentAssist';
 import { runHref } from './runs';
 import { ProjectCreateBar } from '../ui/ProjectCreate';
 import { WorkSteps } from '../ui/ConnectionStatus';
+import { countProjectNotes, recentProjectNotes } from '../domain/projectNotes';
+import { NotesCard } from './projectNotes';
+import { continuationFor } from '../domain/continuation';
+import { ContinuationCard } from '../ui/ContinuationCard';
 
 /**
  * The project, as a place.
@@ -235,6 +242,23 @@ projectsRoutes.post('/app/projects', async (c) => {
   );
 });
 
+projectsRoutes.post('/app/teams/:slug/projects/:project/repository', async (c) => {
+  const user = c.get('user');
+  if (!user) return loginRedirect(c);
+  const db = c.get('db');
+  const access = await teamForUser(db, user.id, c.req.param('slug'));
+  if (access?.role !== 'owner') return c.notFound();
+  const project = await projectForTeam(db, access.team.id, c.req.param('project'));
+  if (!project) return c.notFound();
+  const body = await c.req.parseBody();
+  const result = await bindProjectRepository(db, access.team.id, project.id, user.id, typeof body.origin === 'string' ? body.origin.trim() : '');
+  if ('error' in result) {
+    const params = new URLSearchParams({ error: result.error });
+    return c.redirect(`/app/teams/${access.team.slug}/projects/${encodeURIComponent(project.slug)}?${params}#git-origin`, 303);
+  }
+  return c.redirect(`${connectionsHref(access.team.slug, project.slug)}#connect`, 303);
+});
+
 // ---------------------------------------------------------------- list
 
 projectsRoutes.get('/app/teams/:slug/projects', async (c) => {
@@ -327,7 +351,7 @@ projectsRoutes.get('/app/teams/:slug/projects', async (c) => {
           <Vr />
           <span>{live.length} running now</span>
           <Vr />
-          <span>{totalOpen} open sessions</span>
+          <span>{totalOpen} open conversations</span>
         </>
       }
       scope={<span class="mono muted">team {team.slug}</span>}
@@ -335,7 +359,7 @@ projectsRoutes.get('/app/teams/:slug/projects', async (c) => {
         <PageHead
           trail={teamTrail(team, { label: 'Projects' })}
           title="Projects"
-          sub="Create a project before connecting a scoped agent, or let an agent discover one from its repository identifier. Each project owns its policy, baseline, flow and sessions."
+          sub="Create a project before connecting a scoped agent, or let an agent discover one from its repository identifier. Each project owns its policy, baseline, flow and conversations."
         />
       }
       keys={[{ k: 'G', label: 'agent map' }]}
@@ -355,7 +379,7 @@ projectsRoutes.get('/app/teams/:slug/projects', async (c) => {
         <div class="card card-pad muted small">
           No projects yet. A workspace owner can create one above before connecting an agent. A
           project can also appear when an agent first names its repository through{' '}
-          <code>start_run</code>, a snapshot, or a session.
+          <code>start_run</code>, a snapshot, or a conversation.
         </div>
       ) : (
         <div class="card scroll-x">
@@ -363,7 +387,7 @@ projectsRoutes.get('/app/teams/:slug/projects', async (c) => {
             <tr>
               <th>Project</th>
               <th>Runs now</th>
-              <th>Open sessions</th>
+              <th>Open conversations</th>
               <th>Baseline</th>
               <th>Policy</th>
               <th>Flow</th>
@@ -382,6 +406,9 @@ projectsRoutes.get('/app/teams/:slug/projects', async (c) => {
                     <a href={`/app/teams/${team.slug}/projects/${encodeURIComponent(p.slug)}`}>
                       {p.name}
                     </a>
+                    {!p.repositoryIdentity && access.role === 'owner' ? (
+                      <div class="small"><a href={`/app/teams/${team.slug}/projects/${encodeURIComponent(p.slug)}#git-origin`}>Set Git origin</a></div>
+                    ) : null}
                     {rows.some((other) => other.id !== p.id && other.name === p.name) ? (
                       <div class="mono muted small">
                         {p.repositoryIdentity ? 'repository-bound' : p.slug}
@@ -567,6 +594,20 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
   const checks = await recentEnvironmentChecks(db, team.id, 5, project.id);
   const criticalChecks = checks.filter((row) => row.check.status === 'critical').length;
   const trail = await recentAgentEvents(db, team.id, TRAIL_SHOWN, project.id);
+  const notes = await recentProjectNotes(db, project.id, 3);
+  const notesTotal = notes.length ? await countProjectNotes(db, project.id) : 0;
+  // The browser is no machine: the card shows the newest run and what it last
+  // reported, and leaves the environment comparison to get_continuation.
+  const continuation = await continuationFor(db, {
+    userId: user.id,
+    teamId: team.id,
+    project: { id: project.id, slug: project.slug, name: project.name },
+    tokenId: null,
+    installationId: null,
+    ownInstallationIds: [],
+    deviceLabel: null,
+    lean: true,
+  });
   // "Confirmed" means a run answered with the hash the server served — never
   // that nobody objected. Read from the same receipts governance counts.
   const receipts = await recentPolicyReceipts(db, team.id, 10, project.id);
@@ -590,6 +631,8 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
     project.id,
   );
   const assignError = c.req.query('assign_error') ?? null;
+  // Branches this project's runs used, offered on the Assign form's branch field.
+  const branches = assignable.length ? await recentBranches(db, { teamId: team.id, projectId: project.id }) : [];
   // Which trackers can pull a ticket into an assignment at all. Only the
   // connections are read here — no issue is fetched to draw the page, because a
   // tracker being slow must not make the project page slow.
@@ -684,7 +727,7 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
     ...inheritedRules.slice(0, Math.max(2, RULES_SHOWN - ownRules.length)),
   ].slice(0, RULES_SHOWN);
   // The other two things in effect here, each with the same question answered.
-  const knowledgeHere = await knowledgeReachingProject(db, team.id, project.id);
+  const knowledgeHere = await knowledgeReachingProject(db, team.id, project.id, user.id);
   const flowHere = await activeFlowFor(db, team.id, project.id);
   /** Governance twice, at two anchors: same address, different place on it. */
   const governanceHere = section('governance');
@@ -707,7 +750,7 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
             </>
           ) : null}
           <Vr />
-          <span>{openCount} open sessions</span>
+          <span>{openCount} open conversations</span>
         </>
       }
       scope={
@@ -723,7 +766,7 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
         <PageHead
           trail={teamTrail(team, { label: 'Projects', href: `/app/teams/${team.slug}/projects` }, { label: project.name })}
           title={project.name}
-          sub="Everything about this project on one page: live runs, sessions, policy, environment and delivery — with the way to change each."
+          sub="Everything about this project on one page: live runs, conversations, policy, environment and delivery — with the way to change each."
           actions={
             <>
               <a
@@ -742,7 +785,7 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
                 class="btn btn-sm"
                 href={`/app/sessions?new=1&team=${encodeURIComponent(team.slug)}&project=${encodeURIComponent(project.id)}`}
               >
-                Open a session
+                Open a conversation
               </a>
               <button class="btn btn-sm" type="button" data-open-dialog="#assign-work">
                 Assign work
@@ -800,13 +843,25 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
       keys={[{ k: 'G', label: 'agent map' }]}
       keysNote="every number here is read from the page that owns it — the links go there"
     >
+      {c.req.query('error') ? <ProjectBanner kind="error" text={c.req.query('error')!} /> : null}
+      {!project.repositoryIdentity && access.role === 'owner' ? (
+        <section class="card card-pad" id="git-origin">
+          <h2 class="card-title">Set Git origin</h2>
+          <form class="authform" method="post" action={`/app/teams/${team.slug}/projects/${encodeURIComponent(project.slug)}/repository`}>
+            <Field id="project-origin" label="Git origin URL" required help="Run git remote get-url origin in your checkout. Paste the URL without credentials. This sets the repository once for this project and its checkout connections. Its ID, work and history stay together.">
+              <input class="in" id="project-origin" name="origin" type="text" required maxlength={500} aria-describedby="project-origin-help" placeholder="https://github.com/acme/parcel-desk.git" />
+            </Field>
+            <button class="btn btn-primary" type="submit">Set Git origin and connect</button>
+          </form>
+        </section>
+      ) : null}
       <div class="stat3">
         <div>
           <span class="overline">Active runs</span>
           <span class={`n${worst === 'critical' ? ' bad' : ''}`}>{live.length}</span>
         </div>
         <div>
-          <span class="overline">Open sessions</span>
+          <span class="overline">Open conversations</span>
           <span class="n">{openCount}</span>
         </div>
         <div>
@@ -840,7 +895,7 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
             {live.length === 0 ? (
               <div class="card-pad muted small">
                 Nothing running here right now. The map is presence, not history — what these runs
-                did is on Activity and the governance timeline.
+                did is on Activity and the Policy page's run timeline.
               </div>
             ) : (
               live.slice(0, RUNS_SHOWN).map((row) => {
@@ -938,14 +993,18 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
             {dispatched.length > 0 ? <p class="card-pad small muted m0">{WORK_NOT_OBSERVED}</p> : null}
           </div>
 
+          <ContinuationCard view={continuation} runHref={(runId) => runHref(team.slug, runId)} />
+
+          <NotesCard rows={notes} total={notesTotal} href={`/app/teams/${team.slug}/projects/${encodeURIComponent(project.slug)}/notes`} />
+
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">Open sessions</div>
+                <div class="card-title">Open conversations</div>
                 <div class="card-note">Debug threads tagged {project.name}.</div>
               </div>
               <a class="btn btn-sm" href={section('sessions')}>
-                All sessions
+                All conversations
               </a>
             </div>
             {sessions.length === 0 ? (
@@ -1061,7 +1120,7 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
             <div class="factrow" id="delivery-here">
               <span class={flowHere ? 'y' : 'n'}>{flowHere ? '✓' : '·'}</span>
               <span style="flex:1">
-                <a href={section('delivery')}>Delivery</a>:{' '}
+                <a href={section('delivery')}>Delivery flow</a>:{' '}
                 {flowHere ? `${flowHere.flow.name} v${flowHere.flow.version}` : 'no flow published'}
               </span>
               {flowHere ? (
@@ -1166,6 +1225,15 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
           what is assigned to you". Local adapters are not listed: they are a checkout's ears and
           cannot accept work.
         </p>
+        {assignable.length ? (
+          <AgentAssist
+            inline
+            lead="Your own coding agent can send this assignment: tell it what to do and who should do it."
+            prompt={`With assign_work, assign the work we just discussed in STMA project ${project.slug} to the agent ${assignable[0]!.name}: a short task, a brief that says what to do and why, and the steps, one per line.`}
+            tools={['assign_work']}
+            who="Any member's connection can assign. As with this form, only the agent named can accept."
+          />
+        ) : null}
         {/* Also inside the dialog, because a modal covers the page's own band:
             the lead reopened on a refusal and would otherwise read a filled-in
             form with nothing saying why it came back. */}
@@ -1448,15 +1516,28 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
             <Field
               id="assign-branch"
               label="Branch"
-              help="Only if you already have one in mind; otherwise the agent starts from the default branch."
+              help={
+                branches.length
+                  ? "Only if you already have one in mind; this project's runs used the ones offered. Otherwise the agent starts from the default branch."
+                  : 'Only if you already have one in mind; otherwise the agent starts from the default branch.'
+              }
             >
               <input
                 class="in"
                 id="assign-branch"
                 name="branch"
                 maxlength={300}
+                autocomplete="off"
+                list={branches.length ? 'assign-branches' : undefined}
                 aria-describedby="assign-branch-help"
               />
+              {branches.length ? (
+                <datalist id="assign-branches">
+                  {branches.map((branch) => (
+                    <option value={branch}></option>
+                  ))}
+                </datalist>
+              ) : null}
             </Field>
             <div class="dialog-actions">
               <button class="btn" type="button" data-close-dialog="t">

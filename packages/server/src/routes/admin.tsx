@@ -1,3 +1,4 @@
+import { uuidParams } from '../lib/uuidParams';
 import { ACTIVE_AGENT_RUN_STATUSES } from '@bridge/shared';
 import { and, count, countDistinct, desc, eq, gt, inArray, isNull, max, sql } from 'drizzle-orm';
 import { Hono } from 'hono';
@@ -32,6 +33,8 @@ import {
   nearestTheLine,
 } from '../domain/betaCohorts';
 import { adminConfigured, isAdminEmail, isAdminUser, isAdminUsername, reservedUsername } from '../lib/admin';
+import { parseAdminUserQuery, parseAdminWorkspaceQuery, readAdminUsers, readAdminUserUsage, readAdminWorkspaces } from '../lib/adminDirectory';
+import { AdminPrivacyNote, AdminTimestamp, AdminUsersDirectory, AdminWorkspacesDirectory } from '../ui/AdminDirectory';
 import {
   AUTHENTICATOR_RESET_LABELS,
   AUTHENTICATOR_RESET_REASONS,
@@ -58,9 +61,11 @@ import {
   PILOT_NOT_RECORDED,
   decisionLabel,
   hoursToFirstDelivery,
+  minutes as pilotMinutes,
   pilotSheet,
   pilotSheetMarkdown,
   pilotWindow,
+  resumeFigure,
 } from '../domain/pilotSheet';
 import {
   REVIEW_ACCESS_MAX_DAYS,
@@ -106,6 +111,7 @@ import {
   GRANTABLE_PLANS,
   MAX_GRANT_NOTE,
   activePlanGrants,
+  grantAppliesToPlan,
   describeGrant,
   endsAtFromLastDay,
   grantLastDay,
@@ -138,6 +144,7 @@ const nfmt = (n: number) => n.toLocaleString('en-US');
 const requireAdmin: MiddlewareHandler<AppEnv> = async (c, next) => {
   const user = c.get('user');
   if (!adminConfigured(c.get('env')) || !user?.isAdmin) return c.notFound();
+  c.header('Cache-Control', 'private, no-store');
   await next();
 };
 adminRoutes.use('/admin', requireAdmin);
@@ -667,7 +674,7 @@ adminRoutes.get('/admin', async (c) => {
   const week = weekRows[0] ?? { events: 0, activeUsers: 0, activeTokens: 0 };
 
   const recent = await db
-    .select({ a: activity, teamName: teams.name, username: users.username })
+    .select({ at: activity.createdAt, teamName: teams.name, username: users.username })
     .from(activity)
     .innerJoin(teams, eq(activity.teamId, teams.id))
     .leftJoin(users, eq(activity.userId, users.id))
@@ -685,7 +692,6 @@ adminRoutes.get('/admin', async (c) => {
   const installRows = await db
     .select({
       username: users.username,
-      name: agentInstallations.name,
       clientType: agentInstallations.clientType,
       device: agentInstallations.deviceFingerprint,
       lastSeenAt: agentInstallations.lastSeenAt,
@@ -716,7 +722,7 @@ adminRoutes.get('/admin', async (c) => {
       active: runningBy.get(row.username) ?? 0,
     };
     person.agents.push({
-      name: row.name,
+      name: 'Installation',
       clientType: row.clientType,
       live: Date.now() - row.lastSeenAt.getTime() < FLEET_LIVE_MS,
       revoked: !!row.revokedAt,
@@ -749,8 +755,8 @@ adminRoutes.get('/admin', async (c) => {
         <Stat label="Teams" value={totals.teams} />
         <Stat label="Projects" value={totals.projects} />
         <Stat label="Snapshots" value={totals.snapshots} />
-        <Stat label="Open sessions" value={totals.openSessions} />
-        <Stat label="Resolved sessions" value={totals.resolvedSessions} />
+        <Stat label="Open conversations" value={totals.openSessions} />
+        <Stat label="Resolved conversations" value={totals.resolvedSessions} />
         <Stat label="Messages" value={totals.messages} />
         <Stat label="Agent installations" value={totals.installations} />
         <Stat label="Active agent runs" value={totals.activeRuns} />
@@ -861,7 +867,7 @@ adminRoutes.get('/admin', async (c) => {
         <div class="card-head">
           <div>
             <div class="card-title">Recent activity</div>
-            <div class="card-note">Last 20 events across all teams.</div>
+            <div class="card-note">Last 20 event timestamps across all teams. Work content and action details are excluded.</div>
           </div>
         </div>
         {recent.length === 0 ? (
@@ -872,20 +878,14 @@ adminRoutes.get('/admin', async (c) => {
               <th>When</th>
               <th>Team</th>
               <th>User</th>
-              <th>Action</th>
-              <th>Detail</th>
             </tr>
             {recent.map((r) => (
               <tr>
                 <td class="muted" style="white-space:nowrap">
-                  {timeAgo(r.a.createdAt)}
+                  {timeAgo(r.at)}
                 </td>
                 <td class="name">{r.teamName}</td>
                 <td>{r.username ?? 'automation'}</td>
-                <td>
-                  <span class="pill pill-member">{r.a.action}</span>
-                </td>
-                <td class="muted">{r.a.detail ?? ''}</td>
               </tr>
             ))}
           </table>
@@ -1011,7 +1011,7 @@ const FirstValueCard = ({ data }: { data: Awaited<ReturnType<typeof activationCo
         </p>
         <p style="margin:0">
           Stages are recomputed on each load from rows that outlive the product's sweeps, except enrollments (deleted
-          30 days after they expire) and handoffs of resolved sessions. Deleting an account removes its runs and
+          30 days after they expire) and handoffs of resolved conversations. Deleting an account removes its runs and
           checkpoints, so a stage can fall later. The pilot sheet export is the record.
           {data.checkpointsTruncated ? ' Only part of the checkpoint history was read.' : ''}
         </p>
@@ -2268,161 +2268,22 @@ const userAdminBack = (id: string, message: string, ok = false) =>
   `/admin/users/${id}?${ok ? 'ok' : 'error'}=${encodeURIComponent(message)}`;
 
 adminRoutes.get('/admin/teams', async (c) => {
-  const user = c.get('user')!;
-  const db = c.get('db');
+  const query = parseAdminWorkspaceQuery(c.req.query());
+  const directory = await readAdminWorkspaces(c.get('db'), query);
   const managedBilling = c.get('capabilities').managedBilling;
-  const all = await db.select().from(teams).orderBy(desc(teams.createdAt));
-  const q = adminFilter(c.req.query('q')).toLocaleLowerCase('en-US');
-  const requestedPlan = adminFilter(c.req.query('plan'), 20);
-  const plan = (planIds as string[]).includes(requestedPlan) ? requestedPlan : '';
-  const list = all.filter(
-    (workspace) =>
-      (!q || `${workspace.name} ${workspace.slug}`.toLocaleLowerCase('en-US').includes(q)) &&
-      (!plan || workspace.plan === plan),
-  );
-  const byTeam = <T,>(rows: { id: string | null; v: T }[]) =>
-    new Map(rows.filter((r) => r.id != null).map((r) => [r.id as string, r.v]));
-  const memberCounts = byTeam(
-    await db
-      .select({ id: memberships.teamId, v: count() })
-      .from(memberships)
-      .groupBy(memberships.teamId),
-  );
-  const projectCounts = byTeam(
-    await db.select({ id: projects.teamId, v: count() }).from(projects).groupBy(projects.teamId),
-  );
-  const openCounts = byTeam(
-    await db
-      .select({ id: debugSessions.teamId, v: count() })
-      .from(debugSessions)
-      .where(eq(debugSessions.status, 'open'))
-      .groupBy(debugSessions.teamId),
-  );
-  const lastActivity = byTeam(
-    await db
-      .select({ id: activity.teamId, v: max(activity.createdAt) })
-      .from(activity)
-      .groupBy(activity.teamId),
-  );
-  // Which of these an operator has given a plan to: one query, whatever the count.
-  const grants = await activePlanGrants(db, list.map((t) => t.id));
-  const error = c.req.query('error');
-  const notice = c.req.query('ok');
-
   return c.html(
-    <AppLayout user={user} active="admin" title="Admin — Workspaces">
-      {error ? <Banner kind="error" text={error} /> : null}
-      {notice ? <Banner kind="success" text={notice} /> : null}
-      <div class="page-head">
-        <div>
-          <h1 class="title">Workspaces</h1>
-          <p class="sub">
-            The billing and authorization parent. Every project, membership and scoped agent
-            connection belongs to a workspace. Plan changes take effect immediately
-            {managedBilling ? '; a later Stripe webhook supersedes a manual override for managed subscriptions' : ''}.
-          </p>
-        </div>
+    <AppLayout user={c.get('user')!} active="admin" title="Admin — Workspaces">
+      {c.req.query('error') ? <Banner kind="error" text={c.req.query('error')!} /> : null}
+      {c.req.query('ok') ? <Banner kind="success" text={c.req.query('ok')!} /> : null}
+      <div class="page-head"><div><h1 class="title">Workspaces</h1><p class="sub">Manage plans, memberships and aggregate usage across the instance.</p></div>
         {managedBilling ? <a class="btn btn-sm" href="/admin/billing">Stripe billing</a> : null}
       </div>
       <AdminTabs active="teams" />
-
-      <form class="card card-pad" method="get" action="/admin/teams" style="margin-bottom:14px">
-        <div class="row" style="gap:10px;align-items:flex-end;flex-wrap:wrap">
-          <label class="field" style="margin:0;min-width:260px;flex:1">
-            <span>Search workspaces</span>
-            <input class="in" type="search" name="q" value={adminFilter(c.req.query('q'))} placeholder="Name or slug" />
-          </label>
-          <label class="field" style="margin:0;min-width:170px">
-            <span>Plan</span>
-            <select class="in" name="plan">
-              <option value="">All plans</option>
-              {planIds.map((id) => <option value={id} selected={plan === id}>{id}</option>)}
-            </select>
-          </label>
-          <button class="btn btn-primary" type="submit">Filter</button>
-          <a class="btn" href="/admin/teams">Clear</a>
-          <span class="muted small">{list.length} of {all.length}</span>
-        </div>
-      </form>
-
-      {all.length === 0 ? (
-        <div class="card">
-          <div class="empty">
-            <h2>No workspaces yet</h2>
-            <p>Workspaces appear here as soon as someone creates one in the app.</p>
-          </div>
-        </div>
-      ) : list.length === 0 ? (
-        <div class="card">
-          <div class="empty">
-            <h2>No matching workspaces</h2>
-            <p>Clear or change the filters above.</p>
-          </div>
-        </div>
-      ) : (
-        <div class="card scroll-x">
-          <table class="tbl">
-            <tr>
-              <th>Workspace</th>
-              <th>Plan</th>
-              <th>Members</th>
-              <th>Projects</th>
-              <th>Open sessions</th>
-              <th>Created</th>
-              <th>Last activity</th>
-              <th>Change plan</th>
-            </tr>
-            {list.map((t) => (
-              <tr>
-                <td>
-                  <div class="name"><a href={`/admin/teams/${t.id}`}>{t.name}</a></div>
-                  <div class="mono muted small">{t.slug}</div>
-                </td>
-                <td>
-                  <span class={`pill ${t.plan === 'free' ? 'pill-member' : 'pill-active'}`}>
-                    {t.plan}
-                  </span>
-                  {/* The column is the workspace's own plan; a grant rides beside it and
-                      decides while it lasts, so it is named here rather than hidden. */}
-                  {grants.get(t.id) ? (
-                    <div class="muted small" data-grant={t.slug}>
-                      given {describeGrant(grants.get(t.id)!)}
-                    </div>
-                  ) : null}
-                </td>
-                <td>{memberCounts.get(t.id) ?? 0}</td>
-                <td>{projectCounts.get(t.id) ?? 0}</td>
-                <td>{openCounts.get(t.id) ?? 0}</td>
-                <td class="muted">{fmtDate(t.createdAt)}</td>
-                <td class="muted">{timeAgo(lastActivity.get(t.id) ?? null) ?? '—'}</td>
-                <td>
-                  <form
-                    class="inline m0"
-                    method="post"
-                    action={`/admin/teams/${t.id}/plan`}
-                    style="flex-wrap:nowrap;gap:6px"
-                  >
-                    <select class="in" name="plan" style="height:32px;font-size:12px">
-                      {planIds.map((p) => (
-                        <option value={p} selected={t.plan === p}>
-                          {p}
-                        </option>
-                      ))}
-                    </select>
-                    <button class="btn btn-sm" type="submit">
-                      Save
-                    </button>
-                  </form>
-                </td>
-              </tr>
-            ))}
-          </table>
-        </div>
-      )}
+      {managedBilling ? <p class="small muted">Stripe subscriptions remain managed in billing. A later webhook can supersede a manual base-plan change; use a complimentary plan for a deliberate temporary entitlement.</p> : null}
+      <AdminWorkspacesDirectory query={query} data={directory} />
     </AppLayout>,
   );
 });
-
 adminRoutes.post('/admin/teams/:id/plan', async (c) => {
   const user = c.get('user')!;
   const db = c.get('db');
@@ -2544,55 +2405,33 @@ adminRoutes.get('/admin/teams/:id', async (c) => {
   const db = c.get('db');
   const id = c.req.param('id');
   if (!UUID_RE.test(id)) return c.notFound();
-  const workspace = (await db.select().from(teams).where(eq(teams.id, id)).limit(1))[0];
+  const workspace = (await db.select({ id: teams.id, name: teams.name, slug: teams.slug, plan: teams.plan })
+    .from(teams).where(eq(teams.id, id)).limit(1))[0];
   if (!workspace) return c.notFound();
 
   const memberRows = await db
-    .select({ user: users, role: memberships.role, joinedAt: memberships.createdAt })
+    .select({ user: { id: users.id, username: users.username, email: users.email }, role: memberships.role, joinedAt: memberships.createdAt })
     .from(memberships)
     .innerJoin(users, eq(memberships.userId, users.id))
     .where(eq(memberships.teamId, id))
     .orderBy(users.username);
-  const projectRows = await db
-    .select()
-    .from(projects)
-    .where(eq(projects.teamId, id))
-    .orderBy(projects.name);
-  const connectionRows = await db
-    .select({
-      tokenId: tokens.id,
-      tokenName: tokens.name,
-      scope: tokens.scope,
-      projectId: tokens.projectId,
-      projectName: projects.name,
-      username: users.username,
-      installationId: agentInstallations.id,
-      installationName: agentInstallations.name,
-      deviceLabel: agentInstallations.deviceLabel,
-      clientType: agentInstallations.clientType,
-      tokenRevokedAt: tokens.revokedAt,
-      installationRevokedAt: agentInstallations.revokedAt,
-      lastUsedAt: tokens.lastUsedAt,
-    })
-    .from(tokens)
-    .innerJoin(users, eq(tokens.userId, users.id))
-    .leftJoin(projects, eq(tokens.projectId, projects.id))
+  const [projectStats] = await db.select({ n: count() }).from(projects).where(eq(projects.teamId, id));
+  const connectionRows = await db.select({
+    clientType: agentInstallations.clientType,
+    n: count(),
+    active: sql<number>`count(*) filter (where ${tokens.revokedAt} is null and (${tokens.expiresAt} is null or ${tokens.expiresAt} > now()) and ${agentInstallations.revokedAt} is null)`.mapWith(Number),
+    lastUsedAt: max(tokens.lastUsedAt),
+  }).from(tokens)
     .leftJoin(agentInstallations, eq(agentInstallations.tokenId, tokens.id))
     .where(eq(tokens.teamId, id))
-    .orderBy(desc(tokens.createdAt));
+    .groupBy(agentInstallations.clientType);
+  const connectionCount = connectionRows.reduce((sum, row) => sum + row.n, 0);
+  const workspaceUsage = await db.select({ n: count() }).from(activity)
+    .where(and(eq(activity.teamId, id), gt(activity.createdAt, new Date(Date.now() - 30 * DAY))));
   const ceilings = await ceilingHistory(db, { teamId: id, limit: 50 });
   const accessChanges = await membershipHistory(db, { teamId: id, limit: 50 });
   const grant = await planGrantFor(db, id);
   const grantLive = grant ? isGrantActive(grant) : false;
-  const projectConnections = new Map<string, number>();
-  for (const connection of connectionRows) {
-    if (!connection.projectId || connection.tokenRevokedAt || connection.installationRevokedAt) continue;
-    projectConnections.set(
-      connection.projectId,
-      (projectConnections.get(connection.projectId) ?? 0) + 1,
-    );
-  }
-
   return c.html(
     <AppLayout user={user} active="admin" title={`Admin — ${workspace.name}`}>
       {c.req.query('error') ? <Banner kind="error" text={c.req.query('error')!} /> : null}
@@ -2604,12 +2443,12 @@ adminRoutes.get('/admin/teams/:id', async (c) => {
           <p class="sub">Workspace → projects → scoped agent connections. Membership and plan live at the workspace boundary.</p>
         </div>
         <a class="btn" href={`/admin/teams/${workspace.id}/pilot`}>Pilot sheet</a>
-        <form class="inline m0" method="post" action={`/admin/teams/${workspace.id}/plan`}>
+        <form class="inline m0" method="post" action={`/admin/teams/${workspace.id}/plan`} data-confirm={`Change the base plan for ${workspace.name}? Limits and retention may change. Active complimentary plans still take priority. This does not change a Stripe subscription.`}>
           <input type="hidden" name="return_to" value="detail" />
           <select class="in" name="plan">
             {planIds.map((plan) => <option value={plan} selected={workspace.plan === plan}>{plan}</option>)}
           </select>
-          <button class="btn" type="submit">Change plan</button>
+          <button class="btn" type="submit">Change base plan</button>
         </form>
       </div>
       <AdminTabs active="teams" />
@@ -2624,9 +2463,9 @@ adminRoutes.get('/admin/teams/:id', async (c) => {
               : 'Applies to this workspace, not directly to a user'
           }
         />
-        <Stat label="Members" value={memberRows.length} note="Humans; agents are not seats" />
-        <Stat label="Projects" value={projectRows.length} note="Children of this workspace" />
-        <Stat label="Scoped connections" value={connectionRows.length} note="Team + project credentials" />
+        <Stat label="Members" value={memberRows.length} note="Membership records, including service identities; not billable seats" />
+        <Stat label="Projects" value={projectStats?.n ?? 0} note="Project count; contents are excluded" />
+        <Stat label="Scoped connections" value={connectionCount} note="All recorded team + project credentials" />
       </div>
 
       <div style="margin-top:14px">
@@ -2657,7 +2496,7 @@ adminRoutes.get('/admin/teams/:id', async (c) => {
       </div>
 
       <div class="card scroll-x" style="margin-top:14px">
-        <div class="card-head"><div><div class="card-title">Members</div><div class="card-note">Manage a person's workspace memberships from their user detail.</div></div></div>
+        <div class="card-head"><div><div class="card-title">Members</div><div class="card-note">Inspect an account's memberships from its detail page. Organization-managed access uses the identity administrator.</div></div></div>
         <table class="tbl">
           <tr><th>User</th><th>Role</th><th>Joined</th><th></th></tr>
           {memberRows.map((row) => (
@@ -2671,44 +2510,13 @@ adminRoutes.get('/admin/teams/:id', async (c) => {
         </table>
       </div>
 
+      <AdminPrivacyNote />
       <div class="card scroll-x" style="margin-top:14px">
-        <div class="card-head"><div><div class="card-title">Projects</div><div class="card-note">Every row is inside this workspace; project-scoped credentials cannot leave it.</div></div></div>
-        {projectRows.length === 0 ? <div class="card-pad muted">No projects.</div> : (
-          <table class="tbl">
-            <tr><th>Project</th><th>Repository identity</th><th>Active project connections</th><th>Created</th></tr>
-            {projectRows.map((project) => (
-              <tr>
-                <td><div class="name">{project.name}</div><div class="mono muted small">{project.slug}</div></td>
-                <td class="mono muted small">{project.repositoryIdentity ?? 'not bound'}</td>
-                <td>{projectConnections.get(project.id) ?? 0}</td>
-                <td class="muted">{fmtDate(project.createdAt)}</td>
-              </tr>
-            ))}
-          </table>
-        )}
-      </div>
-
-      <div class="card scroll-x" style="margin-top:14px">
-        <div class="card-head"><div><div class="card-title">Agent connections</div><div class="card-note">Only credentials explicitly bound to this workspace. Personal cross-workspace credentials are intentionally not relabelled as workspace connections.</div></div></div>
-        {connectionRows.length === 0 ? <div class="card-pad muted">No workspace- or project-scoped connections.</div> : (
-          <table class="tbl">
-            <tr><th>Agent</th><th>User</th><th>Scope</th><th>Project</th><th>Client / device</th><th>Last used</th><th>Status</th></tr>
-            {connectionRows.map((connection) => {
-              const revoked = Boolean(connection.tokenRevokedAt || connection.installationRevokedAt);
-              return (
-                <tr>
-                  <td><div class="name">{connection.installationName ?? connection.tokenName}</div><div class="mono muted small">{connection.installationId ?? connection.tokenId}</div></td>
-                  <td><a href={`/admin/users?${new URLSearchParams({ q: connection.username })}`}>{connection.username}</a></td>
-                  <td><span class={`pill ${connection.scope === 'project' ? 'pill-member' : 'pill-active'}`}>{connection.scope}</span></td>
-                  <td>{connection.projectName ?? (connection.scope === 'team' ? 'All workspace projects' : '—')}</td>
-                  <td class="muted">{connection.clientType ?? 'legacy'} · {connection.deviceLabel ?? 'unknown device'}</td>
-                  <td class="muted">{timeAgo(connection.lastUsedAt) ?? 'never'}</td>
-                  <td>{revoked ? <span class="pill pill-member">revoked</span> : <span class="pill pill-active">active</span>}</td>
-                </tr>
-              );
-            })}
-          </table>
-        )}
+        <div class="card-head"><div><div class="card-title">Agent connections</div><div class="card-note">Counts by client only. Project identities, connection names and device labels are excluded.</div></div><span class="muted small">{workspaceUsage[0]?.n ?? 0} activity events · 30d</span></div>
+        {connectionRows.length === 0 ? <div class="card-pad muted">No workspace- or project-scoped connections.</div> : <table class="tbl">
+          <thead><tr><th>Client</th><th>Recorded credentials</th><th>Not expired or revoked</th><th>Last used</th></tr></thead>
+          <tbody>{connectionRows.map((row) => <tr><td>{row.clientType ?? 'legacy'}</td><td>{row.n}</td><td>{row.active}</td><td><AdminTimestamp value={row.lastUsedAt ? new Date(row.lastUsedAt) : null} /></td></tr>)}</tbody>
+        </table>}
       </div>
     </AppLayout>,
   );
@@ -2875,6 +2683,9 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
             </div>
           </div>
         </div>
+        <p class="card-pad small m0" id="pilot-resume-figure">
+          {resumeFigure(t)}
+        </p>
         {sheet.work.length === 0 ? (
           <div class="card-pad muted">No handoff or assignment in the window.</div>
         ) : (
@@ -2882,11 +2693,11 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
             <tr>
               <th>Created</th>
               <th>Kind</th>
-              <th>Title</th>
               <th>From → to</th>
-              <th>Commit</th>
+              <th>Checkpoint report</th>
               <th>State</th>
               <th>Resumed</th>
+              <th>To resume</th>
               <th>Completed</th>
               <th>Browser replies</th>
             </tr>
@@ -2896,7 +2707,6 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
                 <td>
                   <span class={`pill ${row.kind === 'handoff' ? 'pill-active' : 'pill-member'}`}>{row.kind}</span>
                 </td>
-                <td class="name">{row.title}</td>
                 <td class="small">
                   {row.from}
                   {row.fromOperator ? (
@@ -2907,10 +2717,10 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
                   → {row.to ?? 'anyone'}
                 </td>
                 <td class="mono small">
-                  {row.checkpoint ? row.checkpoint.sha.slice(0, 12) : '-'}
-                  {row.checkpoint?.failed.length ? (
+                  {row.checkpoint ? `${row.checkpoint.reported} test results reported` : '-'}
+                  {row.checkpoint?.failed ? (
                     <div class="small" style="color:var(--red)">
-                      failing: {row.checkpoint.failed.join(', ')}
+                      {row.checkpoint.failed} failing
                     </div>
                   ) : null}
                 </td>
@@ -2918,6 +2728,7 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
                 <td class="muted">
                   {row.resumedAt ? `${timeAgo(row.resumedAt)}${row.verifiedResume ? ' · on commit' : ''}` : '-'}
                 </td>
+                <td class="muted">{row.resumeMinutes === null ? '-' : pilotMinutes(row.resumeMinutes)}</td>
                 <td class="muted">{timeAgo(row.completedAt) ?? '-'}</td>
                 <td>{row.browserReplies}</td>
               </tr>
@@ -2942,27 +2753,25 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
           <table class="tbl">
             <tr>
               <th>When</th>
-              <th>Run</th>
-              <th>Agent</th>
-              <th>Commit</th>
+              <th>Owner</th>
+              <th>Checkpoint</th>
               <th>Tests (reported)</th>
               <th>Provider</th>
             </tr>
             {sheet.deliveries.map((row) => (
               <tr>
                 <td class="muted">{timeAgo(row.at)}</td>
-                <td class="name">{row.task ?? 'untitled run'}</td>
                 <td class="small">
-                  {row.agent} · {row.owner}
+                  {row.owner}
                   {row.operator ? ' (operator)' : ''}
                 </td>
                 <td class="mono small">
-                  {row.commitSha.slice(0, 12)} · {row.kind}
+                  {row.kind}
                   {row.clean ? '' : ' · dirty'}
                 </td>
                 <td class="small">
-                  {row.failed.length ? (
-                    <span style="color:var(--red)">failing: {row.failed.join(', ')}</span>
+                  {row.failed ? (
+                    <span style="color:var(--red)">{row.failed} failing</span>
                   ) : (
                     `${row.passed} passed`
                   )}
@@ -3026,7 +2835,7 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
           <table class="tbl">
             <tr>
               <th>Filed</th>
-              <th>Work</th>
+              <th>Origin / tracker</th>
               <th>State</th>
               <th>Filed by</th>
               <th>Deliveries</th>
@@ -3037,9 +2846,8 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
               <tr>
                 <td class="muted">{timeAgo(row.createdAt)}</td>
                 <td>
-                  <span class="mono small">{row.key}</span> <span class="name">{row.title}</span>
                   <div class="small muted">
-                    {row.project}
+                    {row.origin}
                     {row.tracker ? ` · GitHub ${row.tracker.replace('_', ' ')}` : ''}
                   </div>
                 </td>
@@ -3077,8 +2885,7 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
           <div class="card-title">Connections and first results</div>
           {sheet.connections.map((row) => (
             <p class="small m0">
-              {row.name} · {row.client}
-              {row.device ? ` · ${row.device}` : ''} · {row.owner}
+              {row.client} · {row.owner}
               {row.operator ? ' (operator)' : ''} · connected {fmtDate(row.createdAt)} · last used{' '}
               {timeAgo(row.lastUsedAt) ?? 'never'}
               {row.revoked ? ' · revoked' : ''}
@@ -3108,7 +2915,7 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
           ))}
           {sheet.expansion.projects.map((row) => (
             <p class="small m0">
-              {fmtDate(row.createdAt)} · project {row.name} created
+              {fmtDate(row.createdAt)} · project created
             </p>
           ))}
         </div>
@@ -3317,74 +3124,16 @@ adminRoutes.post('/admin/users/:id/test-access', async (c) => {
 });
 
 adminRoutes.get('/admin/users', async (c) => {
-  const user = c.get('user')!;
-  const env = c.get('env');
-  const db = c.get('db');
-  const all = await db.select().from(users).orderBy(desc(users.createdAt));
-  const memberRows = await db
-    .select({
-      userId: memberships.userId,
-      teamId: memberships.teamId,
-      teamName: teams.name,
-      teamSlug: teams.slug,
-      teamPlan: teams.plan,
-      role: memberships.role,
-    })
-    .from(memberships)
-    .innerJoin(teams, eq(memberships.teamId, teams.id))
-    .orderBy(teams.name);
-  type UserWorkspace = (typeof memberRows)[number];
-  const workspacesByUser = new Map<string, UserWorkspace[]>();
-  for (const r of memberRows) {
-    const rows = workspacesByUser.get(r.userId) ?? [];
-    rows.push(r);
-    workspacesByUser.set(r.userId, rows);
-  }
-  const q = adminFilter(c.req.query('q')).toLocaleLowerCase('en-US');
-  const requestedPlan = adminFilter(c.req.query('plan'), 20);
-  const plan = (planIds as string[]).includes(requestedPlan) ? requestedPlan : '';
-  const membership = ['has', 'none'].includes(c.req.query('membership') ?? '')
-    ? c.req.query('membership')!
-    : '';
-  const auth = ['password', 'github', 'admin', 'blocked', 'test'].includes(c.req.query('auth') ?? '')
-    ? c.req.query('auth')!
-    : '';
-  const list = all.filter((account) => {
-    const workspaceRows = workspacesByUser.get(account.id) ?? [];
-    const haystack = [
-      account.username,
-      account.email ?? '',
-      account.displayName ?? '',
-      ...workspaceRows.flatMap((row) => [row.teamName, row.teamSlug]),
-    ].join(' ').toLocaleLowerCase('en-US');
-    return (
-      (!q || haystack.includes(q)) &&
-      (!plan || workspaceRows.some((row) => row.teamPlan === plan)) &&
-      (!membership || (membership === 'has' ? workspaceRows.length > 0 : workspaceRows.length === 0)) &&
-      (!auth ||
-        (auth === 'password' && Boolean(account.passwordHash)) ||
-        (auth === 'github' && account.githubId != null) ||
-        (auth === 'admin' && isAdminUser(env, account)) ||
-        (auth === 'test' && account.isTest) ||
-        (auth === 'blocked' && !account.passwordHash && account.githubId == null))
-    );
-  });
-
+  const query = parseAdminUserQuery(c.req.query());
+  const directory = await readAdminUsers(c.get('db'), query, c.get('env'));
   return c.html(
-    <AppLayout user={user} active="admin" title="Admin — Users">
-      <div class="page-head">
-        <div>
-          <h1 class="title">Users</h1>
-          <p class="sub">
-            Accounts are people. Plans belong to workspaces, so one user can appear under several
-            workspace plans and roles. Open a user to manage those memberships.
-          </p>
-        </div>
-      </div>
+    <AppLayout user={c.get('user')!} active="admin" title="Admin — Users">
+      <div class="page-head"><div><h1 class="title">Users</h1><p class="sub">Accounts include service identities. Plans belong to workspaces; each membership has its own role. Open an account to manage access.</p></div><a class="btn" href="/admin/teams">Manage workspace plans</a></div>
       <AdminTabs active="users" />
       {c.req.query('error') ? <Banner kind="error" text={c.req.query('error')!} /> : null}
       {c.req.query('ok') ? <Banner kind="success" text={c.req.query('ok')!} /> : null}
-
+      <AdminUsersDirectory query={query} data={directory} />
+      <div style="margin-top:18px">
       <details class="card card-pad" style="margin-bottom:14px"><summary>Create an isolated test account</summary>
         <p class="small muted">No mailbox or emailed codes. Only its own new workspace, no operator access, at most 60 days. Keep synthetic data only; never use a customer identity.</p>
         <form method="post" action="/admin/test-accounts" data-confirm="Create a password-only test identity and its isolated workspace? It has no email recovery and cannot be an operator.">
@@ -3394,74 +3143,10 @@ adminRoutes.get('/admin/users', async (c) => {
           <button class="btn btn-primary" type="submit">Create test account</button>
         </form>
       </details>
-
-      <form class="card card-pad" method="get" action="/admin/users" style="margin-bottom:14px">
-        <div class="row" style="gap:10px;align-items:flex-end;flex-wrap:wrap">
-          <label class="field" style="margin:0;min-width:260px;flex:1">
-            <span>Search users</span>
-            <input class="in" type="search" name="q" value={adminFilter(c.req.query('q'))} placeholder="Username, email or workspace" />
-          </label>
-          <label class="field" style="margin:0;min-width:160px"><span>Workspace plan</span><select class="in" name="plan"><option value="">Any plan</option>{planIds.map((id) => <option value={id} selected={plan === id}>{id}</option>)}</select></label>
-          <label class="field" style="margin:0;min-width:150px"><span>Membership</span><select class="in" name="membership"><option value="">Any</option><option value="has" selected={membership === 'has'}>Has workspace</option><option value="none" selected={membership === 'none'}>No workspace</option></select></label>
-          <label class="field" style="margin:0;min-width:150px"><span>Authentication</span><select class="in" name="auth"><option value="">Any</option><option value="password" selected={auth === 'password'}>Password</option><option value="github" selected={auth === 'github'}>GitHub</option><option value="admin" selected={auth === 'admin'}>Admin</option><option value="test" selected={auth === 'test'}>Test account</option><option value="blocked" selected={auth === 'blocked'}>No sign-in</option></select></label>
-          <button class="btn btn-primary" type="submit">Filter</button>
-          <a class="btn" href="/admin/users">Clear</a>
-          <span class="muted small">{list.length} of {all.length}</span>
-        </div>
-      </form>
-
-      <div class="card scroll-x">
-        <table class="tbl">
-          <tr>
-            <th>User</th>
-            <th>Email</th>
-            <th>Display name</th>
-            <th>Workspace memberships</th>
-            <th>Auth</th>
-            <th>Created</th>
-            <th></th>
-          </tr>
-          {list.map((u) => {
-            const workspaceRows = workspacesByUser.get(u.id) ?? [];
-            return (
-              <tr data-user-row={u.username}>
-                <td class="name"><a href={`/admin/users/${u.id}`}>{u.username}</a></td>
-                <td class="muted">{u.email ?? '—'}</td>
-                <td class="muted">{u.displayName ?? '—'}</td>
-                <td>
-                  {workspaceRows.length === 0 ? <span class="muted">—</span> : (
-                    <div class="row" style="gap:6px;flex-wrap:wrap">
-                      {workspaceRows.map((workspace) => (
-                        <a class={`pill ${workspace.teamPlan === 'free' ? 'pill-member' : 'pill-active'}`} href={`/admin/teams/${workspace.teamId}`} title={`${workspace.teamSlug} · ${workspace.role}`}>
-                          {workspace.teamName} · {workspace.role} · {workspace.teamPlan}
-                        </a>
-                      ))}
-                    </div>
-                  )}
-                </td>
-                <td>
-                  <div class="row" style="gap:6px;flex-wrap:wrap">
-                    {u.isTest ? <span class="pill pill-open">test account</span> : null}
-                    {u.passwordHash ? <span class="pill pill-member">password</span> : null}
-                    {u.githubId != null ? <span class="pill pill-member">github</span> : null}
-                    {isAdminUser(env, u) ? <span class="pill pill-owner">admin</span> : null}
-                    {reviewAccessActive(u) ? <span class="pill pill-open">review access</span> : null}
-                    {!u.passwordHash && u.githubId == null && !isAdminUser(env, u) ? (
-                      <span class="muted small">—</span>
-                    ) : null}
-                  </div>
-                </td>
-                <td class="muted">{fmtDate(u.createdAt)}</td>
-                <td><a class="btn btn-sm" href={`/admin/users/${u.id}`}>Manage</a></td>
-              </tr>
-            );
-          })}
-        </table>
       </div>
     </AppLayout>,
   );
 });
-
 adminRoutes.get('/admin/users/:id', async (c) => {
   const actor = c.get('user')!;
   const env = c.get('env');
@@ -3470,21 +3155,28 @@ adminRoutes.get('/admin/users/:id', async (c) => {
   if (!UUID_RE.test(id)) return c.notFound();
   const account = (await db.select().from(users).where(eq(users.id, id)).limit(1))[0];
   if (!account) return c.notFound();
+  const usageWindow = parseAdminUserQuery(c.req.query()).window;
+  const accountUsage = await readAdminUserUsage(db, id, usageWindow);
   const workspaceRows = await db
-    .select({ team: teams, role: memberships.role, joinedAt: memberships.createdAt })
+    .select({ team: { id: teams.id, name: teams.name, slug: teams.slug, plan: teams.plan }, role: memberships.role, joinedAt: memberships.createdAt })
     .from(memberships)
     .innerJoin(teams, eq(memberships.teamId, teams.id))
     .where(eq(memberships.userId, id))
     .orderBy(teams.name);
   const accessChanges = await membershipHistory(db, { subjectId: id, limit: 50 });
-  const allWorkspaces = await db.select().from(teams).orderBy(teams.name);
+  const allWorkspaces = await db.select({ id: teams.id, name: teams.name, plan: teams.plan }).from(teams).orderBy(teams.name);
   const currentIds = new Set(workspaceRows.map((row) => row.team.id));
+  const workspaceGrants = await activePlanGrants(db, [...currentIds]);
+  for (const row of workspaceRows) {
+    const grant = workspaceGrants.get(row.team.id);
+    if (grant && !grantAppliesToPlan(grant.plan, row.team.plan)) workspaceGrants.delete(row.team.id);
+  }
   const available = allWorkspaces.filter((workspace) => !currentIds.has(workspace.id));
   const authentication = [
-    account.passwordHash ? 'password' : '',
+    account.passwordHash?.startsWith('scrypt:') ? 'password' : '',
     account.githubId != null ? 'GitHub' : '',
     isAdminUser(env, account) ? 'admin' : '',
-  ].filter(Boolean).join(', ') || 'none — sign-in blocked';
+  ].filter(Boolean).join(', ') || 'No password / GitHub; organization or development sign-in may apply';
   const reviewing = reviewAccessActive(account);
   const reviewRefused = reviewing
     ? null
@@ -3506,10 +3198,22 @@ adminRoutes.get('/admin/users/:id', async (c) => {
         <div>
           <div class="overline"><a href="/admin/users">Users</a> / {account.username}</div>
           <h1 class="title">{account.displayName ?? account.username}</h1>
-          <p class="sub">One person, with independently managed roles in each workspace.</p>
+          <p class="sub">One account, with independently managed roles in each workspace.</p>
         </div>
       </div>
       <AdminTabs active="users" />
+
+      <div style={statGrid}>
+        <Stat label="Workspace memberships" value={accountUsage.workspaceCount} note="Roles and plans are managed separately" />
+        <Stat label={`Activity events (${usageWindow}d)`} value={accountUsage.eventCount} note="Retained records attributed to this account, including agents" />
+        <Stat label="Browser sessions" value={accountUsage.activeBrowserSessions} note="Unexpired sessions; not a count of online people" />
+      </div>
+      <form class="inline" method="get" action={`/admin/users/${id}`} style="margin-bottom:14px">
+        <label for="account-usage-window" class="small muted">Usage window</label>
+        <select class="in" id="account-usage-window" name="window">{[7, 30, 90].map((days) => <option value={days} selected={usageWindow === days}>Last {days} days</option>)}</select>
+        <button class="btn btn-sm" type="submit">Update</button>
+      </form>
+      <AdminPrivacyNote />
 
       <div class="grid2">
         <div class="card card-pad">
@@ -3518,8 +3222,11 @@ adminRoutes.get('/admin/users/:id', async (c) => {
             <dt>Username</dt><dd>{account.username}</dd>
             <dt>Display name</dt><dd>{account.displayName ?? '—'}</dd>
             <dt>Created</dt><dd>{fmtDate(account.createdAt)}</dd>
+            <dt>Last successful sign-in</dt><dd><AdminTimestamp value={account.lastSignedInAt} /></dd>
+            <dt>Last retained activity</dt><dd><AdminTimestamp value={accountUsage.lastActivityAt} /></dd>
             <dt>Authentication</dt><dd>{authentication}</dd>
           </dl>
+          <p class="small muted">Sign-in records completed browser authentication, including required verification. Existing accounts without a new recorded sign-in show “Not recorded”. Agent requests and session refreshes do not update it.</p>
           <form method="post" action={`/admin/users/${account.id}/email`} style="margin-top:14px">
             <label class="field"><span>Email (sign-in)</span><div class="inline"><input class="in" type="email" name="email" value={account.email ?? ''} placeholder="none — sign-in blocked" disabled={account.isTest} required /><button class="btn" type="submit" disabled={account.isTest}>Save email</button></div></label>
           </form>
@@ -3651,13 +3358,13 @@ adminRoutes.get('/admin/users/:id', async (c) => {
             {workspaceRows.map((row) => (
               <tr>
                 <td><div class="name"><a href={`/admin/teams/${row.team.id}`}>{row.team.name}</a></div><div class="mono muted small">{row.team.slug}</div></td>
-                <td><span class={`pill ${row.team.plan === 'free' ? 'pill-member' : 'pill-active'}`}>{row.team.plan}</span></td>
+                <td><span class={`pill ${(workspaceGrants.get(row.team.id)?.plan ?? row.team.plan) === 'free' ? 'pill-member' : 'pill-active'}`}>{workspaceGrants.get(row.team.id)?.plan ?? row.team.plan}</span>{workspaceGrants.has(row.team.id) ? <div class="small muted">complimentary · base {row.team.plan}</div> : null}<div><a class="small" href={`/admin/teams/${row.team.id}#plan-grant`}>Manage plan</a></div></td>
                 <td class="muted">{fmtDate(row.joinedAt)}</td>
                 <td>
-                  <form class="inline m0" method="post" action={`/admin/users/${account.id}/memberships/${row.team.id}/role`}>
+                  {row.role === 'member' || row.role === 'owner' ? <form class="inline m0" method="post" action={`/admin/users/${account.id}/memberships/${row.team.id}/role`}>
                     <select class="in" name="role" style="height:32px;font-size:12px">{membershipRoles.map((role) => <option value={role} selected={row.role === role}>{role}</option>)}</select>
                     <button class="btn btn-sm" type="submit">Save role</button>
-                  </form>
+                  </form> : <><span class="pill pill-member">{row.role}</span><div class="small muted">Managed by the organization identity administrator</div></>}
                 </td>
                 <td><form class="inline m0" method="post" action={`/admin/users/${account.id}/memberships/${row.team.id}/remove`} data-confirm={`Remove ${account.username} from ${row.team.name}? Their team/project-scoped agent credentials stop working immediately. This does not delete the account or its other memberships.`}><button class="btn btn-sm btn-danger" type="submit">Remove</button></form></td>
               </tr>
@@ -3673,7 +3380,7 @@ adminRoutes.get('/admin/users/:id', async (c) => {
         <MembershipHistoryCard
           rows={accessChanges}
           title="Access history"
-          note={`Every workspace this person joined, changed role in or lost, newest first (up to 50). ${MEMBERSHIP_LIMITS}`}
+          note={`Every workspace this account joined, changed role in or lost, newest first (up to 50). ${MEMBERSHIP_LIMITS}`}
           withWorkspace
           withSubject={false}
         />
@@ -4041,7 +3748,7 @@ adminRoutes.post('/admin/users/:id/demo-workspace', async (c) => {
   return back(`Built ${result.team.name} (${result.team.slug}) for ${account.username}, with ${result.agents.join(', ')}.`, true);
 });
 
-adminRoutes.post('/admin/users/:id/email', async (c) => {
+adminRoutes.post('/admin/users/:id/email', uuidParams('id'), async (c) => {
   const actor = c.get('user')!;
   const db = c.get('db');
   const id = c.req.param('id');
@@ -4397,7 +4104,7 @@ adminRoutes.post('/admin/crm', async (c) => {
   return back(`${parsed.values.name} added to the pipeline.`, true);
 });
 
-adminRoutes.post('/admin/crm/:id/update', async (c) => {
+adminRoutes.post('/admin/crm/:id/update', uuidParams('id'), async (c) => {
   const user = c.get('user')!;
   const db = c.get('db');
   const back = (msg: string, ok = false) =>
@@ -4414,7 +4121,7 @@ adminRoutes.post('/admin/crm/:id/update', async (c) => {
   return back(`${parsed.values.name} updated.`, true);
 });
 
-adminRoutes.post('/admin/crm/:id/status', async (c) => {
+adminRoutes.post('/admin/crm/:id/status', uuidParams('id'), async (c) => {
   const user = c.get('user')!;
   const db = c.get('db');
   const back = (msg: string, ok = false) =>
@@ -4440,7 +4147,7 @@ adminRoutes.post('/admin/crm/:id/status', async (c) => {
   return back(`${updated[0]!.name} moved to ${status}.`, true);
 });
 
-adminRoutes.post('/admin/crm/:id/delete', async (c) => {
+adminRoutes.post('/admin/crm/:id/delete', uuidParams('id'), async (c) => {
   const user = c.get('user')!;
   const db = c.get('db');
   const back = (msg: string, ok = false) =>

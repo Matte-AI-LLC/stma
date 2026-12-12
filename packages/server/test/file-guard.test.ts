@@ -39,6 +39,10 @@ it('retains only reported session identity, never prompt, tool input, output or 
   expect(retainedHookPayload(payload)).toEqual({ session_id: 'a', agent_id: 'child', hook_event_name: 'PostToolUse' });
   expect(hookSessionIdentity(payload)).not.toBe(hookSessionIdentity({ session_id: 'a', agent_id: 'other' }));
   expect(() => hookSessionIdentity({})).toThrow(/session identity/);
+  for (const agent_id of ['', '   ', 'x'.repeat(301), 17, {}]) {
+    expect(() => hookSessionIdentity({ session_id: 'a', agent_id })).toThrow(/invalid child agent identity/);
+  }
+  expect(hookSessionIdentity({ session_id: 'a', agent_id: null })).toBe(hookSessionIdentity({ session_id: 'a' }));
 });
 it('uses event-correct model context and installs a synchronous deny-capable hook', () => {
   for (const target of ['codex', 'claude-code'] as const) {

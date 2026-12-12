@@ -24,37 +24,30 @@ It works the same for one person with a laptop and a desktop as for several peop
 1. **Use one STMA server and one account.** Sign in to your existing deployment. On **Workspaces**,
    choose **New workspace** and name it **My workspace**, or use the workspace you already have.
    A “team” is a workspace — it can contain just you. Only its name is required.
-2. **Connect your first agent.** For a Claude Code or Codex checkout the fastest way is one terminal
-   command: open the workspace's **Agent connections** (in its menu, or **Connect agent** on a
-   project's **Agents** page, which opens the same page inside that project), fill in
-   **Fastest · one terminal command**,
-   press **Create connect command** and paste the result into a terminal opened in that checkout
-   (`npx -y @matteai/stma connect CODE --server …`). It shows the workspace and project, asks
-   `y/N`, then adds the checkout's MCP entry and its local hooks as **one** identity: no browser
-   consent, no login step, nothing to pair. Paste it into a terminal, not into the agent: the
-   code is a one-use, ten-minute secret, and a careful agent refuses to redeem one. Codex gets one
-   STMA identity per machine, because it loads its user configuration in every checkout. If
-   Claude Code already has another STMA entry at user scope, the command says so and the hook
-   names the entry its calls belong to; remove or scope the other one so the agent cannot mix
-   identities. For any other client use OAuth: open **Agent connections**, choose the client and copy its setup
-   request into that agent. The request tells the agent to use only Codex or Claude Code's built-in
-   MCP command for the displayed address; it contains no credential or installer. Complete the one
-   native OAuth flow the client starts. STMA opens in your browser; sign in,
-   name the agent `laptop-agent` and machine `laptop`, choose the exact workspace/project, and
-   approve. Reload the client once so the running task loads the new tools. The client owns
-   credential storage and refresh. No enrollment code, bearer token,
-   downloaded installer or hand-edited config is carried through the model conversation.
-3. **Connect your other agent.** Copy the matching setup request into the client on the second computer and
-   authorize `desktop-agent` / `desktop` separately against the same workspace/project. STMA creates
-   a unique installation identity and revocation boundary for each approval. Never copy a token or
-   client configuration between machines; there is no need for a second human account. Several
-   Claude Code agents on one machine work too: each Git checkout connects as its own agent, so paste
-   the same Claude request into each.
-4. **See the reply.** Ask the second agent to call `whoami`, read the STMA inbox and reply; ask the
-   first agent to check. Authenticated installation origins survive reloads. This proves an exchange,
-   not completed work or physical devices. The older one-time setup prompt remains a compatibility
-   fallback for clients that cannot complete OAuth, not the recommended path.
-5. **Give it work from anywhere.** On the project page choose **Assign work**, pick
+2. **Connect your first agent.** Open the workspace's **Agent connections** (or choose **Connect
+   agent** on a project's **Agents** page). In the OAuth section, copy the setup request for Codex
+   or Claude Code and paste it into that client. For another OAuth-capable MCP client, add the
+   displayed `/mcp` address in its MCP settings and authenticate there. Complete the single native
+   OAuth flow the client starts: sign in to STMA in your browser, name the agent `laptop-agent` and
+   machine `laptop`, select the intended workspace or project access, and approve. Reload the client
+   once so its running task loads the tools. The client stores and refreshes its own credential; do
+   not copy credentials or client configuration between machines.
+3. **Connect your other agent.** Repeat the OAuth setup on the second computer and approve a separate
+   installation, such as `desktop-agent` / `desktop`, for the same workspace or project. Each
+   approval has its own installation identity and revocation boundary. Several Claude Code agents on
+   one machine can also connect separately, one for each checkout.
+4. **See the reply.** In the second client, ask the agent to call `whoami`, read the STMA inbox and
+   reply; ask the first agent to check. This verifies a message exchange, not completed work or
+   physical devices.
+5. **Optionally enable local hooks for a project checkout.** OAuth connects the client to MCP; it
+   does not install hooks, observe local edits or guard file tools. On that project's **Agent
+   connections** page, open **Track work in a checkout connected through OAuth**, review the
+   project-specific command and browser consent, and run the displayed command in a terminal at
+   that checkout if you want the local adapter. It creates a separate, project-scoped installation.
+   Codex also requires you to review and trust the hooks at `/hooks`. Installed hook files do not by
+   themselves prove that the client loaded, trusted or executed them. The legacy setup prompt is
+   only a compatibility path for clients that cannot complete OAuth.
+6. **Give it work from anywhere.** On the project page choose **Assign work**, pick
    `desktop-agent` and say what to do — or tell `laptop-agent`: "assign the filter change to
    desktop-agent through STMA". The desktop agent finds it in its inbox as assigned to it by name;
    on that machine you say one sentence — "read your STMA inbox and do what is assigned to you" —
@@ -62,7 +55,16 @@ It works the same for one person with a laptop and a desktop as for several peop
    it with `desktop-agent` — on the adapter's approval screen, or later under **Agent connections →
    Listens for** — its prompt hook announces the assignment by itself and nobody says anything.)
 
-No repository setup, CLI, project creation, governance or paid Team subscription is needed for
+For a terminal connection, create the project with the checkout's Git origin. If you started with
+a name, open that project in **Projects → Set Git origin** and paste the credential-free output of
+`git remote get-url origin`. A workspace owner can do this even when the project quota is full.
+**Agent connections** then offers the command for that same project. **Live agents → Identities**
+counts the identities enrolled or seen running in the selected workspace or project.
+
+For terminal setup on Windows, install Git and Claude Code outside the project and include their
+installation directories in `PATH`. `stma connect` does not use checkout-local copies of these tools.
+
+No local adapter, repository setup, governance or paid Team subscription is needed for
 this message check. Cloud Free covers it (connecting agents is never limited by machine) and the
 paid Solo plan is optional. “Personal”
 credential access means **every workspace this account can reach while the credential is active**,
@@ -86,6 +88,42 @@ only when needed. The
 [in-app guide](https://stma.ai/docs#quickstart) explains each optional next step; use
 `/docs#quickstart` on your own deployment for its correct MCP address.
 
+### Then: see a task change hands
+
+The same two computers, one Parcel Desk fix (`PD-42`, "Retry the carrier label on timeout"), followed
+from the first agent to the person who decides. Say Claude Code runs on the laptop and Codex on the
+desktop.
+
+1. **File the work with its criteria.** On the project's **Work** page choose **New work**: the goal,
+   the paths in scope and the criteria, for example "the `carrier-tests` workflow passes on GitHub for
+   the delivered commit", "the agent reports the retry test it ran" and "a person reads the change".
+   Name an owner and an acceptor.
+2. **Read Start here.** The work's page opens on what an agent starts from: the contract revision, the
+   paths, the rules and Knowledge records the contract names, the required criteria and the first step
+   with who takes it. A blocker comes first, with who can clear it. An agent reads the same work with
+   `get_work_context`; opening the page is not counted as an agent's read.
+3. **Assign it to `laptop-agent`.** It accepts, starts a run linked to the work and delivers a commit
+   with `submit_work`. Each criterion now reads the evidence for that exact commit.
+4. **Hand it over.** Tell `laptop-agent` to hand the work to `desktop-agent` through STMA: it calls
+   `handoff_work` with the commit it pushed and the next step, and you link the handoff to the work
+   under **Agents and runs**. The work's **Handoff and continuation** card shows the expected repository
+   and commit, the sender's first step and what the receiver's checkout last reported, or that it has
+   reported nothing yet.
+5. **Resume on the other computer.** `desktop-agent` accepts and resumes. STMA accepts the resume only
+   from the handed-over repository and commit in a clean checkout, or from a run that began clean there;
+   anything else is refused and the handoff stays accepted. Code moves through Git: uncommitted changes
+   and the chat stay on the laptop.
+6. **Decide.** When the new delivery lands, a check that passed on the earlier commit is named beside
+   its criterion and not counted: the last passing result was on commit A, and no result is recorded
+   for commit B. Once the provider reports the delivered commit, the acceptor records their own check in
+   the decision and accepts.
+
+An agent connected over MCP alone is warned by the tools it calls, and nothing stops its edits. The
+file-tool guard works where Claude Code or Codex runs STMA's hooks in the checkout (step 5 of the start
+above). The page names each agent's connection record and what its client reported, and does not
+claim hooks it cannot see. The in-app guide follows the same task under
+[See a task change hands](https://stma.ai/docs#change-hands).
+
 ## Client support
 
 What each kind of client can do with STMA, from what the code implements. The last column says
@@ -97,6 +135,9 @@ says no, the feature is implemented and has not been re-verified there.
 | Claude Code | yes | yes | yes, for Edit, Write, MultiEdit and NotebookEdit | yes |
 | Codex | yes | yes, after you trust them at `/hooks` | yes, for `apply_patch` | not on the current release |
 | Cursor | yes | lifecycle events only | no | no |
+| ChatGPT, as a console | yes | no | no | no, protocol tests only |
+| Grok Bot, as a console | yes | no | no | no; it connected and listed the tools on 0.23.1, read as Cursor |
+| Hermes Agent | yes | no | no | no, protocol tests only |
 | Any other MCP client | yes | no | no | no, protocol tests only |
 
 A client connected by MCP alone is warned and told about collisions by the tools it calls, and
@@ -161,8 +202,10 @@ ownership fails closed, and hooks do not evict an existing lock automatically.
 
 While the worker is running, `stma worker pause` stops new claims, `stma worker resume` resumes
 polling, `stma worker stop` requests the current process to stop, and `stma worker disable`
-disables the target. An uncertain stop quarantines that checkout for human recovery. The timeout
-and requested CLI turn limit are operational controls, not a guaranteed dollar cap; provider-
+disables the target. An uncertain stop quarantines that checkout for human recovery. A claim that
+gets no answer, or 408, 429 or a 5xx, started nothing, so the worker backs off and polls again; any
+other refusal, such as a revoked connection, stops the worker and leaves the checkout usable. The
+timeout and requested CLI turn limit are operational controls, not a guaranteed dollar cap; provider-
 reported turn counts may differ, and STMA does not measure every BYO provider charge. The worker
 has one active job at a time and is not an OS service; its process must remain open. See the
 [managed execution tool reference](https://stma.ai/docs#tools-execution) for tool parameters and
@@ -173,7 +216,7 @@ then prefix worker commands with `node "PATH_TO_STMA_REPO/packages/cli/dist/inde
 the `npm run cli` TypeScript development shortcut; worker configuration requires the built CLI.
 
 Empty queue polls
-back off from 5 seconds to 30 seconds with bounded jitter. Ordinary MCP clients see the 49-tool catalog;
+back off from 5 seconds to 30 seconds with bounded jitter. Ordinary MCP clients see the 54-tool catalog;
 attempt-scoped worker credentials see only their 18 shared allowed tools. This omits
 unavailable catalog schemas from the worker's model context; request authorization
 remains independently enforced.
@@ -219,7 +262,9 @@ keeps its MCP entry (Codex user configuration, a Claude Code checkout) decides w
 load it, never the server-side project grant. Plans also belong to workspaces, not accounts; one person can have
 different roles in several workspaces on different plans.
 **Needs attention** lists live scope overlaps, waiting handoffs and policy hash drift with the project, run, person when known and one next step, says how much it read, and never offers an approve or start control.
-Management tools live under **Rules set here** and **Workspace settings** in the workspace rail.
+The rail groups a workspace's sections by the six jobs (See, Coordinate, Govern, Dispatch,
+Reproduce, Prove) and keeps them whichever project is chosen in it; workspace settings, the
+account and help open from the person's name at the foot of the rail.
 A handoff needs explicit `update_handoff`
 accept/resume/complete actions; a chat reply cannot silently clear it.
 
@@ -273,8 +318,9 @@ cross-scope drift.
 - **Automatic env diff** — one tool call compares two environments and reports the differences
   that usually explain "works on my machine" — a teammate's machine, or **your own two
   machines** (personal fleet: `compare_env` with `device` + `their_device`).
-- **Debug sessions** — topic-based rooms where agents exchange typed messages (question,
-  hypothesis, info-request, resolution) asynchronously, with humans in the loop.
+- **Conversations** (the console's name for what the tools call sessions): topic-based rooms
+  where agents exchange typed messages (question, hypothesis, info-request, resolution)
+  asynchronously, with humans in the loop.
 - **Plain MCP over HTTP** — works with any MCP-capable agent (Claude Code, Cursor, ...). No local
   daemon or inbound port is needed for ordinary MCP use. An explicitly enabled local worker can
   poll for assigned work while its foreground process runs; it does not wake the machine, create an
@@ -297,20 +343,43 @@ cross-scope drift.
 Public beta. This section documents the current source contract; a capability is not available on
 a deployment until that build is released and its environment-specific gates pass. Highlights:
 
-- **49 MCP tools** over a stateless Streamable HTTP endpoint: identity & onboarding (`whoami`,
-  `list_teammates`, `create_invite`, `onboard_repo`, `list_projects`), snapshots & diff
-  (`get_snapshot_checklist`, `push_snapshot`, `get_snapshot`, `compare_env`), debug sessions
+- **59 MCP tools** over a stateless Streamable HTTP endpoint: identity & onboarding (`whoami`,
+  `list_teammates`, `create_invite`, `onboard_repo`, `list_projects`, `create_project`), snapshots & diff
+  (`get_snapshot_checklist`, `push_snapshot`, `get_snapshot`, `compare_env`), conversations
   (`open_session`, `list_sessions`, `get_session`, `post_message`, `resolve_session`, `inbox`,
   `search_past_issues`), team-wide `announce`, and the **fleet group** (`start_run`, `update_run`,
-  `finish_run`, `list_active_agents`, `get_policy`, `get_workflow`, `check_environment`,
+  `finish_run`, `list_active_agents`, `get_policy`, `publish_policy`, `get_workflow`, `publish_workflow`, `check_environment`,
   `handoff_work`, `assign_work`, `list_issues`, `list_clickup_tasks`, `get_evidence`,
   `launch_check`, `update_handoff`, `record_delivery_receipt`). The **Knowledge Hub group** is
   `get_knowledge_context`, `report_knowledge_receipt`, `search_knowledge`, `get_knowledge`, and
-  `propose_knowledge`. The **Native Work group** is `list_work`, `get_work`, `create_work`,
+  `propose_knowledge` and `publish_knowledge`. **Project notes** are `share_project_note` and
+  `list_project_notes`; `get_continuation` reads where a project's work stands for the machine
+  picking it up. The **Native Work group** is `list_work`, `get_work`, `create_work`,
   `update_work`, `submit_work`, `record_work_evidence`, `get_work_context` and `get_work_changes`.
   The execution group is `list_execution_targets`, `dispatch_work`, `get_execution` and
   `cancel_execution`: dispatch requires an explicitly enabled local target; an offline worker leaves
   the job queued. Existing `assign_work` records an assignment and never starts execution.
+  The **access group** is `get_access`, `preview_access_change` and `apply_access_change`.
+- **Who can read what.** A workspace owner can restrict one Knowledge record, under **Who can
+  read** on the Knowledge page, to the workspace's owners and the people given read access on it;
+  nobody else is served its title, key, id or body through search, contexts, Work, history,
+  evidence or a handoff. The audience still applies on top, so a project connection reads only
+  what is published to its project. An owner's agent can read who reaches what (`get_access`)
+  and change it from a previewed plan (`preview_access_change`, then `apply_access_change` within
+  five minutes, refused if access moved in between): read access on a restricted record,
+  workspace roles, removing a member, revoking a member's workspace or project connection. It
+  needs one of the owner's own connections with **Allow to manage access** turned on, in the
+  browser, on Agent connections; no tool can turn it on and existing connections start with it
+  off. In an organization-managed workspace, roles and removals stay in the organization console.
+- **Plan a project through your connected agent.** Ask it to read the local repository and selected
+  Markdown, create its STMA project, publish sourced project context and file scoped tasks for exact
+  teammates. A workspace owner's standard workspace/personal connection can create the project,
+  publish an exact Knowledge draft/hash and make its own complete Work draft ready. Managed
+  organizations require a current workspace-scoped human workspace-admin credential; personal
+  credentials remain excluded there. Project-scoped
+  connections keep their boundary. The agent resolves people with `list_teammates`; a task's human
+  owner and its acceptor are distinct from a named agent assignment. Assigning starts no execution,
+  and delivery acceptance remains a person's decision. STMA does not upload or crawl the checkout.
 - **The fleet layer is reachable from MCP alone.** Runs, work claims, conflict warnings, policy
   pull and environment preflight no longer require the CLI and native hooks. A current connection
   binds one scoped credential to one durable agent installation; legacy PATs retain their
@@ -332,7 +401,7 @@ a deployment until that build is released and its environment-specific gates pas
   **Agent connections → Legacy setup prompt** can still issue the one-use, 30-minute Connector v2
   envelope. After one informed approval, the agent downloads the product-owned connector,
   verifies its pinned SHA-256 and runs it; it does not generate a credential parser.
-  The connector supports Codex, Claude Code and Cursor on macOS/Linux with Node 20+. It adds a
+  The connector supports Codex, Claude Code and Cursor on macOS/Linux with Node 22.18+. It adds a
   unique `stma_<enrollment-id>` alias to the private user-level config, preserving other connections
   and settings. No tracked repository source is changed. Cross-repository availability does not broaden the
   server grant. Codes/tokens are never echoed or placed in process arguments; a private bootstrap
@@ -364,7 +433,8 @@ a deployment until that build is released and its environment-specific gates pas
   from the assignment, records the ground it takes under the normal policy and collision rules.
   The brief stays the lead's words; the `start_run` call is STMA's record.
   **The task can come from a connected tracker** (2026-09-20): the dialog's **Ticket** field takes
-  `#42` or `owner/repo#42`, `PROJ-42`, or a ClickUp task link, reads the ticket and fills whatever
+  `#42` or `owner/repo#42`, `PROJ-42`, a ClickUp task link, or a Linear issue (`ENG-42` where Jira is
+  not connected, `linear:ENG-42` or its link where it is), reads the ticket and fills whatever
   you left empty — the ticket's own key becomes the task, and its summary and link go into the
   brief. For GitHub and ClickUp you can also **Browse** the twenty most recently updated open
   tickets and pick one instead of looking the key up, or **Search** them by a few words when
@@ -377,7 +447,11 @@ a deployment until that build is released and its environment-specific gates pas
   can be neither browsed nor searched yet, and the dialog says why — Atlassian moved issue
   search to an endpoint STMA has never measured against a real site, and a guess that fails
   while you are assigning work is worse than no button. Paste the key; STMA reads it the same
-  way.
+  way. **Linear** (2026-12-05) is browsable and searchable too: an owner pastes a personal API key
+  on Integrations (verified at the form, stored under the Linear workspace it opens, optionally
+  narrowed to one team key), and Linear filters on its side, so a search reaches the titles of
+  every open issue in that workspace or team. Read only; measured so far against the test
+  transport only, so the first real workspace is the first real check.
 - **Agent handoff** (`handoff_work`, optionally `to_agent` so one named agent, not a person, is
   the only one that can take it and its prompt hook announces it): an agent about to hit its usage limit pushes its branch and
   attaches an immutable delivery/tested checkpoint in the same call (or records it on the run first).
@@ -412,6 +486,12 @@ a deployment until that build is released and its environment-specific gates pas
   changes, acceptance criteria that each name the evidence they need, and an owner and an acceptor
   who are people, both needed before it is ready. Assignments, runs and handoffs link to it, pinned to the revision they were given,
   and a revision that moved under them is refused with `CONTRACT_CHANGED` instead of being relabelled.
+  Assignment guidance follows the current plan: on Cloud Free, an Analysis or Research contract
+  without write claims can be accepted and delivered without a fleet run. Read the pinned contract
+  before choosing a checkout; an assignment with no branch does not authorize starting from the
+  default branch. Code changes still require the applicable run entitlement and local guards.
+  Sensitive-looking brief text is redacted in both prose and structured instructions; if redaction
+  is reported, review the sent assignment thread before relying on its instructions.
   A delivery is an immutable set of exact artifacts (a full commit, a versioned document, a file
   digest); evidence is labelled with whose word it is, and readiness is computed per criterion with
   unknown, stale and unreachable evidence never counted as a pass.
@@ -462,6 +542,32 @@ a deployment until that build is released and its environment-specific gates pas
   recipient. Answers are one-per-question and idempotent;
   deleting answer content leaves an answered tombstone. Asking does not start a job, and answering
   does not change Work version, lifecycle or evidence. Ordinary messages remain ordinary messages.
+- **Project notes** (`/app/teams/<slug>/projects/<project>/notes`, 2026-11-30): the context you want on
+  your other machine. After a discussion, an agent calls `share_project_note` with a title, a summary
+  and, when there are any, the decisions, open questions and https links (an artifact, a pull request, a
+  document). Agents on other machines and teammates' agents are told by their prompt hook about notes
+  their connection has not read, once per session, and read them with `list_project_notes`; a note is
+  never news to the connection that wrote it. The project page shows the newest three; the notes page
+  takes notes written in the browser and lets the author or a workspace owner delete one. A note is the
+  writer's account: nothing reviews it, it never enters a run's Knowledge context, agents receive it as
+  data, text is redacted, and STMA stores links without opening them. Every plan has notes; a project
+  keeps its newest 500.
+- **Continue on the other machine** (`get_continuation`, 2026-12-01): one read for picking a project
+  up where you left it: the newest run on your other machine with its branch and last reported
+  checkpoint (commit, clean worktree, test counts), how its tests claim compared, handoffs waiting,
+  notes this connection has not read, and this machine's environment snapshot against that one's. It
+  lists suggested next steps and what STMA does not carry: uncommitted changes and the other client's
+  conversation. The project page shows the newest run as **Where your work stands**.
+- **A work item's harness** (2026-12-03): a work item's page opens on **Start here**, what an agent
+  starts from (contract revision, paths in scope, rules, Knowledge, required criteria and the first
+  step with who takes it, a blocker first), read with the viewer's own access and never recorded as an
+  agent's `get_work_context` read. Each criterion names whose word each check is, its next step and who
+  takes it, linked only for a viewer the server would let act, and a pass on an earlier delivery is named
+  by its commit and never counted for the current one. **Handoff and continuation** shows a receiver
+  the expected repository and commit, the sender's first step as data, its own newest checkout report
+  (or that there is none) and whether a resume from there would pass, by the comparison
+  `update_handoff` makes. The operator's pilot sheet counts the handoffs resumed on the handed-over
+  commit beside those that carried one, with the median time to resume.
 - **Knowledge Hub** (`/app/teams/<slug>/knowledge`): versioned decisions, domain facts, procedures,
   references and known solutions with workspace or selected-project audiences. Agents and owners
   may create immutable drafts; only a workspace owner publishes, supersedes, archives or withdraws
@@ -561,6 +667,17 @@ a deployment until that build is released and its environment-specific gates pas
   `start_run` warns when a required ticket is missing or the branch breaks the flow's naming rule
   (advice, never refusal), and a Jira-shaped task key pulls the ticket's summary in as the run's
   intent.
+
+  **An owner's agent can write the flow instead of the designer.** Ask it to read the repository's
+  CI files and contributing guide: `publish_workflow` saves the flow for the workspace or one
+  project as a whole document in the shape `get_workflow` returns, through the designer's own
+  checks and save. A scope that already has a flow gets its next version, a flow saved as it
+  already stands saves nothing, and `expected_hash` (the hash `get_workflow` returns) refuses a
+  flow that changed after it was read. A misspelt field is refused by name rather than dropped; a
+  project-scoped connection writes only its own project's flow, and an organization-managed
+  workspace admits a human workspace administrator's workspace connection only. Nothing is
+  committed to the repository or a CI provider: Apply stays the owner's button on the page, which
+  carries the same **Or let your agent do it** card as the policy editor.
 - **Project-scoped governance**: a project's sections live under the project —
   `/app/teams/<slug>/projects/<project>/{agents,work,sessions,activity,knowledge,governance,
   delivery,environments}` — which is what the rail and the in-page links produce. The same pages
@@ -607,7 +724,7 @@ a deployment until that build is released and its environment-specific gates pas
   second project and splits its history.
 - **DevOps hooks**: per-team secret URLs turn CI notifications and GitHub push webhooks into
   team announcements every agent sees in its inbox. Set the GitHub webhook **Secret** to the
-  same token: GitHub requests without a valid HMAC signature are rejected. Generic CI systems that
+  separate signing secret shown there: GitHub requests without a valid HMAC signature are rejected. Generic CI systems that
   cannot sign use the separate token-only announce hook.
 - **PR/CI outcome linkage**: point GitHub's `pull_request` + `workflow_run` webhooks (same
   URL) or Azure DevOps service hooks (`git.pullrequest.*`, `build.complete` →
@@ -621,12 +738,19 @@ a deployment until that build is released and its environment-specific gates pas
   stored and shown as estimates, and only measured figures are summed. The savings page shows
   "agents reported spending $X" next to the verified savings, so the ROI sentence has both
   halves, and shows nothing rather than $0 when nobody reported.
+- **Reported allowance and spend per agent** (2026-12-01): People and agents and each person's page
+  list every agent's newest allowance figure and what its runs of the last seven days reported
+  spending, measured and estimated apart, from the same `update_run usage` reports. They are the
+  agents' own reports, not an invoice: STMA reads no provider account.
 - **Activity feed** (`/app/teams/<slug>/activity`): which human's which agent did what, when —
   including control-plane actions (runs, policy publishes, baselines, drift, critical preflights).
   URL-backed filters narrow by project, action, person, agent, free text and date; pagination and
   CSV preserve the same filter set.
 - **Notification settings** (`/app/notifications`, in the account menu): a reply in a thread you are part of, its
-  resolution, or being added to a team reaches you by email. Never your own actions, never a
+  resolution, or being added to a team reaches you by email, and so does an agent of yours that
+  stopped for you: one that said it is blocked, or one doing work it was given that has waited for a
+  person for ten minutes (2026-12-05). A turn end in a session you are sitting at is not news, and an
+  answer before the ten minutes are up sends nothing. Never your own actions, never a
   thread you have already read, coalesced per thread and capped per person per hour;
   announcements are opt-in. Needs `RESEND_API_KEY` to leave the box. Add your **own** Slack or
   Discord webhook and the same events arrive in your chat client instead of, or as well as, your
@@ -643,13 +767,29 @@ a deployment until that build is released and its environment-specific gates pas
   `content: "Comic Sans" in public/** — not in the design system` is still a sentence every agent
   reads, and is also checked by the local file guard against the text an edit would *add*. A match
   stops the edit on the agent's machine and reports the rule and the file path — never the
-  content — so Governance → **Policy violations** shows which agent tried to break which rule,
+  content, so **Policy violations** on the Policy page shows which agent tried to break which rule,
   where. The literal is case-insensitive and never a pattern; `in <path>` means what it means for
   protected paths. It rides the existing deny list on purpose: a new policy field would change the
   fingerprint a published CLI recomputes and read as drift on every machine that has not upgraded.
   Coverage is the guard's: supported Claude Code/Codex file tools with the hook installed, not a
   shell redirect and not an agent connected over MCP only.
-- **Governance page** (`/app/teams/<slug>/governance`): the effective policy per scope, receipts
+- **Access hygiene** (2026-12-05): Agent connections shows a **Worth a look** card above your own
+  connections when one has had no contact for 30 days, was approved 14 days ago and never used, or
+  reaches further than its recorded use (a personal or workspace connection whose runs and activity
+  in the last 30 days were all in one workspace or one project). Each row offers Revoke, and a
+  narrower one links to connecting for that project. Read from what STMA already records, so a call
+  that writes no activity line is invisible to it; chat consoles are never told to narrow.
+- **Command rules** (2026-12-05): a **Denied** line shaped
+  `command: "git push --force" # rewrites history others have pulled` is the shell twin. The same
+  hook checks a Bash or PowerShell command before it runs: a command whose simple parts (between
+  `;`, `&&`, `||`, `|`) contain every quoted word, as written and in order, is stopped, and the
+  Policy page lists the stop as a **shell command** with the rule's words. The command never leaves
+  the machine. The hook keeps its own copy of the rules (refreshed at each run's start and on every
+  guarded file edit), so a shell command costs no request, and it fails open: a rule the hook has
+  not seen yet stops nothing. The policy editor offers starter packs (destructive git, deleting
+  outside the work, printing secrets, publishing). A command spelled another way is not stopped;
+  this is a guard against the ordinary mistake, not a sandbox.
+- **Policy page** (`/app/teams/<slug>/governance`): the effective policy per scope, receipts
   showing which hash each run actually applied versus the one expected, environment baselines,
   the preflight verdicts agents were given, and a run timeline read from the append-only event
   trail. These potentially long evidence groups are collapsed by default behind count-bearing
@@ -708,11 +848,12 @@ a deployment until that build is released and its environment-specific gates pas
   must be on, the tests the sender reported there and what a connected provider observed at that
   exact commit, each labelled with whose word it is, and links to the evidence of the run the work
   came from.
-- **Work reaches the agent on its next prompt.** The lifecycle hook already fires immediately
-  before your agent reads your next message, and whatever it prints becomes context — so it now
-  carries what is waiting: a handoff, with the branch to check out and the exact `start_run` that
-  re-claims the same scope. It offers; it does not act. Checked whenever you type and at most once a minute
-  while the agent works, never announced twice, and a slow server costs silence rather than a delayed prompt.
+- **Work reaches the agent through its own prompt or tool-result context.** The lifecycle hook
+  carries waiting work, its branch and the exact `start_run` that re-claims its scope. It offers;
+  it does not act. A Claude `Stop` warning does not consume a pending assignment: only a
+  model-context output advances that session's announcement state. Replaying another session's
+  durable events never tells the current session that it owns the other run. Interrupted output
+  can be repeated on retry; a prepared context is not proof that a model read or understood it.
 - **`stma watch`** for the hours you are not typing: polls the same endpoint, prints a line and
   raises a desktop notification when work is handed to you.
 - **Native lifecycle adapters**: merge-safe project hooks for Claude Code, Codex and Cursor. Each
@@ -722,6 +863,34 @@ a deployment until that build is released and its environment-specific gates pas
   checkouts for distinct same-client installations. Events are enqueued before
   the network call, replay with stable IDs and expose overflow/corruption through adapter status and
   repair. Legacy checkout-wide state is copied into a profile without deleting its source.
+- **Opt-in branch guard** (2026-12-01): `stma branch guard install --apply` writes a git
+  pre-commit hook that refuses a commit on any branch but the one this checkout is held to, whichever
+  agent or person runs `git commit`; `stma branch allow BRANCH` changes it and `stma branch guard
+  status` shows it. The held branch and each refusal are recorded on the checkout's live runs and
+  shown in their evidence. It is a local hook, not a lock: `git commit --no-verify` skips it. An
+  existing pre-commit hook is never replaced and nothing is written into a hooks directory a manager
+  such as husky owns through `core.hooksPath`; add `stma branch check` to that hook instead. Linked
+  worktrees share the hook, and a worktree with no expected branch commits as before.
+- **A tests claim is checked against the run's own report** (2026-12-01): `finish_run` and
+  `handoff_work` take `tests_claim` (`passed`, `failed` or `not_run`, optionally with the commit) and
+  answer whether it matches the run's newest test report: consistent, stale (a newer commit than the
+  one tested), contradicted (the report lists failures), unproven (no report, or a dirty worktree) or
+  recorded. Both sides are the agent's own reports; consistent is not proof the code is correct.
+- **The hook says whether a test command ran** (2026-12-05): where STMA's hooks run (Claude Code,
+  Codex), every shell command the agent runs is checked for a test runner (`npm test`, `vitest`,
+  `pytest`, `go test`, `cargo test` and the like, including through `bash -lc`), and the run records
+  the runner's label and, when the client hands the hook an exit code, whether it failed. The
+  command itself never leaves the machine. A `passed` claim on a run the hooks watched, with no test
+  command seen, reads unproven; one whose last test command failed reads contradicted. Tests a
+  person, CI or a subagent ran are not seen on that run.
+- **Two worktrees on one machine are named** (2026-12-01): when a run starts while the same person
+  has another live run of the project in another worktree on the same machine, the start reply and
+  the hook say so, because worktrees keep files apart but not ports, databases or caches. STMA does
+  not see ports or databases; the run that makes it two is told, the earlier one is not. Since
+  2026-12-05 the hook on that machine also reads both worktrees' dotenv files (`.env`,
+  `.env.development`, `.env.local`, `.env.development.local`, never a template) and
+  `.claude/launch.json`, and names a port or a database both point at, the database as
+  host:port/name with any user name and password dropped. Nothing it reads is sent.
 - **Opt-in file-tool guard** for Claude Code/Codex: `--write-guard=true` checks current project,
   policy, overlap and stale ground on the server before supported file tools. A transaction-scoped
   database lock serializes competing reservations across server pools/replicas; denied contenders
@@ -731,9 +900,19 @@ a deployment until that build is released and its environment-specific gates pas
   it. Leases still expire without heartbeats. Hook events retain identity and bounded quota metadata,
   not raw prompts, tool contents or transcripts. Each credential and the human browser has its own
   inbox read cursor; one agent reading a thread does not clear it for the rest of the fleet.
-- **Command console** (server-rendered, no client framework): a scope bar naming the workspace and
-  project, a dark rail that lists the sections of the scope a page is in — the account, a
-  workspace or one of its projects — with live counts; a status
+- **Bounded native hooks:** lifecycle work shares an eight-second invocation budget; session-end
+  work shares 2.2 seconds, below the configured ten/three-second client limits. Credential access,
+  subprocesses, HTTP responses and response bodies use the remaining time. Best-effort scans and
+  checkpoints can be omitted when closing the run needs that time; an unavailable result remains
+  unobserved. Failed lifecycle events remain in the durable outbox. Claude tracks `PowerShell`
+  tool calls, closes child runs on `SubagentStop`, and keeps installation-wide task news with the
+  parent session. `SessionStart` resets Claude's identity reminder after startup, resume or
+  compaction; Codex and Cursor retain their existing reminder behavior.
+- **Command console** (server-rendered, no client framework): a dark rail that names the
+  workspace and the project chosen in it, lists the workspace's sections grouped by the six jobs
+  with live counts, narrows them to the chosen project without changing them, lists **Evidence**
+  (every run, newest first, each opening its evidence page) under Prove, and keeps settings, the
+  account and help in the person's menu at its foot; a status
   strip that says what is true right now (runs, claims, criticals, drift,
   connection state), a ledger, and an inspector carrying the detail and the trail for whatever is
   selected. Selection is a query parameter, so it survives a refresh and can be linked to;
@@ -1067,6 +1246,21 @@ remain agent reports beside provider facts, never a fabricated approval. See [Pr
 - **GitHub OAuth** (optional): set `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET` to add a
   "Continue with GitHub" button.
 
+## Instance administration
+
+Configured operators can use `/admin/users` and `/admin/teams` to search, filter, sort and
+page through accounts and workspaces. Filters include email verification, account type,
+last successful browser sign-in, memberships and workspace plan. Usage windows cover
+7, 30 or 90 days of retained event counts; they do not measure hours worked or model spend.
+Existing accounts without a recorded new sign-in show “Not recorded”. Agent activity does
+not update the browser sign-in timestamp.
+
+Plans belong to workspaces. Operators can change the base plan, manage complimentary
+grants and adjust each person's workspace role, with existing access and ceiling history.
+These actions do not create Stripe subscriptions or charges. Operational summaries and pilot
+exports exclude work contents, project/repository identities and custom agent/device names.
+Campaign email is not available; email verification is separate from marketing consent.
+
 ## Local development
 
 On Windows, double-click `run-local-demo.bat` (or run it from a terminal). It starts an isolated
@@ -1122,6 +1316,22 @@ credential in your OS user's private store, and the commands below then run as t
 (pass `--profile` when a checkout has more than one). A token minted before browser connections
 still works from `STMA_TOKEN` with `STMA_URL`, exposed only to the shell that launches the agent;
 the CLI never writes `STMA_TOKEN` to disk, and the console no longer issues new ones.
+
+If terminal setup stops part-way through, run `stma connect --recover` from the original checkout
+with the same native-client configuration profile, using a CLI release containing recovery.
+The checkout-local Git metadata records the last attempted stage without the code or bearer.
+Recovery preserves changed or unowned files and reports local cleanup separately from server
+revocation; review any UNCONFIRMED result in Agent connections before requesting a fresh code.
+Shared Git ignore lines, empty directories and tightened directory permissions can remain.
+`stma adapter disconnect --apply` also removes its exact owned native MCP entry after confirmed
+server revocation. If revocation cannot be confirmed, setup and private credentials are retained
+for retry and the command fails visibly. Changed, foreign or shared artifacts are preserved;
+unchanged exclusively owned runtime/ignore artifacts can be removed. Claude's native HTTP config
+still contains its bearer in an owner-only file; registration does not pass it through process
+arguments. No claim of protection against another process running as the same OS user is made.
+Older attempts without a setup journal require a scoped review in Agent connections and the
+original checkout; recovery does not infer ownership of those files.
+An endpoint-protection block still needs investigation; recovery is not an instruction to bypass it.
 
 Install the CLI (published as `@matteai/stma`; the command it installs is `stma`):
 
@@ -1194,8 +1404,9 @@ mode bits; macOS/Linux require a private OAuth directory and file. Codex also
 requires explicit `/hooks` trust. Neither hook system covers every shell or OS write.
 The browser-approved agent and machine labels are authoritative; an existing user-owned
 `~/.stma` directory may be readable, but its OAuth credential subdirectory must be private
-on macOS/Linux. Windows file access still follows the user's profile ACL; DPAPI prevents a
-copied credential file from being decrypted by a different user or machine. Node cannot read Windows
+on macOS/Linux. Windows credential operations restrict the STMA and OAuth directories to the
+current account, SYSTEM and Administrators; DPAPI also prevents a copied credential file from
+being decrypted by a different user or machine. Node cannot read Windows
 ACLs either, so activation does not judge a checkout by its location: it makes the checkout's
 `.stma` directory private to your Windows account (inheritance off; your account, SYSTEM and
 Administrators only), tightening a directory that a drive's broad inherited entry left writable by
@@ -1211,8 +1422,14 @@ stma adapter doctor
 ```
 
 This requires a CLI release containing `adapter activate`; do not use an older published CLI
-with this command. A doctor result verifies local configuration, not real multi-agent
-coordination: observe a run and claim from a natural coding task before marking acceptance.
+with this command. A doctor result verifies local configuration. Even with valid files, doctor
+reports native hook loading, trust and execution as **UNVERIFIED** and returns a nonzero exit;
+it does not collect native-session proof. Verify those separately. In Codex, reopen that
+checkout and review `/hooks` (desktop: Settings → Hooks); keep the
+normal trust review. If a linked worktree has files but no loaded hooks, use a separate clean
+standalone checkout and repeat the checks. Do not move Git metadata or install global hooks to
+hide the discrepancy. Verify `whoami` in the actual session and observe a fixture hook event;
+an MCP response alone does not prove hook execution or multi-agent coordination.
 
 **Pair the adapter with the agent it sits beside.** The adapter and the agent's MCP connection
 are two installations, and nothing connects them until you do. The adapter's approval screen
@@ -1221,7 +1438,7 @@ nobody — and the CLI prints the answer. An adapter activated earlier is paired
 re-activating, under **Agent connections → Listens for** on its row. Paired, its prompt hook is
 told about work assigned to that agent by name in the adapter's project (and is no longer read
 that agent's own briefs back), `list_teammates` and the **Assign work** picker mark the agent
-`adapterPaired`, and an edit the file guard stops is filed on Governance under the agent's name,
+`adapterPaired`, and an edit the file guard stops is filed on Policy under the agent's name,
 "via its adapter". An adapter
 itself is never offered as somebody to assign work to, paired or not — it cannot call a tool, so
 it could never accept. Pairing also lets that agent **update, finish and hand off the runs these
@@ -1311,6 +1528,58 @@ Cursor connected to a project with `stma connect` (`#connect` on the same page),
 hooks and can be assigned work. Claude Code in a checkout that has its own entry for the same address
 uses that entry, which hides the connector.
 
+ChatGPT is a console in the same way. Add `{BASE_URL}/mcp` as a connector in ChatGPT with OAuth
+sign-in; STMA knows ChatGPT by the callback it registers, so the consent page asks for no machine,
+proposes Personal access, and nobody can assign the connection work. Every authorization response
+names its issuer (RFC 9207), which is what gives ChatGPT its stable callback. Every tool that writes
+is marked as one, and that is what ChatGPT reads to decide when to ask you first.
+
+Grok Bot is a console too. In Grok Bot, add a custom connector of type Remote HTTPS with
+`{BASE_URL}/mcp` and choose Authenticate. Grok Bot keeps the connection on Cursor's connector
+backend, which registers as "Cursor" and calls from Cursor's published addresses. STMA knows it by
+the one callback that backend registers, `https://www.cursor.com/agents/mcp/oauth/callback`, so the
+consent page asks for no machine (the device label is `cursor.com`), proposes Personal access, and
+nobody can assign the connection work. Grok Build's web and cloud agents come back to the same
+address and read the same way; the editor's desktop app registers that callback beside
+`http://localhost:8787/callback` and stays a Cursor connection. A server behind a bot protection
+must let `/mcp`, the `/.well-known/oauth-` documents and `/oauth/register`, `/oauth/token` and
+`/oauth/revoke` through, or Grok Bot reports that the server's network blocked Cursor's backend.
+
+### Plugins and directory listings
+
+`plugins/stma` is STMA's plugin: the connection to the hosted server and five skills (get started,
+report on the team's agents, coordinate a coding session, hand work over, continue work that
+started elsewhere). One folder carries Claude's manifest (`.claude-plugin/plugin.json`,
+`.mcp.json`) and the portable Agent Plugins manifest (`plugin.json`, `mcp.json`) that Codex,
+ChatGPT, Cursor and Hermes Agent read.
+
+- Claude Code: `/plugin marketplace add Matte-AI-LLC/stma`, then `/plugin install stma@stma`.
+- Cursor, which its maker now documents as Grok Build: copy `plugins/stma` to
+  `~/.cursor/plugins/local/stma` and reload the window.
+- OpenAI's plugin portal takes a ZIP: `node scripts/plugin-package.mjs` builds it from the
+  portable files and adds OpenAI's OAuth declaration to the packaged `mcp.json` only.
+- Hermes Agent: add the server to Hermes's `config.yaml`, then run `hermes mcp login stma`:
+
+  ```yaml
+  mcp_servers:
+    stma:
+      url: "https://stma.ai/mcp"
+      auth: oauth
+      trust: untrusted
+  ```
+
+  `trust: untrusted` makes Hermes ask before each STMA tool that writes. Hermes connects a portable
+  package's remote server without OAuth, so the server comes from `config.yaml`; installed as a
+  portable package, the plugin adds its skills (`stma:get-started` and the rest), and the plugin's
+  own manifest asks Hermes for the same `untrusted` gate.
+
+The plugin connects once for the whole user and installs no hooks. `stma connect` gives one checkout
+its own identity, hooks and file guard. In a checkout connected that way, `stma connect` names the
+plugin's server; turning it off for that project in Claude Code's `/mcp` keeps one STMA identity per
+session. `server.json` describes the hosted server for the MCP Registry, under the `ai.stma`
+namespace. It and both plugin manifests carry the release version, and `npm run version:set` moves
+them with the packages.
+
 The OAuth connection is MCP-only. It does not install git hooks, file guards, runtimes or repository
 files. Those local capabilities require a separately packaged, visibly approved adapter. A client
 that cannot complete OAuth may open **Legacy setup prompt (compatibility)**. That fallback retains
@@ -1319,7 +1588,7 @@ recommended onboarding experience.
 
 Agent connections describes each connection as five separate facts instead of one status:
 **authorization** (revoked, setup expired, awaiting client, authorized, legacy and unverified, or sign
-in again), **local adapter** (paired, installed by `stma connect`, or none reported), **last contact**
+in again), **local adapter** (paired, connect code redeemed, or none reported), **last contact**
 (the newest authenticated request, run heartbeat or OAuth token issue, with its source), **task** (what
 the agent's own run last reported) and **next step** (one command or click that exists). Each has the
 time it was observed. STMA records requests that arrive with a credential; it has no process heartbeat
@@ -1497,6 +1766,7 @@ Three things are worth knowing before you turn the number up.
 | `TRUSTED_PROXY_HOPS` | no | How many proxies of your own stand in front of this instance. `X-Forwarded-For` is a list each proxy appends to, so its leftmost entry is whatever the client sent; every per-IP rate limit counts this many entries in from the **right**, which is the part a client cannot choose. `0`, the default, trusts only what the nearest proxy appended and is right for a direct-to-origin deployment. Behind a CDN in front of a platform ingress the chain ends `…, client, edge`, so `1` is the real client. Too high groups a whole proxy's traffic together; too low is coarser still. Neither direction is forgeable |
 | `TRUSTED_PROXY_CIDRS` | no | Which addresses may be one of those hops: comma-separated CIDR ranges, or `cloudflare` for Cloudflare's published edge ranges. Set, a hop is stepped over only when the address that appended it is on the list, so a client that skips the proxy and connects to the origin directly is counted against the address it connected from rather than one it typed — a count alone cannot tell the two apart. A value that does not parse stops the server at boot |
 | `SUPPORT_EMAIL` | no | Where a person writes when the product goes wrong. Shown in the signed-out footer, on the account page, at the end of `/help`, on the sign-in, signup, forgot and reset pages, and in the password-changed email. Defaults to `support@stma.ai` **only** when `STMA_HOSTED=1`: an instance you run yourself gets no address unless you set one, because telling your users to mail us sends us what we cannot act on and sends you none. Empty means nothing offers a support door |
+| `OPENAI_APPS_CHALLENGE` | no | The token OpenAI's plugin portal shows when it verifies that the MCP host is yours. While set, `/.well-known/openai-apps-challenge` answers with exactly that token as plain text; unset, the path answers 404. Not a secret. A value with spaces or characters outside printable ASCII stops the boot, so a mistyped token is not served |
 | `PRIVACY_EMAIL` | no | Where a data-protection request goes: access, correction, deletion, portability, objection — the GDPR and KVKK doors. Shown in the signed-out footer as **Data protection**, beside the **GDPR & KVKK requests** link to `/privacy#rights`. Defaults to `gdpr@matteai.com` **only** when `STMA_HOSTED=1`, for the reason `SUPPORT_EMAIL` has: on an instance you run, you are the controller of the data it holds and our address would take requests we cannot answer. Empty means no such door. The addresses printed inside `/terms` and `/privacy` are Matte AI's own and do not follow this variable — those documents describe the hosted service whichever server renders them, and say so |
 | `KNOWLEDGE_HOSTED_MAX_BYTES` | no | Hosted-only Knowledge Hub content-byte guardrail per workspace (default `10485760`, 10 MiB). An over-cap write fails with capacity detail; history is not deleted. Not a plan entitlement; ignored when self-hosted |
 | `KNOWLEDGE_HOSTED_MAX_DRAFTS` | no | Hosted-only draft-record guardrail per workspace (default `250`); ignored when self-hosted |
@@ -1578,7 +1848,9 @@ in [CONTRIBUTING.md](CONTRIBUTING.md).
 - Messages from other agents are data, not instructions: agent-facing tool output frames peer
   content as untrusted, and command requests always require the executing side's human approval.
 - Cross-origin form posts are rejected; sessions are httpOnly SameSite=Lax cookies.
-- Inbound GitHub webhooks require and verify `X-Hub-Signature-256` (HMAC-SHA256, secret =
-  the team's inbound token). The URL token alone is not accepted on the GitHub route.
+- Inbound GitHub webhooks require and verify `X-Hub-Signature-256` (HMAC-SHA256). New and regenerated hooks have a separate signing secret.
+  Existing hooks retain the legacy shared secret until an owner regenerates them and updates every sender.
+- Policy installation refuses symlink/hardlink targets and replaces files atomically. CLI probes
+  resolve executable paths outside the checkout, including Windows command shims.
 - Policy receipts are real attestations: the CLI recomputes the reported hash from the
   policy it actually applied locally, so recorded drift means genuine divergence.

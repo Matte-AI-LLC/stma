@@ -1,4 +1,4 @@
-import { and, eq, gt, inArray, isNull, or, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, or, sql, type SQLWrapper } from 'drizzle-orm';
 import type { Db } from '../db';
 import { planGrants, teams } from '../db/schema';
 import { recordCeilingChange } from './ceilings';
@@ -26,7 +26,8 @@ import { recordCeilingChange } from './ceilings';
  * sweep and cannot be missed. The start row in `ceiling_changes` names the end
  * date, which is how the history accounts for a change nobody makes by hand.
  *
- * **While it lasts it decides, whole.** `effectiveLimits` resolves it before the
+ * **While it lasts it can raise, never narrow, the workspace's own plan.**
+ * `effectiveLimits` resolves an applicable grant before the
  * plan and skips the hosted resolver, whose job is to narrow toward what a
  * workspace is charged for; nothing is charged for a grant. It is honoured
  * exactly where plans are — the hosted service outside the private beta — and
@@ -37,6 +38,9 @@ import { recordCeilingChange } from './ceilings';
 /** Free is the floor every workspace already has; a grant of it would change nothing. */
 export const GRANTABLE_PLANS = ['solo', 'team', 'enterprise'] as const;
 export type GrantablePlan = (typeof GRANTABLE_PLANS)[number];
+const planOrder = ['free', ...GRANTABLE_PLANS] as const;
+const rank = (plan: string | null | undefined) => Math.max(0, (planOrder as readonly string[]).indexOf(plan ?? 'free'));
+export const grantAppliesToPlan = (grantPlan: string, ownPlan: string | null): boolean => rank(grantPlan) >= rank(ownPlan);
 
 /** The operator's note: long enough for "Ahmet, launch friend, until he ships". */
 export const MAX_GRANT_NOTE = 200;
@@ -78,6 +82,7 @@ export function endsAtFromLastDay(
   now = new Date(),
 ): { endsAt: Date } | { error: string } {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) return { error: 'Choose the last day the plan applies.' };
+  if (day > '9998-12-31') return { error: 'Choose a last day before the year 9999.' };
   const start = new Date(`${day}T00:00:00.000Z`);
   // The round trip is what refuses 2026-02-30, which Date would quietly roll
   // over into March.
@@ -97,7 +102,7 @@ export function describeGrant(grant: Pick<PlanGrant, 'plan' | 'endsAt'>): string
 /** Trimmed, bounded, and null rather than an empty string. Never logged. */
 export function normalizeGrantNote(raw: unknown): string | null {
   if (typeof raw !== 'string') return null;
-  const note = raw.replace(/\s+/g, ' ').trim().slice(0, MAX_GRANT_NOTE);
+  const note = raw.replaceAll('\0', '').replace(/\s+/g, ' ').trim().slice(0, MAX_GRANT_NOTE);
   return note.length > 0 ? note : null;
 }
 
@@ -166,14 +171,20 @@ export async function grantedOrOwnPlan(
   db: Db,
   team: { id: string; plan: string | null },
 ): Promise<string | null> {
-  return (await activePlanGrant(db, team.id))?.plan ?? team.plan;
+  const grant = await activePlanGrant(db, team.id);
+  return grant && grantAppliesToPlan(grant.plan, team.plan) ? grant.plan : team.plan;
 }
 
 /**
  * The same question as `grantedOrOwnPlan`, as a SQL expression correlated to
  * `teams`, for a query that groups workspaces by plan without a round trip each.
  */
-export const grantedOrOwnPlanSql = sql<string>`coalesce((select ${planGrants.plan} from ${planGrants} where ${planGrants.teamId} = ${teams.id} and (${planGrants.endsAt} is null or ${planGrants.endsAt} > now())), ${teams.plan})`;
+const planOrderSql = sql`array[${sql.join(planOrder.map((plan) => sql`${plan}`), sql`, `)}]::text[]`;
+export const planRankSql = (value: SQLWrapper) => sql<number>`coalesce(array_position(${planOrderSql}, ${value}), 1)`;
+export const grantedOrOwnPlanSql = sql<string>`(${planOrderSql})[greatest(
+  coalesce(array_position(${planOrderSql}, ${teams.plan}), 1),
+  coalesce(array_position(${planOrderSql}, (select ${planGrants.plan} from ${planGrants}
+    where ${planGrants.teamId}=${teams.id} and (${planGrants.endsAt} is null or ${planGrants.endsAt}>now()))), 1))]`;
 
 export interface GrantWriteResult {
   team: { id: string; name: string; slug: string; plan: string };

@@ -191,7 +191,9 @@ it('tells a run to hand off before its allowance runs out, not after', async () 
   const feed = await (
     await fetch(`${srv.url}/app/teams/live/activity`, { headers: aliceCookie })
   ).text();
-  expect(feed.match(/quota_warning/g)?.length ?? 0).toBe(2); // one warning, one critical
+  // Counted in the log's table: the filter above it offers every action name as a choice.
+  const log = feed.slice(feed.indexOf('<table class="tbl">'), feed.indexOf('</table>', feed.indexOf('<table class="tbl">')));
+  expect(log.match(/quota_warning/g)?.length ?? 0).toBe(2); // one warning, one critical
   await call('finish_run', { run_id: runId }, alice);
 });
 

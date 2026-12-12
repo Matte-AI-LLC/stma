@@ -5,7 +5,7 @@ import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { checkChallenge, issueAuthCode } from '../src/auth/codes';
 import { connectDb, type Db } from '../src/db';
-import { authCodes, users } from '../src/db/schema';
+import { authCodes, users, webSessions } from '../src/db/schema';
 import { loadEnv } from '../src/env';
 import { runCleanupOnce } from '../src/lib/cleanup';
 import { failedSignInsEmail, mailOutbox, passwordChangedEmail } from '../src/lib/mailer';
@@ -183,6 +183,14 @@ it('signs up with an email, derives the username and rejects a duplicate address
 
 it('holds the session until the emailed code is verified', async () => {
   await signup(srv, 'grace@example.com', 'gracepass123', '12');
+  const [account] = await srv.db.select().from(users).where(eq(users.email, 'grace@example.com'));
+  expect(account!.lastSignedInAt).toBeInstanceOf(Date);
+  const earlier = new Date('2000-01-01T00:00:00Z');
+  await srv.db.update(users).set({ lastSignedInAt: earlier }).where(eq(users.id, account!.id));
+  const lastSignIn = async () => {
+    const [row] = await srv.db.select({ at: users.lastSignedInAt }).from(users).where(eq(users.id, account!.id));
+    return row!.at;
+  };
   const j = jar();
 
   const wrongPassword = await post(
@@ -192,6 +200,7 @@ it('holds the session until the emailed code is verified', async () => {
     ip('12'),
   );
   expect(where(wrongPassword)).toContain('Invalid email or password.');
+  expect(await lastSignIn()).toEqual(earlier);
 
   const login = await post(
     srv,
@@ -229,10 +238,12 @@ it('holds the session until the emailed code is verified', async () => {
   );
   expect(where(wrong)).toContain('not right');
   expect(where(wrong)).toContain('4 attempts left');
+  expect(await lastSignIn()).toEqual(earlier);
 
   const ok = await post(srv, '/auth/local/verify', { code, next: '/app' }, j.header(ip('12')));
   j.store(ok);
   expect(ok.headers.get('location')).toBe('/app');
+  expect((await lastSignIn())?.getTime()).toBeGreaterThan(earlier.getTime());
   expect((await fetch(`${srv.url}/app`, { headers: j.header() })).status).toBe(200);
 
   // Single use: the same code cannot mint a second session.
@@ -261,6 +272,30 @@ it('holds the session until the emailed code is verified', async () => {
     { cookie: `pending=${pendingCookie}`, ...ip('12') },
   );
   expect(where(reused)).toContain('/login');
+});
+
+it('keeps the sign-in time through browser activity and logout and never moves it backwards', async () => {
+  const email = 'durable-sign-in@example.com';
+  const password = 'durablepass123';
+  const { jar: j } = await signup(plain, email, password, '39');
+  const [account] = await plain.db.select().from(users).where(eq(users.email, email));
+  const signInAt = account!.lastSignedInAt;
+  expect(signInAt).toBeInstanceOf(Date);
+
+  const sid = j.get('sid')!;
+  await plain.db.update(webSessions).set({ lastSeenAt: new Date(0) }).where(eq(webSessions.id, sid));
+  expect((await fetch(`${plain.url}/app`, { headers: j.header() })).status).toBe(200);
+  expect((await post(plain, '/logout', {}, j.header(ip('39')))).status).toBe(302);
+  expect(await plain.db.select().from(webSessions).where(eq(webSessions.id, sid))).toHaveLength(0);
+  const [after] = await plain.db.select().from(users).where(eq(users.id, account!.id));
+  expect(after!.lastSignedInAt).toEqual(signInAt);
+
+  const ahead = new Date('2100-01-01T00:00:00Z');
+  await plain.db.update(users).set({ lastSignedInAt: ahead }).where(eq(users.id, account!.id));
+  const login = await post(plain, '/auth/local/login', { email, password }, ip('39'));
+  expect(login.headers.get('location')).toBe('/app');
+  const [afterLogin] = await plain.db.select().from(users).where(eq(users.id, account!.id));
+  expect(afterLogin!.lastSignedInAt).toEqual(ahead);
 });
 
 it('kills a code after five wrong attempts', async () => {

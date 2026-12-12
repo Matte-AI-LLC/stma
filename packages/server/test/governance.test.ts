@@ -152,6 +152,12 @@ function section(html: string, from: string, to: string): string {
 const rowsContaining = (html: string, needle: string): string[] =>
   html.split('<tr').filter((row) => row.includes(needle));
 
+/** The Activity log's table alone: the filter above it lists every action name as a choice. */
+const logTable = (html: string): string => {
+  const start = html.indexOf('<table class="tbl">');
+  return start < 0 ? '' : html.slice(start, html.indexOf('</table>', start));
+};
+
 const baselineSnapshot = {
   os: { platform: 'linux', arch: 'x64' },
   runtimes: { node: '24.1.0' },
@@ -325,7 +331,7 @@ describe('governance page', () => {
   it('shows the effective policy per scope with version, hash and author', async () => {
     const { status, html } = await page('/app/teams/governance-lab/governance', ownerJar);
     expect(status).toBe(200);
-    expect(html).toContain('aria-label="Governance sections"');
+    expect(html).toContain('aria-label="Policy sections"');
     expect(html).toContain('<details class="card fold-card" id="effective-policy">');
     expect(html).toContain('<details class="card fold-card" id="environment-baselines">');
     expect(html).not.toContain('<details class="card fold-card" id="effective-policy" open');
@@ -483,11 +489,11 @@ describe('control-plane activity', () => {
 
   it('leaves a clean receipt and a clean preflight out of the feed', async () => {
     const { html } = await page('/app/teams/governance-lab/activity', ownerJar);
-    const driftRows = html.split('<tr').filter((row) => row.includes('policy_drift'));
+    const driftRows = logTable(html).split('<tr').filter((row) => row.includes('policy_drift'));
     expect(driftRows).toHaveLength(1);
     expect(driftRows[0]).toContain('GOV-DRIFT');
     // Two preflights ran; only the critical one is news.
-    expect(html.split('<tr').filter((row) => row.includes('env_preflight'))).toHaveLength(1);
+    expect(logTable(html).split('<tr').filter((row) => row.includes('env_preflight'))).toHaveLength(1);
   });
 });
 
@@ -679,7 +685,7 @@ describe('policy from the UI', () => {
     });
     expect(scoped.status).toBe(422);
     const scopedHtml = await scoped.text();
-    expect(scopedHtml).toContain('class="rail-group">billing-api</span>');
+    expect(scopedHtml).toContain('class="n in">billing-api<');
     expect(scopedHtml).toContain('project: billing-api');
     expect(scopedHtml).toContain('content: no quotes here');
   });
@@ -1036,8 +1042,10 @@ describe('project scope on the governance page', () => {
     const action = (
       await page('/app/teams/governance-lab/activity?action=policy_published', ownerJar)
     ).html;
-    expect(action).toContain('policy_published');
-    expect(action).not.toContain('env_baseline_set');
+    expect(logTable(action)).toContain('policy_published');
+    expect(logTable(action)).not.toContain('env_baseline_set');
+    // The filter offers every action the log holds, and shows the one chosen.
+    expect(action).toContain('<option value="policy_published" selected="">policy_published</option>');
     expect(action).toContain('Apply filters');
     expect(action).toContain('Search log');
 

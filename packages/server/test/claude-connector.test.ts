@@ -243,13 +243,16 @@ describe('the Claude app connects as a console, not an agent', () => {
       expect(tool.annotations?.title, tool.name).toBe(tool.title);
       expect(typeof tool.annotations?.readOnlyHint, tool.name).toBe('boolean');
       expect(typeof tool.annotations?.openWorldHint, tool.name).toBe('boolean');
-      if (tool.annotations?.readOnlyHint === false) expect(tool.annotations?.destructiveHint, tool.name).toBe(true);
+      // OpenAI's plugin guidelines ask for all three as an explicit true or
+      // false on every tool, a read's destructiveHint included (2026-12-01).
+      expect(typeof tool.annotations?.destructiveHint, tool.name).toBe('boolean');
+      expect(tool.annotations?.destructiveHint, tool.name).toBe(tool.annotations?.readOnlyHint === false);
     }
     // The directory's scan reads a free-form `body` as a request to an API and
     // asks for that API's docs; the target is STMA, documented per tool.
     const described = listed.body.result.tools as Array<{ name: string; description: string; inputSchema: { properties?: Record<string, unknown> } }>;
     const withBody = described.filter((tool) => tool.inputSchema.properties?.body);
-    expect(withBody.map((tool) => tool.name).sort()).toEqual(['announce', 'open_session', 'post_message', 'propose_knowledge']);
+    expect(withBody.map((tool) => tool.name).sort()).toEqual(['announce', 'open_session', 'post_message', 'propose_knowledge', 'share_project_note']);
     for (const tool of withBody) expect(tool.description, tool.name).toContain(`/docs#tool-${tool.name}`);
     const docs = await (await fetch(`${srv.url}/docs`)).text();
     for (const tool of withBody) expect(docs, tool.name).toContain(`id="tool-${tool.name}"`);

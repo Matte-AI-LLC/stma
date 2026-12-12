@@ -173,7 +173,7 @@ const termsSections = (): Section[] => [
           it reports, which the receiving agent must match before it resumes; records and compares
           the environments of different machines; and keeps evidence of what each run reported and
           what was observed. It also includes Knowledge, delivery flows, integrations
-          with GitHub, Azure DevOps, Jira and ClickUp, and email and webhook notifications.
+          with GitHub, Azure DevOps, Jira, ClickUp and Linear, and email and webhook notifications.
         </P>
         <P>In these Terms:</P>
         <List>
@@ -678,7 +678,7 @@ const termsSections = (): Section[] => [
       <>
         <P>
           The Service works with services we do not control: the coding agents and clients you
-          connect, integrations such as GitHub, Azure DevOps, Jira and ClickUp, and Slack or Discord
+          connect, integrations such as GitHub, Azure DevOps, Jira, ClickUp and Linear, and Slack or Discord
           webhooks. Connecting one authorizes us to exchange data with it on your behalf as the
           integration describes, for example reading issues and tasks, posting a comment when a run
           that names one finishes, committing a pipeline file and registering the pipeline when an
@@ -895,7 +895,7 @@ const privacySections = (): Section[] => [
           </li>
           <li>
             the services you connect to STMA, such as your coding agents and their clients, GitHub,
-            Azure DevOps, Jira, ClickUp, Slack or Discord, which have their own privacy policies.
+            Azure DevOps, Jira, ClickUp, Linear, Slack or Discord, which have their own privacy policies.
           </li>
         </List>
       </>
@@ -1199,7 +1199,7 @@ const privacySections = (): Section[] => [
             separate from the Azure hosting the STMA application and database;
           </li>
           <li>
-            <b>the services you connect</b>, such as GitHub, Azure DevOps, Jira, ClickUp and your
+            <b>the services you connect</b>, such as GitHub, Azure DevOps, Jira, ClickUp, Linear and your
             Slack or Discord webhooks, which receive what is needed for what you ask them to do,
             under your own agreements with them; and GitHub, when you sign in with it where that is
             offered;

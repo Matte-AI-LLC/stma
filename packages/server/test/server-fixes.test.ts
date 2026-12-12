@@ -69,7 +69,7 @@ async function setupTeam(username: string, teamName: string) {
   });
   const pat = /stma_[0-9a-f]{40}/.exec(await tokRes.text())?.[0];
   expect(pat).toBeTruthy();
-  return { jar: j, teamPath, hookToken: hookToken!, pat: pat! };
+  return { jar: j, teamPath, hookToken: hookToken!, hookSecret: /data-github-hook-secret[^>]*>([^<]+)/.exec(teamHtml)?.[1] ?? hookToken!, pat: pat! };
 }
 
 let rpcId = 1;
@@ -129,7 +129,7 @@ it('github hook requires X-Hub-Signature-256 and verifies it against the raw bod
       body,
     });
   const sign = (body: string) =>
-    `sha256=${createHmac('sha256', t.hookToken).update(body).digest('hex')}`;
+    `sha256=${createHmac('sha256', t.hookSecret).update(body).digest('hex')}`;
 
   const signedBody = payload('signed-commit');
   const good = await post(signedBody, { 'x-hub-signature-256': sign(signedBody) });

@@ -18,9 +18,44 @@ export function normalizeEmail(value: unknown): string {
 /**
  * Pragmatic address check — deliverability is proven by the code we email, not
  * by a regex, so this only rejects shapes that cannot be an address at all.
+ * That includes the characters RFC 5322 allows only inside quotes (`<>()[]`,
+ * backslash, comma, semicolon, colon, double quote): until 2026-12-03 a
+ * pasted `<ana@example.com>` or `mailto:ana@example.com` passed, and an
+ * invitation went out bound to an address no account can ever hold.
  */
 export function isEmail(value: string): boolean {
-  return value.length <= MAX_EMAIL && /^[^\s@]{1,64}@[^\s@.]+(?:\.[^\s@.]+)+$/.test(value);
+  return (
+    value.length <= MAX_EMAIL &&
+    /^[^\s@<>()[\]\\,;:"]{1,64}@[^\s@.<>()[\]\\,;:"]+(?:\.[^\s@.<>()[\]\\,;:"]+)+$/.test(value)
+  );
+}
+
+/**
+ * The addresses in whatever somebody pasted, normalized and deduplicated.
+ *
+ * People paste what their mail app copies: `Ana Yılmaz <ana@example.com>,
+ * "Kaya, Sam" <sam@example.com>` from Gmail or Outlook, a column from a
+ * spreadsheet, a `mailto:` link. When the text carries an address in angle
+ * brackets it is that format, and the words outside the brackets are display
+ * names, so they are dropped. Otherwise every word is meant as an address and
+ * one that is not comes back in `notAddresses`, so a forgotten domain is
+ * named rather than skipped.
+ */
+export function addressesIn(text: string): { addresses: string[]; notAddresses: string[] } {
+  // A quoted display name may hold a comma or an @ of its own.
+  const unquoted = text.replace(/"(?:[^"\\]|\\.)*"/g, ' ');
+  const bracketed = [...unquoted.matchAll(/<([^<>]*)>/g)].map((match) => match[1]!);
+  const outside = unquoted.replace(/<[^<>]*>/g, ' ').split(/[\s,;]+/);
+  const clean = (word: string) =>
+    normalizeEmail(word.replace(/^mailto:/i, '').replace(/^[<('"]+|[>)'".]+$/g, ''));
+  const words = (bracketed.length ? [...bracketed, ...outside.filter((word) => word.includes('@'))] : outside)
+    .map(clean)
+    .filter(Boolean);
+  const unique = [...new Set(words)];
+  return {
+    addresses: unique.filter((word) => isEmail(word)),
+    notAddresses: unique.filter((word) => !isEmail(word)),
+  };
 }
 
 /** `alice@example.com` → `a•••e@example.com`; for logs, never for pages. */

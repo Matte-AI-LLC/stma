@@ -440,6 +440,12 @@ describe('signing in with an authenticator', () => {
     await post('/app/account/sessions/revoke-all', {}, e.jar.header(ip('10')));
     expect(await sessionsOf(srv, e.id)).toBe(0);
     const before = kindsFor(email).filter((k) => k === 'login_code').length;
+    const earlier = new Date('2000-01-01T00:00:00Z');
+    await srv.db.update(users).set({ lastSignedInAt: earlier }).where(eq(users.id, e.id));
+    const lastSignIn = async () => {
+      const [row] = await srv.db.select({ at: users.lastSignedInAt }).from(users).where(eq(users.id, e.id));
+      return row!.at;
+    };
 
     const { jar: j, res } = await passwordStep(email, 'signinpass123', '11');
     expect(where(res)).toBe('/login/authenticator');
@@ -448,6 +454,7 @@ describe('signing in with an authenticator', () => {
     // No emailed code beside the authenticator, and no session row at all.
     expect(kindsFor(email).filter((k) => k === 'login_code').length).toBe(before);
     expect(await sessionsOf(srv, e.id)).toBe(0);
+    expect(await lastSignIn()).toEqual(earlier);
 
     // With only the challenge cookie, every door reads the browser as signed out.
     expect(where(await get('/app', j))).toContain('/login');
@@ -475,6 +482,7 @@ describe('signing in with an authenticator', () => {
     expect(j.get('mfa')).toBeUndefined();
     const [row] = await srv.db.select().from(webSessions).where(eq(webSessions.id, sid));
     expect(row!.mfaAt).not.toBeNull();
+    expect((await lastSignIn())?.getTime()).toBeGreaterThan(earlier.getTime());
     expect((await get('/app', j)).status).toBe(200);
   });
 
@@ -666,7 +674,7 @@ describe('signing in with an authenticator', () => {
     await refusedWith(beforeRecovery, '74');
   });
 
-  it('asks for the authenticator when it was added while an emailed sign-in code was on its way', async () => {
+  it('expires an emailed sign-in code when an authenticator is added and requires a fresh sign-in', async () => {
     const email = 'si-midflight@example.com';
     const j = jar();
     j.store(await post('/auth/local/signup', { email, password: 'midflight1234' }, ip('76')));
@@ -676,11 +684,11 @@ describe('signing in with an authenticator', () => {
     const loginCode = emailCodeFor(email, 'login_code');
     const e = await enrollJar(j, id, '76', { current_password: 'midflight1234' });
     const verified = await post('/auth/local/verify', { code: loginCode, next: '/app' }, pending.header(ip('77')));
-    expect(where(verified)).toBe('/login/authenticator');
-    pending.store(verified);
+    expect(where(verified)).toContain('That code has expired');
     expect(pending.get('sid')).toBeUndefined();
-    expect(pending.get('mfa')).toBeTruthy();
-    expect(where(await factorStep(pending, await code(e.secret, 0), '77'))).toBe('/app');
+    const fresh = await passwordStep(email, 'midflight1234', '78');
+    expect(where(fresh.res)).toBe('/login/authenticator');
+    expect(where(await factorStep(fresh.jar, await code(e.secret, 0), '78'))).toBe('/app');
   });
 
   it('answers an unknown challenge exactly as it answers a wrong code', async () => {

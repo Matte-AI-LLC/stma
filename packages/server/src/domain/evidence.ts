@@ -1,4 +1,6 @@
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne } from 'drizzle-orm';
+import { branchGuardForRun } from './branchGuard';
+import { latestTestsClaim } from './testsClaim';
 import { alias } from 'drizzle-orm/pg-core';
 import type { Db } from '../db';
 import { currentProviderFacts, exactProviderEvidence } from './providerEvidence';
@@ -23,6 +25,7 @@ import {
   users,
   workClaims,
 } from '../db/schema';
+import { manifestForReader } from './knowledgeAccess';
 import { fingerprintJson } from '../lib/canonical';
 import { canonicalRepositoryIdentity } from '../lib/projects';
 
@@ -545,6 +548,12 @@ export async function evidenceForRun(db: Db, runId: string, viewerId: string) {
         row.currentVersionId !== row.versionId ||
         (row.validUntil !== null && row.validUntil <= new Date()),
     );
+  // The ids a reader is shown leave out records restricted from them; the
+  // hash and staleness still describe the context the run was served.
+  const visibleKnowledge = knowledgeManifest ? await manifestForReader(db, viewerId, knowledgeManifest) : undefined;
+  const visibleVersionIds = (visibleKnowledge?.versions ?? [])
+    .map((version) => version.versionId)
+    .filter((id): id is string => Boolean(id));
   const expectedKnowledgeHash = knowledgeContext
     ? fingerprintJson(knowledgeContext.manifest)
     : null;
@@ -607,6 +616,11 @@ export async function evidenceForRun(db: Db, runId: string, viewerId: string) {
       ? 'No test result was reported with it.'
       : `Reported tests: ${reportedTests.map((test) => `${test.name} ${test.state.replace('_', ' ')}`).join(', ')}.`;
 
+  // The opt-in branch guard and a structured tests claim (research package
+  // 2026-11-30, S1 and S2) add a line only when there is something to say, so
+  // every run that never used them keeps the pack it had.
+  const guard = await branchGuardForRun(db, runId, found.run.allowedBranch ?? null);
+  const testsClaim = await latestTestsClaim(db, runId);
   const checks: EvidenceCheck[] = [
     {
       // Three states, not two, because this codebase already distinguishes a
@@ -742,10 +756,27 @@ export async function evidenceForRun(db: Db, runId: string, viewerId: string) {
         .join(' '),
     },
   ];
+  if (guard.allowedBranch || guard.refusals.length > 0) {
+    const refusal = guard.refusals[0];
+    checks.push({
+      key: 'branch_guard',
+      state: refusal ? 'attention' : 'ok',
+      detail: refusal
+        ? `The local branch guard refused ${guard.refusals.length} commit(s); the newest: the checkout was held to "${refusal.expected ?? 'unknown'}" and HEAD was ${refusal.current ? `on "${refusal.current}"` : 'detached'}. A refused commit was not made.`
+        : `The checkout was held to "${guard.allowedBranch}" by the local branch guard, and no refused commit was reported.`,
+    });
+  }
+  if (testsClaim) {
+    checks.push({
+      key: 'tests_claim',
+      state: testsClaim.verdict === 'consistent' ? 'ok' : testsClaim.verdict === 'recorded' ? 'unknown' : 'attention',
+      detail: `${testsClaim.verdict === 'recorded' ? 'Recorded' : testsClaim.verdict[0]!.toUpperCase() + testsClaim.verdict.slice(1)} (${testsClaim.via}): ${testsClaim.detail}`,
+    });
+  }
 
   for (const item of checks) {
     item.subject = `run:${runId}:${item.key}`;
-    item.source = ['policy', 'environment', 'scope', 'checkpoint'].includes(item.key)
+    item.source = ['policy', 'environment', 'scope', 'checkpoint', 'branch_guard'].includes(item.key)
       ? 'client_report' : 'stma_observation';
     item.observedAt = item.key === 'environment' ? check?.createdAt.toISOString() ?? null
       : item.key === 'checkpoint' ? checkpoint?.createdAt.toISOString() ?? null
@@ -761,6 +792,19 @@ export async function evidenceForRun(db: Db, runId: string, viewerId: string) {
     if (item.key === 'checkpoint') {
       item.limitations = [
         'Client-reported repository state is not provider verification or permission to mutate a checkout.',
+      ];
+    }
+    if (item.key === 'branch_guard') {
+      item.observedAt = guard.refusals[0]?.at ?? null;
+      item.limitations = [
+        'A local git hook, not a lock: git commit --no-verify skips it, and a skipped hook reports nothing.',
+      ];
+    }
+    if (item.key === 'tests_claim') {
+      item.observedAt = testsClaim?.at ?? null;
+      item.limitations = [
+        "STMA compared the agent's claim with the agent's own checkpoint reports; it did not run the tests.",
+        'A consistent claim is not proof that the code is correct.',
       ];
     }
     if (item.key === 'knowledge') {
@@ -858,12 +902,12 @@ export async function evidenceForRun(db: Db, runId: string, viewerId: string) {
           matches: knowledgeReceipt?.reportedManifestHash ? knowledgeMatches : null,
           stale: knowledgeStale,
           compliance: null,
-          versionIds: knowledgeVersionIds.slice(0, KNOWLEDGE_VERSION_LIMIT),
-          itemIds: (knowledgeManifest?.versions ?? [])
+          versionIds: visibleVersionIds.slice(0, KNOWLEDGE_VERSION_LIMIT),
+          itemIds: (visibleKnowledge?.versions ?? [])
             .map((version) => version.itemId)
             .filter((id): id is string => Boolean(id))
             .slice(0, KNOWLEDGE_VERSION_LIMIT),
-          versionCount: knowledgeVersionIds.length,
+          versionCount: visibleVersionIds.length,
         }
       : null,
     verdict: 'Informational evidence, not authorization to merge or deploy.',

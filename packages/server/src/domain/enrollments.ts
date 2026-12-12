@@ -313,7 +313,11 @@ export async function previewAgentEnrollment(db: Db, rawCode: string) {
     role: found.enrollment.role ?? 'generalist',
     scope: found.enrollment.scope,
     team: found.team ? { slug: found.team.slug, name: found.team.name } : null,
-    project: found.project ? { slug: found.project.slug, name: found.project.name } : null,
+    project: found.project ? {
+      slug: found.project.slug,
+      name: found.project.name,
+      repositoryBound: Boolean(found.project.repositoryIdentity),
+    } : null,
     owner: owner[0]?.username ?? null,
     expiresAt: found.enrollment.expiresAt.toISOString(),
   };

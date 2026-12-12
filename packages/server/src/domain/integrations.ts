@@ -16,6 +16,7 @@ import type { Env } from '../env';
 import { parseAdoLocator, type AdoConfig } from '../lib/azureDevops';
 import { commentOnIssue, normalizeRepo, parseIssueRef, type GithubConfig } from '../lib/github';
 import type { JiraConfig } from '../lib/jira';
+import type { LinearConfig } from '../lib/linear';
 import {
   commentOnClickupTask,
   getClickupTask,
@@ -102,7 +103,7 @@ export async function removeGithubIntegration(
 
 // ------------------------------------------------------- other providers
 
-export type IntegrationProvider = 'github' | 'azure-devops' | 'jira' | 'clickup';
+export type IntegrationProvider = 'github' | 'azure-devops' | 'jira' | 'clickup' | 'linear';
 
 export async function integrationFor(
   db: Db,
@@ -325,6 +326,17 @@ export async function jiraForTeam(db: Db, teamId: string): Promise<JiraConfig | 
   return config?.email
     ? { site: row.repo, email: config.email, token: row.token, cloudId: config.cloudId }
     : undefined;
+}
+
+/**
+ * The workspace's Linear connection, if any: one per STMA workspace, stored
+ * under the Linear workspace's URL key, optionally narrowed to one Linear team.
+ */
+export async function linearForTeam(db: Db, teamId: string): Promise<LinearConfig | undefined> {
+  const row = await integrationFor(db, teamId, 'linear');
+  if (!row) return undefined;
+  const config = row.config as { teamKey?: string | null } | null;
+  return { token: row.token, urlKey: row.repo, teamKey: config?.teamKey ?? null };
 }
 
 export interface ClickupBinding {

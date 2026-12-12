@@ -5,7 +5,7 @@ export default defineConfig({
   entry: ['src/index.ts'],
   format: ['esm'],
   platform: 'node',
-  target: 'node20',
+  target: 'node22',
   clean: true,
   // `adapter install --pin-runtime` copies this bundle into a checkout's .stma,
   // where `../package.json` is the customer's project. Without this define the

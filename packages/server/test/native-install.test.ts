@@ -1,11 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import { installAdapter, uninstallAdapter } from '../../cli/src/adapters';
 import { checkNativeRuntime, nativeHookCommand, prepareNativeRuntime } from '../../cli/src/nativeInstall';
 import { windowsDirectoryRefusal, windowsPrivateDirectory } from '../../cli/src/windowsAcl';
+import { windowsClaudeShim, windowsSystemExecutable, windowsToolPath } from '../../cli/src/windowsCommands';
 
 const roots: string[] = [];
 const originalHome = process.env.HOME;
@@ -39,6 +40,51 @@ function runtimeSource(parent: string): string {
   writeFileSync(file, "console.log('stma-runtime ' + process.argv.slice(2).join(' '));\n");
   return file;
 }
+
+it('selects Windows system executables from an absolute system directory', () => {
+  const env = { systemroot: 'D:\\Windows System', ComSpec: 'checkout\\cmd.exe' };
+  expect(windowsSystemExecutable('cmd.exe', env)).toBe('D:\\Windows System\\System32\\cmd.exe');
+  expect(windowsSystemExecutable('powershell.exe', env)).toBe('D:\\Windows System\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
+  expect(() => windowsSystemExecutable('powershell.exe', { SystemRoot: 'D:Windows' })).toThrow(/fully qualified/);
+});
+
+it.skipIf(process.platform !== 'win32')('selects Windows Git and Claude outside the checkout and keeps an external npm shim working', () => {
+  const parent = temporary('stma-windows-commands-');
+  const root = path.join(parent, 'checkout');
+  const tools = path.join(parent, 'installed tools');
+  const alias = path.join(parent, 'checkout alias');
+  const pathInjection = path.join(parent, 'external tools;relative tools');
+  const injectionAlias = path.join(parent, 'external tools alias');
+  const relativeTools = path.join(root, 'relative tools');
+  mkdirSync(root);
+  mkdirSync(tools);
+  mkdirSync(pathInjection);
+  mkdirSync(relativeTools);
+  symlinkSync(root, alias, 'junction');
+  symlinkSync(pathInjection, injectionAlias, 'junction');
+  for (const name of ['git.exe', 'claude.exe']) writeFileSync(path.join(root, name), 'must not be selected');
+  writeFileSync(path.join(tools, 'git.exe'), 'external executable selection fixture');
+  writeFileSync(path.join(tools, 'claude.cmd'), '@echo off\r\nif not "%~1"=="two words" exit /b 7\r\nshim-child.cmd\r\n');
+  writeFileSync(path.join(tools, 'shim-child.cmd'), '@echo off\r\necho installed-child\r\n');
+  writeFileSync(path.join(root, 'shim-child.cmd'), '@echo off\r\necho checkout-child\r\n');
+  writeFileSync(path.join(relativeTools, 'shim-child.cmd'), '@echo off\r\necho relative-child\r\n');
+  const env = { SystemRoot: process.env.SystemRoot, Path: `.;${root};${alias};${injectionAlias};"${tools}"` };
+
+  expect(windowsToolPath('git', root, env)).toBe(realpathSync.native(path.join(tools, 'git.exe')));
+  const claude = windowsToolPath('claude', root, env);
+  expect(claude).toBe(realpathSync.native(path.join(tools, 'claude.cmd')));
+  expect(windowsToolPath('claude', root, { Path: `.;${root};${alias}` })).toBeUndefined();
+  expect(windowsClaudeShim(claude!, ['%EXPANSION%'], root, env)).toBeUndefined();
+
+  const launch = windowsClaudeShim(claude!, ['two words'], root, env)!;
+  expect(launch.env.PATH).toBe(realpathSync.native(tools));
+  const result = spawnSync(launch.executable, launch.args, {
+    cwd: root, env: launch.env, argv0: 'cmd.exe', encoding: 'utf8', windowsHide: true, windowsVerbatimArguments: true, timeout: 10_000,
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout.trim()).toBe('installed-child');
+});
 
 it('quotes POSIX hook commands and gives Windows one spelling that bash and PowerShell both read', () => {
   expect(nativeHookCommand('darwin', '/opt/node/bin/node', "/Users/ada/it's/.stma/runtime-a.mjs"))

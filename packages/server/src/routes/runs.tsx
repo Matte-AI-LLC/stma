@@ -1,14 +1,17 @@
+import { uuidParams } from '../lib/uuidParams';
 import { and, eq } from 'drizzle-orm';
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
 import { loginRedirect } from '../auth/session';
 import type { Db } from '../db';
 import { agentRuns, projects } from '../db/schema';
-import { teamForUser } from '../domain/access';
+import { projectForTeam, teamForUser } from '../domain/access';
 import { evidenceForRun } from '../domain/evidence';
 import { evidenceMarkdown, evidencePullRequestBlock, membersOnly } from '../domain/evidenceSummary';
 import { eventsForRun } from '../domain/fleetReaders';
+import { EVIDENCE_PAGE_SIZE, runsWithEvidence, type EvidenceRow } from '../domain/runList';
 import { EVIDENCE_NOT_INCLUDED, evidenceAllowed } from '../lib/entitlements';
 import { isCanonicalUuid } from '../lib/ids';
+import { pageWindow } from '../lib/pagination';
 import { ensureRail } from '../lib/rail';
 import { sectionHref } from '../lib/scope';
 import { timeAgo } from '../lib/format';
@@ -24,6 +27,7 @@ import {
   ReviewIdentity,
 } from '../ui/Evidence';
 import { AppLayout } from '../ui/Layout';
+import { Pager } from '../ui/Pager';
 
 /**
  * A run's own page: its evidence for as long as the run exists.
@@ -68,7 +72,7 @@ export { EVIDENCE_NOT_INCLUDED } from '../lib/entitlements';
 
 export const runHref = (team: string, runId: string) => `/app/teams/${team}/runs/${runId}`;
 
-runsRoutes.get('/app/teams/:slug/runs/:id', async (c) => {
+runsRoutes.get('/app/teams/:slug/runs/:id', uuidParams('id'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const db = c.get('db');
@@ -82,7 +86,7 @@ runsRoutes.get('/app/teams/:slug/runs/:id', async (c) => {
   // page without its checks would read as a pass.
   if (!(await evidenceAllowed(db, access.team, c.get('env').hosted))) {
     return c.html(
-      <AppLayout user={user} active="agents" title="Run evidence">
+      <AppLayout user={user} active="evidence" title="Run evidence">
         <div class="card card-pad joincard">
           <h2 class="title m0">Run evidence</h2>
           <p class="m0 sub">{EVIDENCE_NOT_INCLUDED}</p>
@@ -99,19 +103,21 @@ runsRoutes.get('/app/teams/:slug/runs/:id', async (c) => {
   const pullRequest = evidencePullRequestBlock(pack, { url: self });
   const title = pack.run.task ?? pack.run.intent ?? 'Untitled run';
   const live = ['starting', 'active', 'waiting', 'blocked'].includes(run.status);
+  // A run's page is the Evidence list's detail (the rail's Prove group), so its
+  // trail leads back to that list, in the run's project when it has one.
   const steps: Crumb[] = found.projectSlug
     ? [
         {
           label: found.projectName ?? found.projectSlug,
           href: `/app/teams/${access.team.slug}/projects/${encodeURIComponent(found.projectSlug)}`,
         },
-        { label: 'Agents', href: sectionHref(access.team.slug, found.projectSlug, 'agents') },
+        { label: 'Evidence', href: sectionHref(access.team.slug, found.projectSlug, 'runs') },
         { label: 'Run' },
       ]
-    : [{ label: 'Agent map', href: `/app/agents?team=${encodeURIComponent(access.team.slug)}` }, { label: 'Run' }];
+    : [{ label: 'Evidence', href: sectionHref(access.team.slug, null, 'runs') }, { label: 'Run' }];
 
   return c.html(
-    <AppLayout user={user} active="agents" title={`Run: ${title}`}>
+    <AppLayout user={user} active="evidence" title={`Run: ${title}`}>
       <PageHead
         trail={teamTrail(access.team, ...steps)}
         title={title}
@@ -227,7 +233,7 @@ runsRoutes.get('/app/teams/:slug/runs/:id', async (c) => {
   );
 });
 
-runsRoutes.get('/app/teams/:slug/runs/:id/evidence.md', async (c) => {
+runsRoutes.get('/app/teams/:slug/runs/:id/evidence.md', uuidParams('id'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const db = c.get('db');
@@ -247,3 +253,136 @@ runsRoutes.get('/app/teams/:slug/runs/:id/evidence.md', async (c) => {
   c.header('cache-control', 'private, no-store');
   return c.body(markdown);
 });
+
+/** One run's checkpoint in words: the agent's own report, said as one. */
+const checkpointWords = (cp: EvidenceRow['checkpoint']) => {
+  if (!cp) return <span class="muted">none reported</span>;
+  const tests =
+    cp.passed + cp.failed === 0
+      ? 'no tests reported'
+      : `${cp.passed} passed${cp.failed ? `, ${cp.failed} failed` : ''}`;
+  return (
+    <>
+      {cp.kind === 'tested' ? 'Tested' : 'Delivered'} at <span class="mono">{cp.commit.slice(0, 7)}</span>
+      <span class={cp.failed ? undefined : 'muted'} style={cp.failed ? 'color:var(--red)' : undefined}>
+        {' '}
+        · {tests}
+        {cp.clean ? '' : ' · uncommitted changes'}
+      </span>
+    </>
+  );
+};
+
+/**
+ * The Evidence list (the rail's Prove group, 2026-12-05): every run here, newest
+ * first, each leading to its own page. The same door as the run page: a member
+ * of the workspace, the evidence switch read through `evidenceAllowed`, and a
+ * project in the address that matches nothing is a 404 like `/projects/<name>`.
+ */
+async function evidenceList(c: Context<AppEnv>) {
+  const user = c.get('user');
+  if (!user) return loginRedirect(c);
+  const db = c.get('db');
+  const access = await teamForUser(db, user.id, c.req.param('slug') ?? '');
+  if (!access) return c.notFound();
+  const named = c.req.param('project');
+  const project = named !== undefined ? await projectForTeam(db, access.team.id, named) : undefined;
+  if (named !== undefined && !project) return c.notFound();
+  await ensureRail(db, user, access.team.slug, project?.slug ?? null);
+  if (!(await evidenceAllowed(db, access.team, c.get('env').hosted))) {
+    return c.html(
+      <AppLayout user={user} active="evidence" title="Evidence">
+        <div class="card card-pad joincard">
+          <h2 class="title m0">Evidence</h2>
+          <p class="m0 sub">{EVIDENCE_NOT_INCLUDED}</p>
+        </div>
+      </AppLayout>,
+      402,
+    );
+  }
+  const w = pageWindow(c.req.query('page'), EVIDENCE_PAGE_SIZE);
+  const page = await runsWithEvidence(db, access.team.id, project?.id ?? null, w);
+  const path = sectionHref(access.team.slug, project?.slug ?? null, 'runs');
+  const trail = project
+    ? teamTrail(
+        access.team,
+        { label: project.name, href: `/app/teams/${access.team.slug}/projects/${encodeURIComponent(project.slug)}` },
+        { label: 'Evidence' },
+      )
+    : teamTrail(access.team, { label: 'Evidence' });
+
+  return c.html(
+    <AppLayout user={user} active="evidence" title={`Evidence · ${project?.name ?? access.team.name}`}>
+      <PageHead
+        trail={trail}
+        title={project ? `Evidence in ${project.name}` : 'Evidence'}
+        sub="Every run, newest first. Open one for its evidence pack: what the agent reported, what STMA observed and what a provider observed, each in its own words."
+      />
+      {page.items.length === 0 && w.page === 1 ? (
+        <div class="card card-pad">
+          <p class="m0">
+            No runs {project ? 'in this project' : 'in this workspace'} yet. A run starts when a connected
+            agent calls <span class="mono">start_run</span> or its hooks start one, and its evidence is
+            listed here from then on.
+          </p>
+        </div>
+      ) : (
+        <div class="card">
+          <table class="tbl">
+            <thead>
+              <tr>
+                <th>Run</th>
+                <th>Agent</th>
+                {project ? null : <th class="hide-sm">Project</th>}
+                <th title="The newest delivery or tested checkpoint: what the agent reported, not verified here">
+                  Checkpoint (agent's report)
+                </th>
+                <th class="hide-sm" title="What the provider's webhook wrote onto the run">
+                  Pull request and CI (provider)
+                </th>
+                <th>When</th>
+              </tr>
+            </thead>
+            <tbody>
+              {page.items.map((row) => (
+                <tr>
+                  <td>
+                    <a href={runHref(access.team.slug, row.runId)}>{row.name ?? 'Untitled run'}</a>
+                    {row.branch ? <div class="small mono muted">{row.branch}</div> : null}
+                  </td>
+                  <td>
+                    {row.agent}
+                    {row.person ? <div class="small muted">{row.person}</div> : null}
+                  </td>
+                  {project ? null : (
+                    <td class="hide-sm">{row.project?.name ?? <span class="muted">none</span>}</td>
+                  )}
+                  <td class="small">{checkpointWords(row.checkpoint)}</td>
+                  <td class="hide-sm small">
+                    {row.pullRequest || row.ci ? (
+                      <>
+                        {row.pullRequest ? `PR ${row.pullRequest}` : 'no PR'}
+                        {row.ci ? ` · CI ${row.ci}` : ''}
+                      </>
+                    ) : (
+                      <span class="muted">not linked</span>
+                    )}
+                  </td>
+                  <td class="small">
+                    {row.live
+                      ? `${row.status} · started ${timeAgo(row.startedAt) ?? ''}`
+                      : `ended ${timeAgo(row.endedAt ?? row.startedAt) ?? ''} (${row.status})`}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          <Pager path={path} window={w} page={page} noun="runs" />
+        </div>
+      )}
+    </AppLayout>,
+  );
+}
+
+runsRoutes.get('/app/teams/:slug/runs', evidenceList);
+runsRoutes.get('/app/teams/:slug/projects/:project/runs', evidenceList);

@@ -378,6 +378,12 @@ table.tbl { width: 100%; border-collapse: collapse; }
 .field { display: flex; flex-direction: column; gap: 6px; }
 .field > label { font: 500 13px/1 var(--sans); display: flex; align-items: center; gap: 8px; }
 .field .help { font: 400 12px/1.4 var(--sans); color: var(--mut); }
+/* A select is as wide as its longest option unless told otherwise, and that
+   width became the minimum of the grid track it sat in: on a phone the policy
+   editor's scope list (one option per project) pushed the form past the screen.
+   In a field it already stretches to the field's width, so a wide screen draws
+   nothing differently. */
+.field > select.in { width: 100%; }
 /* Whether a field must be filled, said on the label rather than left to a red
    asterisk nobody has a legend for. Both states are marked: "unmarked means
    optional" is a convention every form claims and no reader knows. */
@@ -398,6 +404,49 @@ form.inline { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .checkrow input[type="checkbox"] { width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--green); flex: none; }
 .checkrow-label { display: block; font: 500 14px/1.3 var(--sans); }
 .checkrow-note { display: block; margin-top: 3px; font: 400 12px/1.45 var(--sans); color: var(--mut); }
+/* A field whose control is not an input (the project picker) names itself
+   with this, in the same face as a field's label. */
+.field-label { font: 500 13px/1 var(--sans); }
+/* The project picker (ui/AudiencePicker.tsx): a <details> drawn as a select,
+   with Global and the workspace's projects as boxes in its menu. */
+.pick { position: relative; }
+.pick-btn {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; height: 38px; padding: 0 12px;
+  border: 1px solid var(--ctl-border); border-radius: 7px; background: #fff; color: var(--ink);
+  font: 400 14px/1.2 var(--sans); cursor: pointer; list-style: none;
+}
+.pick-btn::-webkit-details-marker { display: none; }
+.pick-btn::marker { content: ''; }
+.pick-btn:focus-visible { outline: none; border-color: var(--ink); box-shadow: 0 0 0 3px rgba(0,145,90,.14); }
+.pick[open] > .pick-btn { border-color: var(--ink); }
+.pick-value { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick .caret { color: var(--mut-2); font-size: 10px; flex: none; }
+.pick[open] .caret { transform: rotate(180deg); }
+.pick-menu {
+  position: absolute; top: calc(100% + 4px); left: 0; right: 0; z-index: 40; max-height: 320px; overflow-y: auto;
+  padding: 4px; display: flex; flex-direction: column; gap: 1px;
+  background: #fff; border: 1px solid var(--ctl-border); border-radius: 7px;
+}
+.pick-opt { display: flex; align-items: flex-start; gap: 10px; padding: 8px 9px; border-radius: 5px; cursor: pointer; }
+.pick-opt:hover { background: #f4f4f1; }
+.pick-opt input[type="checkbox"] { width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--green); flex: none; }
+.pick-name { display: block; font: 500 13px/1.3 var(--sans); color: var(--ink); }
+.pick-note { display: block; margin-top: 2px; font: 400 12px/1.4 var(--sans); color: var(--mut); }
+.pick-cap { padding: 8px 9px 4px; font: 500 10px/1 var(--sans); letter-spacing: .1em; text-transform: uppercase; color: var(--mut); }
+.pick-empty { padding: 4px 9px 8px; }
+/* "Or let your agent do it" beside a form (ui/AgentAssist.tsx). */
+.assist { display: flex; flex-direction: column; gap: 12px; }
+.assist-over { color: var(--green-strong); }
+.assist-lead { font: 500 14px/1.45 var(--sans); color: var(--ink); }
+.cmd.assist-cmd code { word-break: normal; overflow-wrap: anywhere; font-size: 12.5px; }
+/* Inside a dialog it sits between the intro and the form, not beside it. */
+dialog.formdlg .assist { margin-bottom: 16px; }
+/* The inline card (an empty state, a dialog): a ruled block, not a second card. */
+.assist-inline { gap: 10px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 8px; background: #fff; text-align: left; }
+.assist-inline .assist-lead { font-size: 13.5px; }
+.empty .assist-inline { align-self: stretch; width: auto; max-width: 640px; margin: 0 auto; }
+.empty .assist-inline p { max-width: none; font-size: 13px; line-height: 1.5; }
+.empty .assist-inline .assist-lead { font: 500 13.5px/1.45 var(--sans); color: var(--ink); }
 
 /* ---------- tiles (team/initials) ---------- */
 .tile { border-radius: 7px; display: inline-flex; align-items: center; justify-content: center; font: 600 11px/1 var(--sans); flex: none; }
@@ -1098,7 +1147,7 @@ a.rail-link:hover { background: #1c2023; color: #fff; text-decoration: none; }
 .rail-badge { font: 400 11px/1 var(--sans); color: var(--dark-mut-2); }
 .rail-link.active .rail-badge { color: var(--green-bright); font-weight: 500; }
 .rail-foot { flex: none; border-top: 1px solid var(--dark-line); padding: 12px 14px; display: flex; align-items: center; gap: 9px; }
-.rail-who { min-width: 0; flex: 1; }
+.rail-who { min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 2px; }
 .rail-who .n { font: 500 12px/1.2 var(--sans); color: var(--dark-txt); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rail-who .r { font: 400 10px/1.2 var(--sans); color: var(--dark-mut-2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rail-out { display: block; background: none; border: none; padding: 0; cursor: pointer; font: 400 11px/1 var(--sans); color: var(--dark-mut-2); }
@@ -1133,48 +1182,41 @@ html.modal-open { overflow: hidden; }
 /* ---- frame */
 .frame { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 100vh; }
 
-/* ---- scope bar (where: workspace, then project; and the account) */
-.scopebar {
-  min-height: 40px; flex: none; background: #fff; border-bottom: 1px solid var(--line);
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 0 12px; font: 400 13px/1 var(--sans); color: var(--txt-2); flex-wrap: wrap;
-}
-.scope-path { display: flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
-.scope-sep { color: var(--mut-2); }
-.scope-pick { position: relative; }
-.scope-at {
-  display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 9px; max-width: 320px;
-  border: 1px solid var(--line); border-radius: 6px; background: #fff; color: var(--ink);
-  font: 500 13px/1 var(--sans); cursor: pointer; list-style: none; white-space: nowrap;
-  overflow: hidden; text-overflow: ellipsis;
-}
-a.scope-at:hover, .scope-at:hover { border-color: var(--ctl-border); text-decoration: none; }
-.scope-at.all { color: var(--txt-3); font-weight: 400; }
-.scope-at.in { border-color: var(--green); color: var(--green-strong); }
-.scope-at::-webkit-details-marker { display: none; }
-.scope-at::marker { content: ''; }
-.scope-at .caret { color: var(--mut-2); font-size: 10px; }
-.scope-pick[open] > .scope-at { border-color: var(--ink); }
-.scope-pick[open] > .scope-at .caret { transform: rotate(180deg); }
-.scope-menu {
-  position: absolute; top: calc(100% + 4px); left: 0; z-index: 40; min-width: 240px; max-width: 360px;
-  max-height: 60vh; overflow-y: auto; padding: 4px; display: flex; flex-direction: column; gap: 1px;
-  background: #fff; border: 1px solid var(--ctl-border); border-radius: 6px;
-}
-.scope-menu.right { left: auto; right: 0; min-width: 200px; }
-.scope-menu a, .scope-out {
-  display: flex; align-items: baseline; gap: 8px; padding: 7px 9px; border-radius: 4px; width: 100%;
-  font: 400 13px/1.2 var(--sans); color: var(--txt-2); background: none; border: none; text-align: left; cursor: pointer;
-}
-.scope-menu a:hover, .scope-out:hover { background: #f4f4f1; color: var(--ink); text-decoration: none; }
-.scope-menu a.on { color: var(--ink); font-weight: 500; }
-.scope-menu .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.scope-menu .r { font: 400 11px/1 var(--sans); color: var(--mut); }
-.scope-menu .sep { height: 1px; margin: 3px 2px; background: var(--line); }
+/* ---- the scope and the person (2026-12-05)
+   The scope bar that sat above every page is gone: the rail names the workspace
+   and the project, and the person's menu holds settings, the account and help.
+   A menu's small capitals read on its dark ground. */
 .scope-cap { padding: 6px 9px 4px; font: 500 10px/1 var(--sans); letter-spacing: .1em; text-transform: uppercase; color: var(--mut); }
-.scope-me .scope-at { border-color: transparent; font-weight: 400; color: var(--txt-2); }
-.scope-me .avatar { width: 20px; height: 20px; font-size: 9px; }
-.rail-up { color: var(--dark-mut-2); }
+.rail-pj .n.in { color: var(--green-bright); }
+.rail-me { position: relative; flex: 1; min-width: 0; }
+.rail-me > summary {
+  display: flex; align-items: center; gap: 9px; cursor: pointer; list-style: none;
+  margin: -6px -8px; padding: 6px 8px; border-radius: 6px;
+}
+.rail-me > summary::-webkit-details-marker { display: none; }
+.rail-me > summary::marker { content: ''; }
+.rail-me > summary:hover, .rail-me[open] > summary { background: #1c2023; }
+.rail-me > summary:hover .rail-who .n { color: #fff; }
+.rail-me.active > summary { box-shadow: inset 2px 0 0 var(--green-bright); }
+.rail-me .caret { color: var(--dark-mut-2); font-size: 10px; }
+.rail-me[open] > summary .caret { transform: rotate(180deg); }
+.rail-me-menu {
+  position: absolute; z-index: 40; bottom: calc(100% + 12px); left: -8px; right: -8px;
+  display: flex; flex-direction: column; padding: 5px; max-height: 75vh; overflow-y: auto;
+  background: #1c2023; border: 1px solid var(--dark-line-2); border-radius: 6px;
+  box-shadow: 0 -12px 30px rgba(0, 0, 0, .5);
+}
+.rail-me-menu .scope-cap { font-size: 9px; letter-spacing: .12em; color: #868d93; padding: 8px 8px 5px; }
+.rail-me-menu a, .rail-me-menu .rail-out {
+  display: block; width: 100%; text-align: left; padding: 7px 8px; border-radius: 4px;
+  font: 400 12.5px/1.2 var(--sans); color: var(--dark-mut);
+}
+.rail-me-menu a:hover, .rail-me-menu .rail-out:hover { background: #262c30; color: #fff; text-decoration: none; }
+.rail-me-menu a.on { background: #262c30; color: #fff; font-weight: 500; box-shadow: inset 2px 0 0 var(--green-bright); }
+.rail-me-menu .sep { height: 1px; margin: 4px 2px; background: var(--dark-line-2); flex: none; }
+.rail-me-head { display: flex; flex-direction: column; gap: 3px; padding: 6px 8px 8px; }
+.rail-me-head .n { font: 600 12px/1.2 var(--sans); color: #fff; }
+.rail-me-head .r { font: 400 10px/1.2 var(--sans); color: #868d93; }
 
 /* ---- status strip (truth) */
 .strip {
@@ -1383,9 +1425,6 @@ a.holds:hover { border-color: var(--ctl-border); background: #fff; }
    demo twenty screens in one file, not to ship. */
 
 
-.railme { display: flex; align-items: center; gap: 9px; flex: 1; min-width: 0; }
-.railme:hover { text-decoration: none; }
-.railme:hover .n { color: #fff; }
 
 .pagetabs { background: #fff; border-bottom: 1px solid var(--line); padding: 0 20px; display: flex; gap: 2px; }
 
@@ -1423,6 +1462,11 @@ a.holds:hover { border-color: var(--ctl-border); background: #fff; }
 .toolrow .td { font: 400 13px/1.5 var(--sans); }
 
 /* Editor layout: the document on the left, what it will produce on the right. */
+.policy-packs { margin-top: 8px; }
+.policy-packs > summary { cursor: pointer; font: 500 13px/1.4 var(--sans); }
+.policy-pack { border-top: 1px solid var(--line); padding: 10px 0 2px; }
+.policy-pack .row { justify-content: space-between; align-items: center; }
+.policy-pack-lines { margin: 6px 0 0; font: 400 12px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .edgrid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(300px, 380px); gap: 20px; align-items: start; }
 
 /* Wide screens (phase 4 of the console plan; measured at 1920 and 2560, 2026-09-20).
@@ -1478,9 +1522,8 @@ a.holds:hover { border-color: var(--ctl-border); background: #fff; }
   .rail.nav-ready .rail-nav-toggle { display:block; order:1; margin:10px; padding:8px 12px; border:1px solid var(--dark-line-2); border-radius:5px; color:#fff; background:#1c2023; font:500 12px var(--sans); }
   .rail .rail-brand,.rail .rail-ws,.rail .rail-foot { order:0; }
   .rail .rail-foot { padding:10px; max-width:calc(100% - 106px); }
-  .scopebar { padding: 6px 10px; }
-  .scope-at { max-width: 46vw; }
-  .scope-menu { max-width: calc(100vw - 24px); }
+  /* Laid down at the top of the page, the person's menu opens downwards. */
+  .rail-me-menu { bottom: auto; top: calc(100% + 12px); left: auto; right: -8px; min-width: 240px; max-width: calc(100vw - 24px); }
   .rail .rail-nav { order:2; }
   .inspector { width:100%; min-width:0; }
 }
@@ -1529,16 +1572,16 @@ input[type="file"]::file-selector-button {
 input[type="file"]::file-selector-button:hover { background: #f7f7f5; }
 input.in[type="file"] { height: auto; padding: 5px; }
 /* Folded sections: a drawn chevron, not the platform triangle. The three folds that
-   draw their own marker (cards, answers, the scope pickers) are left alone. */
-details:not(.fold-card, .scope-pick, .answerfold) > summary:not(.scope-at, .rail-group) { list-style: none; cursor: pointer; }
-details:not(.fold-card, .scope-pick, .answerfold) > summary:not(.scope-at, .rail-group)::-webkit-details-marker { display: none; }
-details:not(.fold-card, .scope-pick, .answerfold) > summary:not(.scope-at, .rail-group)::before {
+   draw their own marker (cards, answers, the rail's pickers and its menu) are left alone. */
+details:not(.fold-card, .rail-ws, .rail-me, .answerfold, .pick) > summary:not(.rail-group) { list-style: none; cursor: pointer; }
+details:not(.fold-card, .rail-ws, .rail-me, .answerfold, .pick) > summary:not(.rail-group)::-webkit-details-marker { display: none; }
+details:not(.fold-card, .rail-ws, .rail-me, .answerfold, .pick) > summary:not(.rail-group)::before {
   content: ''; display: inline-block; width: 6px; height: 6px; margin: 0 10px 2px 2px; vertical-align: middle;
   border-right: 1.5px solid currentColor; border-bottom: 1.5px solid currentColor;
   transform: rotate(-45deg); opacity: .55; transition: transform .15s ease;
 }
-details[open]:not(.fold-card, .scope-pick, .answerfold) > summary:not(.scope-at, .rail-group)::before { transform: rotate(45deg); margin-bottom: 4px; }
-details:not(.fold-card, .scope-pick, .answerfold) > summary:not(.scope-at, .rail-group):hover::before { opacity: 1; }
+details[open]:not(.fold-card, .rail-ws, .rail-me, .answerfold, .pick) > summary:not(.rail-group)::before { transform: rotate(45deg); margin-bottom: 4px; }
+details:not(.fold-card, .rail-ws, .rail-me, .answerfold, .pick) > summary:not(.rail-group):hover::before { opacity: 1; }
 @media (prefers-reduced-motion: reduce) { details > summary::before { transition: none; } }
 /* A column a tab left with nothing in it still took a gap: the band of blank above
    the Integrations tab was an empty .col plus the 24px after it. */
@@ -1643,13 +1686,22 @@ details:not(.fold-card, .scope-pick, .answerfold) > summary:not(.scope-at, .rail
 .wk-row:last-child { border-bottom: 0; }
 .wk-prose .wk-row { padding: 10px 0; }
 .wk-old { opacity: .6; }
+/* The one next step on Start here: a rule in the support colour, no fill. */
+.wk-step { padding-left: 10px; border-left: 3px solid var(--green); max-width: var(--measure); }
+/* A criterion's next step reads under its row, across the table, and belongs to it. */
+.wk-tbl tr.wk-has-next td { border-bottom: none; }
+.wk-tbl tr.wk-next-row td { padding-top: 0; }
+.wk-tbl tr.wk-next-row td > div { max-width: var(--measure); }
 .wk-facts { grid-template-columns: 110px minmax(0, 1fr); }
 .wk-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .wk-head-actions { display: flex; gap: 8px; }
 .wk-crits { display: flex; flex-direction: column; gap: 12px; }
+.wk-crits > button { align-self: flex-start; }
+.wk-crits > details > .wk-crits { margin-top: 12px; }
 .wk-crit { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
 .wk-crit legend { padding: 0 6px; font: 500 12px/1 var(--sans); color: var(--txt-2); }
 .wk-crit-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; align-items: end; }
+.wk-crit:has(.wk-evidence-kind option:checked:not([value="provider_observation"])) .wk-provider-fields { display: none; }
 .wk-check { display: flex; align-items: flex-start; gap: 8px; font: 400 13px/1.4 var(--sans); }
 .wk-check input { margin-top: 2px; accent-color: var(--green); flex: none; }
 .wk-check-block { display: flex; flex-direction: column; gap: 10px; padding-bottom: 12px; border-bottom: 1px solid var(--line-2); }

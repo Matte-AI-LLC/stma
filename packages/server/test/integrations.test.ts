@@ -931,7 +931,7 @@ it('turns an opened issue into a team announcement agents can read', async () =>
     headers: {
       'content-type': 'application/json',
       'x-github-event': 'issues',
-      'x-hub-signature-256': `sha256=${createHmac('sha256', hook).update(openedBody).digest('hex')}`,
+      'x-hub-signature-256': `sha256=${createHmac('sha256', /data-github-hook-secret[^>]*>([^<]+)/.exec(page)![1]!).update(openedBody).digest('hex')}`,
     },
     body: openedBody,
   });
@@ -957,7 +957,7 @@ it('turns an opened issue into a team announcement agents can read', async () =>
     headers: {
       'content-type': 'application/json',
       'x-github-event': 'issues',
-      'x-hub-signature-256': `sha256=${createHmac('sha256', hook).update(labeledBody).digest('hex')}`,
+      'x-hub-signature-256': `sha256=${createHmac('sha256', /data-github-hook-secret[^>]*>([^<]+)/.exec(page)![1]!).update(labeledBody).digest('hex')}`,
     },
     body: labeledBody,
   });

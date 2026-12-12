@@ -38,7 +38,9 @@ export type SectionKey =
   | 'knowledge'
   | 'governance'
   | 'delivery'
-  | 'environments';
+  | 'environments'
+  // Evidence: every run's evidence pack, newest first (the rail's Prove group).
+  | 'runs';
 
 const WORKSPACE_FORM: Record<SectionKey, (team: string) => string> = {
   // "People and agents" across the workspace; inside a project, that project's roster.
@@ -53,6 +55,7 @@ const WORKSPACE_FORM: Record<SectionKey, (team: string) => string> = {
   // address has been /compare since it was one diff of two machines, and moving
   // it would break every link that already points there.
   environments: (team) => `/app/teams/${team}/compare`,
+  runs: (team) => `/app/teams/${team}/runs`,
 };
 
 /** Where a section lives: under the project when there is one, else in the workspace. */

@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { loginRedirect } from '../auth/session';
 import { memberByUsername, projectForTeam, teamForUser } from '../domain/access';
+import { getAccess } from '../domain/accessManagement';
 import {
   agentRoster,
   rosterByPerson,
@@ -22,6 +23,8 @@ import { runHref } from './runs';
 import { Pager } from '../ui/Pager';
 import { noActivityFilters, readActivity } from './activity';
 import { readSessions } from './sessions';
+import { reportedUsage, usageFor } from '../domain/usageReadout';
+import { UsageCard } from '../ui/UsageCard';
 
 /**
  * Agents, where a person looks for them.
@@ -277,6 +280,7 @@ rosterRoutes.get('/app/teams/:slug/agents', async (c) => {
   const runNamed = await runNamedFor(db, entries.flatMap((entry) => entry.work.map((w) => w.sessionId)));
   const people = rosterByPerson(entries);
   const working = entries.filter((entry) => entry.live).length;
+  const usage = await reportedUsage(db, team.id);
   return c.html(
     <AppLayout
       user={user}
@@ -352,6 +356,7 @@ rosterRoutes.get('/app/teams/:slug/agents', async (c) => {
           </div>
         ))
       )}
+      {entries.length > 0 ? <UsageCard agents={entries.map((entry) => entry.agent)} usage={usage} showOwner /> : null}
     </AppLayout>,
   );
 });
@@ -390,6 +395,7 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
   const entries = (await agentRoster(db, team.id)).filter((entry) => entry.agent.ownerId === person.id);
   const runNamed = await runNamedFor(db, entries.flatMap((entry) => entry.work.map((w) => w.sessionId)));
   const runs = await runsForPerson(db, team.id, person.id);
+  const usage = usageFor(await reportedUsage(db, team.id), entries.map((entry) => entry.agent.installationId));
   const work = await workForPerson(
     db,
     team.id,
@@ -415,6 +421,18 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
   const activityHref = `/app/teams/${team.slug}/activity?actor=${encodeURIComponent(person.username)}`;
   const sessionsHref = personSessionsHref(team.slug, null, person.username);
   const live = entries.filter((entry) => entry.live).length;
+  // Their access, read through the same reader as get_access: an owner sees
+  // anybody's, a member only their own, and nobody else gets the card.
+  const accessGraph =
+    access.role === 'owner' || person.id === user.id
+      ? await getAccess(
+          db,
+          { userId: user.id, label: user.username, channel: 'browser' },
+          access.role === 'owner'
+            ? { view: 'managed', scope: { kind: 'workspace', id: team.id }, subject: { kind: 'human', id: person.id }, limit: 100 }
+            : { view: 'self', scope: { kind: 'workspace', id: team.id }, limit: 100 },
+        )
+      : null;
 
   return c.html(
     <AppLayout
@@ -474,6 +492,9 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
         )}
       </div>
 
+      {entries.length > 0 ? <UsageCard agents={entries.map((entry) => entry.agent)} usage={usage} showOwner={false} /> : null}
+
+      {accessGraph ? <PersonAccess graph={accessGraph} person={person.username} team={team.name} owner={access.role === 'owner'} /> : null}
       <div class="card scroll-x" style="margin:16px">
         <div class="card-head">
           <div>
@@ -601,16 +622,16 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
       <div class="card scroll-x" style="margin:16px">
         <div class="card-head">
           <div>
-            <div class="card-title">Sessions</div>
+            <div class="card-title">Conversations</div>
             <div class="card-note">
               Open threads {person.username} opened or wrote in — their agents write under their
-              account, so that counts too. The same filter Sessions applies, read through the same
+              account, so that counts too. The same filter Conversations applies, read through the same
               query, so this slice and the full list there are the same rows. Assignments and
               handoffs are work, not conversation, and are in the card above.
             </div>
           </div>
           <a class="btn btn-sm" href={sessionsHref}>
-            Open in Sessions
+            Open in Conversations
           </a>
         </div>
         {threads.items.length === 0 ? (
@@ -647,7 +668,7 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
         {threads.hasMore ? (
           <div class="card-pad muted small">
             Showing the newest {SESSIONS_SHOWN}; older ones are on{' '}
-            <a href={sessionsHref}>Sessions</a>.
+            <a href={sessionsHref}>Conversations</a>.
           </div>
         ) : null}
       </div>
@@ -707,3 +728,66 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
     </AppLayout>,
   );
 });
+
+/**
+ * A person's access in this workspace, read-only (2026-12-05): their role,
+ * their connections here and the restricted Knowledge records they may read,
+ * with why. It is the graph `get_access` returns; changes are made on the
+ * record's Knowledge page, the People tab, Agent connections, or by an
+ * owner's agent with preview_access_change.
+ */
+function PersonAccess(props: { graph: Awaited<ReturnType<typeof getAccess>>; person: string; team: string; owner: boolean }) {
+  const { graph } = props;
+  if (graph.status === 'error') {
+    return (
+      <div class="card" style="margin:16px">
+        <div class="card-head"><div><div class="card-title">Access</div><div class="card-note">{graph.message}</div></div></div>
+      </div>
+    );
+  }
+  const role = graph.edges.find((edge) => edge.relation === 'member_of')?.role ?? null;
+  const connections = graph.nodes.filter((node) => node.ref.kind === 'installation');
+  const areas = graph.nodes.filter((node) => node.ref.kind === 'area');
+  const why = (areaId: string) =>
+    graph.edges
+      .filter((edge) => edge.relation === 'permission' && edge.target.id === areaId)
+      .map((edge) => (edge.origin === 'role' ? 'workspace owner' : edge.origin === 'direct' ? 'given read access' : edge.origin));
+  return (
+    <div class="card scroll-x" style="margin:16px">
+      <div class="card-head">
+        <div>
+          <div class="card-title">Access</div>
+          <div class="card-note">
+            {role ? `${role === 'owner' ? 'Owner' : 'Member'} of ${props.team}. ` : ''}
+            Restricted Knowledge {props.person} may read, and the connections their agents use here. Read only: a restricted record's readers
+            change on its Knowledge page{props.owner ? ', or through an owner’s agent allowed to manage access' : ''}.
+          </div>
+        </div>
+      </div>
+      <table class="tbl">
+        <tr>
+          <th>Restricted record</th>
+          <th>Why</th>
+        </tr>
+        {areas.length === 0 ? (
+          <tr>
+            <td class="muted small" colspan={2}>No restricted record. Unrestricted records reach them through their audience.</td>
+          </tr>
+        ) : (
+          areas.map((area) => (
+            <tr>
+              <td class="name">{area.label}</td>
+              <td class="muted small">{why(area.ref.id).join(', ')}</td>
+            </tr>
+          ))
+        )}
+      </table>
+      <div class="card-pad small muted">
+        {connections.length
+          ? `Connections reaching ${props.team}: ${connections.map((node) => node.label).join('; ')}.`
+          : `No connection of theirs reaches ${props.team}.`}
+        {graph.truncated ? ' More than this page shows; an owner’s agent can page through get_access.' : ''}
+      </div>
+    </div>
+  );
+}

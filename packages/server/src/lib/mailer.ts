@@ -45,6 +45,7 @@ export type MailKind =
   | 'authenticator_locked'
   | 'activity'
   | 'workspace_invite'
+  | 'connection_revoked'
   | 'billing';
 
 export interface MailMessage {
@@ -558,6 +559,27 @@ export function authenticatorLockedEmail(
       ...[line, why, `${act} ${wait}`].map((part) => esc(part)),
       ...links.map((link) => `<a href="${esc(link)}">${esc(link)}</a>`),
     ]),
+  };
+}
+
+/**
+ * A workspace owner revoked one of your agent connections (2026-12-05). The
+ * connection's owner is told, because the agent on their machine stops being
+ * answered and nothing else would say why. Names the connection, the person
+ * who revoked it and the workspace; never anything the agent was doing.
+ */
+export function connectionRevokedEmail(
+  baseUrl: string,
+  input: { connection: string; actor: string; workspace: string; teamSlug: string },
+): Omit<MailMessage, 'to'> {
+  const line = `${input.actor}, an owner of the workspace ${input.workspace}, revoked your agent connection "${input.connection}". The agent using it can no longer reach STMA.`;
+  const ask = 'If you still need an agent there, connect it again from Agent connections, or ask the owner why it was revoked.';
+  const href = `${baseUrl}/app/teams/${encodeURIComponent(input.teamSlug)}/connections`;
+  return {
+    kind: 'connection_revoked',
+    subject: `Your agent connection in ${input.workspace} was revoked`.slice(0, 200),
+    text: [line, ask, href].join('\n\n'),
+    html: wrap([esc(line), esc(ask), `<a href="${esc(href)}">${esc(href)}</a>`]),
   };
 }
 

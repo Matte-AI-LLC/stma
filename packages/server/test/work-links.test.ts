@@ -822,7 +822,7 @@ describe('how work from a work item ends', () => {
           work_id: ownWords.id,
           expected_version: ownWords.version,
           operation: 'assign',
-          payload: { to_agent: 'Codex X', expected_spec_revision: 1, brief: 'Do the footer, then tell me.' },
+          payload: { to_agent: 'Codex X', expected_spec_revision: 1, brief: 'Do the footer, then tell me.', branch: 'feature/footer' },
         },
         { env },
       ),
@@ -830,6 +830,8 @@ describe('how work from a work item ends', () => {
     const [handWritten] = await srv.db.select().from(messages).where(eq(messages.sessionId, custom.session_id as string));
     expect(handWritten!.body).not.toContain('Acceptance criteria:');
     expect(handWritten!.body).toContain(`Call get_work with ${JSON.stringify({ ...read, work_id: ownWords.id })}`);
+    expect(handWritten!.body).toContain('Branch: `feature/footer`');
+    expect(custom.start_with).toMatchObject({ branch: 'feature/footer' });
     await call('update_handoff', { session_id: custom.session_id, action: 'cancel' }, codex.token);
 
     const accept = await call('update_handoff', { session_id: assigned.session_id, action: 'accept' }, codex.token);
@@ -852,6 +854,23 @@ describe('how work from a work item ends', () => {
     expect(resume.data.next.alsoSend.join(' ')).toContain('run_id');
     expect(resume.data.next.then).toContain('action complete');
     expect((await workOf(work.id)).state).toBe('in_progress');
+    // Marked as needing attention, the reply names the resume back and still
+    // the delivery before complete, which needs the work item read for this state too.
+    const stopped = await call('update_handoff', { session_id: assigned.session_id, action: 'needs_attention' }, codex.token);
+    expect(stopped.isError, stopped.text).toBe(false);
+    expect(stopped.data.next.call).toEqual({ tool: 'update_handoff', arguments: { session_id: assigned.session_id, action: 'resume' } });
+    expect(stopped.data.next.then).toContain(`submit_work for ${work.key}`);
+    expect(stopped.data.next.then).toContain(`then update_handoff with session_id ${assigned.session_id} and action complete`);
+    expect(stopped.data.next.then).not.toContain('the same call');
+    expect(stopped.data.contract_changed).toBeUndefined();
+    expect(stopped.data.work_status).toBeUndefined();
+    const back = await call(
+      'update_handoff',
+      { session_id: assigned.session_id, action: 'resume', run_id: started.data.runId },
+      codex.token,
+    );
+    expect(back.isError, back.text).toBe(false);
+    expect(back.data.next.call).toEqual({ tool: 'submit_work', arguments: { work_id: work.id, spec_revision: 1 } });
     await call('finish_run', { run_id: started.data.runId }, codex.token);
   });
 });
@@ -2743,6 +2762,15 @@ describe('a contract that moves under work in progress', () => {
     // Told again once, in a session that heard of the work before the move.
     const before = { ...announced!, resume: { ...announced!.resume!, work: { ...announced!.resume!.work!, currentSpecRevision: 1 } } };
     expect(handoffKey(before)).not.toBe(handoffKey(announced!));
+    // Marked as needing attention now, the way back is not a resume, which the
+    // moved contract refuses: the reply names the read instead, as above.
+    const stopped = await call('update_handoff', { session_id: assigned.session_id, action: 'needs_attention' }, codex.token);
+    expect(stopped.isError, stopped.text).toBe(false);
+    expect(stopped.data.contract_changed).toMatchObject({ key: assignedWork.key, pinned_revision: 1, spec_revision: 2 });
+    expect(stopped.data.next.call).toEqual({ tool: 'get_work', arguments: { work_id: assignedWork.id } });
+    const refused = await call('update_handoff', { session_id: assigned.session_id, action: 'resume', run_id: run.data.runId }, codex.token);
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain('CONTRACT_CHANGED');
     await call('finish_run', { run_id: run.data.runId }, codex.token);
   });
 });

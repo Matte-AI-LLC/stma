@@ -3,6 +3,7 @@ import { and, asc, count, eq, inArray, isNull, sql, type SQL, type SQLWrapper } 
 import type { Db } from '../db';
 import { users, workAcceptances, workBlockers, workDependencies, workItems } from '../db/schema';
 import { isCanonicalUuid } from '../lib/ids';
+import { projectDecisionCapability } from '../lib/securityHooks';
 import { memberByUsername } from './access';
 import { agentMayReport, hasContractAuthority } from './workAccess';
 import {
@@ -153,10 +154,11 @@ function unmetDependencySql(workId: SQLWrapper): SQL {
  */
 function acceptorUnavailableSql(w: string): SQL {
   const W = alias(w);
+  const capable = projectDecisionCapability({ userId: sql`${W}.acceptor_user_id`, teamId: sql`${W}.team_id`, projectId: sql`${W}.project_id` });
   return sql`(${W}.state not in ('accepted', 'cancelled') and (
     (${W}.acceptor_user_id is null and ${W}.state <> 'draft')
     or (${W}.acceptor_user_id is not null and not exists (
-      select 1 from memberships am where am.team_id = ${W}.team_id and am.user_id = ${W}.acceptor_user_id))
+      select 1 from memberships am where am.team_id = ${W}.team_id and am.user_id = ${W}.acceptor_user_id ${capable ? sql`and ${capable}` : sql``}))
   ))`;
 }
 

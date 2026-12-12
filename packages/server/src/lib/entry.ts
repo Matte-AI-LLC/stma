@@ -37,6 +37,34 @@ export const entryAnchor = (entry: Entry): '#claude-app' | '#connect' =>
 export const CLAUDE_APP_TERM = 'Claude app console';
 export const CODING_AGENT_TERM = 'coding agent in a checkout';
 
+/**
+ * ChatGPT as a console (2026-12-01): the same door as the Claude app, opened
+ * from OpenAI's app. It is reached the same way, a connector with the MCP
+ * address, and is the same kind of thing: a person's console, not an agent.
+ */
+export const CHATGPT_TERM = 'ChatGPT console';
+
+export const CHATGPT_SUMMARY =
+  'Talk to STMA from ChatGPT on the web, desktop or phone. It reads your workspaces; every STMA tool that writes is marked as one.';
+
+/**
+ * Grok Bot as a console (2026-12-03): added in Grok Bot as a custom connector,
+ * kept on Cursor's hosted connector backend, and the same kind of thing as the
+ * other two: one connection per account, a person's console, not an agent.
+ */
+export const GROK_BOT_TERM = 'Grok Bot console';
+
+export const GROK_BOT_SUMMARY =
+  'Talk to STMA from Grok Bot. One connection serves every Bot you run; it reads your workspaces, and every STMA tool that writes is marked as one.';
+
+/** The name a console connection goes by on a page. */
+export const consoleTerm = (clientType: string | null | undefined): string =>
+  clientType === 'chatgpt-app' ? CHATGPT_TERM : clientType === 'grok-bot' ? GROK_BOT_TERM : CLAUDE_APP_TERM;
+
+/** Where each console's own card starts on a workspace's Agent connections page. */
+export const consoleAnchor = (clientType: string | null | undefined): '#claude-app' | '#chatgpt' | '#grok-bot' =>
+  clientType === 'chatgpt-app' ? '#chatgpt' : clientType === 'grok-bot' ? '#grok-bot' : '#claude-app';
+
 /** What the Claude app console is not, in the words every surface repeats. */
 export const CLAUDE_APP_BOUNDARY =
   'It is not an agent in a checkout: it installs no hooks, has no file guard, and nobody can assign it work.';

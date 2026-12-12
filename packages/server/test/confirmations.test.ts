@@ -59,3 +59,22 @@ it('reads a confirmation from a form, which is where the page script looks', () 
   expect(seen).toBeGreaterThan(10);
   expect(misplaced).toEqual([]);
 });
+
+/**
+ * The CSP has no inline script, so an `onsubmit=` or `onclick=` attribute never
+ * runs: Knowledge's "Erase content & leave tombstone" asked its question that
+ * way and erased on one click (found 2026-12-02 by the browser's own CSP report
+ * while checking the project picker). A page asks through `data-confirm`.
+ */
+it('writes no inline event handler, which the CSP would block', () => {
+  const inline: string[] = [];
+  for (const file of [...sources(path.join(root, 'packages/server/src')), ...sources(path.join(root, 'ee/src'))]) {
+    const text = readFileSync(file, 'utf8');
+    for (const match of text.matchAll(/<[a-zA-Z][^<>]*?\son(?:submit|reset|click|dblclick|change|input|load|error|focus|blur|toggle|close|key(?:down|up|press)|mouse(?:over|out|down|up|enter|leave))=["{]/g)) {
+      const line = text.slice(0, match.index).split('\n').length;
+      inline.push(`${path.relative(root, file).split(path.sep).join('/')}:${line}`);
+    }
+  }
+  expect(inline).toEqual([]);
+});
+

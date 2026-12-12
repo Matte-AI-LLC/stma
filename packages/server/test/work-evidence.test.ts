@@ -65,6 +65,7 @@ let teamId = '';
 let alphaId = '';
 let betaId = '';
 let hookToken = '';
+let hookSecret = '';
 let githubBindingId = '';
 let lead: WorkPrincipal;
 let bob: WorkPrincipal;
@@ -207,6 +208,7 @@ beforeAll(async () => {
   const [team] = await srv.db.select().from(teams).where(eq(teams.slug, 'work-evidence'));
   teamId = team!.id;
   hookToken = team!.inboundToken ?? '';
+  hookSecret = team!.githubHookSecret ?? hookToken;
   expect(hookToken, 'the workspace has an inbound hook token').toBeTruthy();
   await form(`${srv.url}/app/projects`, { team: 'work-evidence', project: 'alpha' }, leadCookie);
   await form(`${srv.url}/app/projects`, { team: 'work-evidence', project: 'beta' }, leadCookie);
@@ -1147,7 +1149,7 @@ describe('provider subject names', () => {
         'content-type': 'application/json',
         'x-github-event': 'workflow_run',
         'x-github-delivery': randomUUID(),
-        'x-hub-signature-256': `sha256=${createHmac('sha256', hookToken).update(body).digest('hex')}`,
+        'x-hub-signature-256': `sha256=${createHmac('sha256', hookSecret).update(body).digest('hex')}`,
       },
       body,
     });
@@ -1216,7 +1218,7 @@ describe('every completed run of a workflow', () => {
         'content-type': 'application/json',
         'x-github-event': 'workflow_run',
         'x-github-delivery': randomUUID(),
-        'x-hub-signature-256': `sha256=${createHmac('sha256', hookToken).update(body).digest('hex')}`,
+        'x-hub-signature-256': `sha256=${createHmac('sha256', hookSecret).update(body).digest('hex')}`,
       },
       body,
     });

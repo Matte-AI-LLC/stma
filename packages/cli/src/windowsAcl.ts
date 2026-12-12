@@ -1,4 +1,6 @@
 import { spawnSync } from 'node:child_process';
+import { win32 as path } from 'node:path';
+import { windowsSystemExecutable } from './windowsCommands.js';
 
 /**
  * Windows permissions for the directory that holds the pinned runtime.
@@ -16,6 +18,15 @@ import { spawnSync } from 'node:child_process';
  *
  * SIDs, never names: a check that compares "Administrators" breaks on a
  * localized Windows.
+ *
+ * Explicit entries are removed by account (PurgeAccessRules), never rule by
+ * rule. Codex's Windows sandbox setup writes three entries for its
+ * CodexSandboxUsers group onto the folders it guards, ~/.stma among them, and
+ * one is an inherit-only deny carrying GENERIC_READ. Removing the deny before it
+ * makes .NET split that entry in two, so the rule read beforehand no longer
+ * matches, and RemoveAccessRule then rejects its rights with
+ * ArgumentOutOfRangeException. Measured 2026-12-07: `stma connect` stopped at
+ * credential protection on every slot of the Windows agent lab.
  */
 const ALLOWED_WRITERS = [
   'S-1-5-18', // SYSTEM
@@ -54,7 +65,7 @@ function Set-Private($path) {
   $security = $info.GetAccessControl()
   $security.SetAccessRuleProtection($true, $false)
   foreach ($rule in @($security.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) {
-    $null = $security.RemoveAccessRule($rule)
+    $security.PurgeAccessRules($rule.IdentityReference)
   }
   foreach ($sid in @($me, [Security.Principal.SecurityIdentifier]'S-1-5-18', [Security.Principal.SecurityIdentifier]'S-1-5-32-544')) {
     $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, [Security.AccessControl.FileSystemRights]::FullControl, ([Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit), [Security.AccessControl.PropagationFlags]::None, [Security.AccessControl.AccessControlType]::Allow))
@@ -150,13 +161,15 @@ export function windowsPrivateDirectory(
   // cmdlet-free now, an inline -Command is not subject to execution policy, and
   // the flag is what a behavioural antivirus scores as malware (2026-09-20,
   // Kaspersky System Watcher, PDM:Trojan.Win32.Generic on `adapter disconnect`).
-  const system = process.env.SystemRoot ?? 'C:\\Windows';
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', SCRIPT], {
+  const executable = windowsSystemExecutable('powershell.exe');
+  const cwd = path.dirname(executable);
+  const result = spawnSync(executable, ['-NoProfile', '-NonInteractive', '-Command', SCRIPT], {
+    cwd,
     // The script takes no stdin and its own module path: a PowerShell 7
     // PSModulePath in the environment breaks Windows PowerShell's built-ins.
     env: {
       ...process.env,
-      PSModulePath: `${system}\\System32\\WindowsPowerShell\\v1.0\\Modules`,
+      PSModulePath: path.join(cwd, 'Modules'),
       STMA_ACL_DIRECTORY: directory,
       STMA_ACL_MODE: mode,
     },
@@ -182,4 +195,39 @@ export function windowsPrivateDirectory(
   } catch {
     return { ok: false, reason: 'permission_check_failed' };
   }
+}
+
+/** Empty native-config temp files are protected before any plaintext bearer is written. */
+export function windowsPrivateFile(file: string): void {
+  const executable = windowsSystemExecutable('powershell.exe');
+  const script = `$ErrorActionPreference = 'Stop'
+$info = [IO.FileInfo]::new($env:STMA_PRIVATE_FILE)
+if (-not $info.Exists -or (($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { throw 'Not a plain file' }
+$me = [Security.Principal.WindowsIdentity]::GetCurrent().User
+$allowed = @($me.Value, 'S-1-5-18', 'S-1-5-32-544')
+# A private file is replaceable when its parent belongs to or is writable by another account.
+# Refuse that parent; this helper never changes global home/client-directory permissions.
+$parent = $info.Directory
+if (($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) { throw 'Native config parent is a link' }
+$parentSecurity = $parent.GetAccessControl()
+if ($allowed -notcontains $parentSecurity.GetOwner([Security.Principal.SecurityIdentifier]).Value) { throw 'Foreign native config parent owner' }
+$parentAllowed = @($allowed + @('S-1-3-0', 'S-1-3-4'))
+foreach ($rule in $parentSecurity.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+  if ($rule.AccessControlType -eq 'Allow' -and (([int]$rule.FileSystemRights -band 0xd0116) -ne 0) -and $parentAllowed -notcontains $rule.IdentityReference.Value) { throw 'Native config parent is writable by another account' }
+}
+$security = $info.GetAccessControl()
+if ($allowed -notcontains $security.GetOwner([Security.Principal.SecurityIdentifier]).Value) { throw 'Foreign file owner' }
+$security.SetAccessRuleProtection($true, $false)
+foreach ($rule in @($security.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { $security.PurgeAccessRules($rule.IdentityReference) }
+foreach ($sid in @($me, [Security.Principal.SecurityIdentifier]'S-1-5-18', [Security.Principal.SecurityIdentifier]'S-1-5-32-544')) {
+  $security.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid, [Security.AccessControl.FileSystemRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow))
+}
+$info.SetAccessControl($security)
+foreach ($rule in $info.GetAccessControl().GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+  if ($rule.AccessControlType -eq 'Allow' -and $allowed -notcontains $rule.IdentityReference.Value) { throw 'File remains accessible to another account' }
+}`;
+  const result = spawnSync(executable, ['-NoProfile', '-NonInteractive', '-Command', script], {
+    cwd: path.dirname(executable), env: { ...process.env, STMA_PRIVATE_FILE: file }, windowsHide: true, timeout: 10_000, stdio: 'ignore',
+  });
+  if (result.error || result.status !== 0) throw new Error('Native credential configuration could not be made private to this Windows account.');
 }

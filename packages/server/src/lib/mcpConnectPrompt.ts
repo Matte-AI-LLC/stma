@@ -1,3 +1,4 @@
+import { quotePeerText } from './peerText';
 export type SupportedMcpClient = 'codex' | 'claude-code';
 
 export interface McpConnectPromptInput {
@@ -57,9 +58,9 @@ export function mcpConnectPrompt(input: McpConnectPromptInput): string {
   const mcpUrl = `${input.baseUrl.replace(/\/+$/, '')}/mcp`;
   const alias = mcpServerAlias(input);
   const desiredAccess = input.projectName && input.teamSlug
-    ? `Project only — ${input.projectName} in workspace ${input.teamSlug}`
+    ? `Project only — ${quotePeerText(input.projectName)} in workspace ${quotePeerText(input.teamSlug)}`
     : input.teamSlug
-      ? `Entire workspace — ${input.teamSlug}`
+      ? `Entire workspace — ${quotePeerText(input.teamSlug)}`
       : 'the exact project or workspace I choose in the STMA browser page';
 
   const rules = (names: string) => `

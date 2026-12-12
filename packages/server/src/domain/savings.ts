@@ -1,6 +1,7 @@
 import { membershipUser } from '../lib/securityHooks';
 import { and, desc, eq, gte, inArray, sql } from 'drizzle-orm';
 import type { Db } from '../db';
+import { isCanonicalUuid } from '../lib/ids';
 import {
   agentEvents,
   agentRuns,
@@ -362,17 +363,27 @@ export async function confirmSaving(
     .where(and(eq(memberships.teamId, teamId), membershipUser(userId)))
     .limit(1);
   if (!member[0]) return { error: 'You are not a member of that team.' };
+  if (!SAVING_KINDS.includes(input.kind) || !isCanonicalUuid(input.refId) ||
+    (input.runId != null && !isCanonicalUuid(input.runId))) return { error: 'That answer did not name a visible event.' };
+  const [source] = input.kind === 'preflight'
+    ? await db.select({ runId: environmentChecks.runId }).from(environmentChecks)
+      .where(and(eq(environmentChecks.id, input.refId), eq(environmentChecks.teamId, teamId), eq(environmentChecks.status, 'critical'))).limit(1)
+    : await db.select({ runId: agentRuns.id }).from(agentEvents).innerJoin(agentRuns, eq(agentEvents.runId, agentRuns.id))
+      .where(and(eq(agentEvents.id, input.refId), eq(agentRuns.teamId, teamId),
+        inArray(agentEvents.type, Object.keys(EVENT_KIND).filter((type) => EVENT_KIND[type] === input.kind)))).limit(1);
+  if (!source || (input.runId != null && input.runId !== source.runId)) return { error: 'That answer did not name a visible event.' };
+  if (input.minutesSaved != null && !Number.isFinite(input.minutesSaved)) return { error: 'Minutes must be a finite number.' };
   const minutes =
     input.minutesSaved === null || input.minutesSaved === undefined
       ? null
       : Math.max(0, Math.min(24 * 60, Math.round(input.minutesSaved)));
-  await db
+  const written = await db
     .insert(savingConfirmations)
     .values({
       teamId,
       kind: input.kind,
       refId: input.refId,
-      runId: input.runId ?? null,
+      runId: source.runId,
       confirmedBy: userId,
       helpful: input.helpful,
       changedBehaviour: input.changedBehaviour,
@@ -382,6 +393,7 @@ export async function confirmSaving(
     })
     .onConflictDoUpdate({
       target: [savingConfirmations.kind, savingConfirmations.refId],
+      setWhere: eq(savingConfirmations.teamId, teamId),
       set: {
         helpful: input.helpful,
         changedBehaviour: input.changedBehaviour,
@@ -391,6 +403,7 @@ export async function confirmSaving(
         confirmedBy: userId,
         createdAt: new Date(),
       },
-    });
+    }).returning({ id: savingConfirmations.id });
+  if (!written.length) return { error: 'That answer did not name a visible event.' };
   return { ok: true };
 }

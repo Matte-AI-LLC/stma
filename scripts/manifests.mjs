@@ -2,8 +2,9 @@ import { existsSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 /**
- * The public manifests plus the hosted composition when this is the private
- * development tree. The generated public mirror has no ee/ directory, so the
+ * The public manifests, the registry and plugin manifests that carry the same
+ * number, plus the hosted composition when this is the private development
+ * tree. The generated public mirror has no ee/ directory, so the
  * optional entry disappears there without changing its release commands.
  */
 const manifests = [
@@ -11,6 +12,13 @@ const manifests = [
   'packages/shared/package.json',
   'packages/server/package.json',
   'packages/cli/package.json',
+  // Not npm packages, but each names the hosted server's version: the MCP
+  // Registry entry and the two plugin manifests (2026-12-01). The registry
+  // refuses a version it already has, and the directories read the plugin's
+  // version to tell one release from the next, so they move with the train.
+  'server.json',
+  'plugins/stma/.claude-plugin/plugin.json',
+  'plugins/stma/plugin.json',
 ];
 if (existsSync(fileURLToPath(new URL('../ee/package.json', import.meta.url)))) {
   manifests.push('ee/package.json');

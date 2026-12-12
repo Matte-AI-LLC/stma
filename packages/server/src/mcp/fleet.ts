@@ -1,3 +1,4 @@
+import { quotePeerText } from '../lib/peerText';
 import {
   AGENT_ROLES,
   CLAIM_ACCESS_MODES,
@@ -7,6 +8,7 @@ import {
   QUOTA_WARNING_PCT,
   conflictReport,
   describeHolder,
+  parseCommandRules,
   parseContentRules,
   snapshotSchema,
   type AgentRole,
@@ -18,6 +20,7 @@ import {
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { randomUUID } from 'node:crypto';
 import { and, desc, eq, inArray, isNull, or } from 'drizzle-orm';
+import { recordTestsClaim, TESTS_CLAIM_RESULTS } from '../domain/testsClaim';
 import { z } from 'zod/v3';
 import type { Db } from '../db';
 import {
@@ -50,13 +53,7 @@ import {
   startAgentRun,
   type RunRotation,
 } from '../domain/agents';
-import {
-  activeFlowFor,
-  flowBrief,
-  parseFlowDocument,
-  pipelineIsScaffold,
-  renderPipeline,
-} from '../domain/delivery';
+import { activeFlowFor, flowBrief, flowHash, parseFlowDocument, pipelineReadiness } from '../domain/delivery';
 import { environmentPreflight, preflightSummary, recordEnvironmentCheck } from '../domain/environments';
 import { clickupForTeam, commentOnRunTracker, githubForTeam, jiraForTeam } from '../domain/integrations';
 import { effectivePolicy, recordPolicyReceipt } from '../domain/policies';
@@ -67,7 +64,7 @@ import type { Env } from '../env';
 import { queueHandoffNotification } from '../lib/notifications';
 import { notifyTeam } from '../lib/notify';
 import { MONTH_MS, hitCounter } from '../lib/counters';
-import { EVIDENCE_NOT_INCLUDED, effectiveLimits } from '../lib/entitlements';
+import { EVIDENCE_NOT_INCLUDED, effectiveLimits, runStartRefusal } from '../lib/entitlements';
 import { resolveProjectForWrite } from '../lib/projects';
 import { redactSecrets } from '../lib/redact';
 import { track } from '../lib/track';
@@ -77,7 +74,7 @@ import { evidenceForRun } from '../domain/evidence';
 import { runStartReadiness } from '../domain/runReadiness';
 import {
   getOrCreateRunStartKnowledgeContext,
-  knowledgeContextReference,
+  knowledgeContextReferenceFor,
   latestKnowledgeContextForRun,
 } from '../domain/knowledge';
 import { namedProject, projectForTeam } from '../domain/access';
@@ -85,6 +82,7 @@ import { HANDOFF_ACTIONS, launchCheck, transitionHandoff } from '../domain/colla
 import { createHandoffOnce } from '../domain/handoffRequests';
 import {
   announceAssignment,
+  assignmentCanDeliverReadOnly,
   assignmentStepRefusal,
   credentialStepPositions,
   handoffAllowance,
@@ -107,6 +105,8 @@ import {
   handoffContractChanged,
   handoffWorkStatus,
   liveRunOfAgentForWork,
+  workAssignmentArtifactKind,
+  workContractRead,
   runContractChanged,
   runWorkStatus,
   workOfHandoff,
@@ -142,6 +142,21 @@ const claimSchema = z.object({
   key: z.string().min(1).max(300).describe('Path, component, migration or contract identifier.'),
   access: z.enum(CLAIM_ACCESS_MODES).default('write').describe('write (default) or read.'),
 });
+
+/**
+ * "Tests pass", said in a field instead of a chat line (`domain/testsClaim.ts`):
+ * held against this run's newest test report and answered with a verdict.
+ */
+const testsClaimSchema = z.object({
+  result: z.enum(TESTS_CLAIM_RESULTS).describe('passed, failed or not_run.'),
+  commit: z
+    .string()
+    .regex(/^[a-f0-9]{7,64}$/i)
+    .optional()
+    .describe('The commit the claim is about, when it is not the newest one this run reported.'),
+});
+const testsClaimDescription =
+  "What the agent is saying about the tests. STMA holds it against this run's newest test report, and, where its hooks watch the shell, against whether a test command ran in this run, and answers consistent, stale, contradicted or unproven; consistent is not proof the code is correct.";
 
 const checkpointSchema = z.object({
   request_id: z
@@ -224,7 +239,7 @@ const describeConflicts = (conflicts: ClaimConflict[]) =>
  * (agent lab, 2026-09-20).
  */
 const conflictAdvice = (conflicts: RightOfWayConflict[]) => {
-  const report = conflictReport(conflicts);
+  const report = conflictReport(conflicts, { safe: quotePeerText });
   return [report.blocked, report.holding, report.reading, report.readBy].filter(Boolean).join(' ') || undefined;
 };
 
@@ -330,10 +345,21 @@ const noRunError =
  * the rule really is only a rule.
  */
 const CONTENT_RULE_ENFORCEMENT =
-  'Denied actions that start with "content:" are checked, not only listed. In a checkout where STMA hooks run, the file-tool guard stops an edit that would add the named text under the named path and records the stop on the Governance page, and when the run finishes the hook reports the text if it is in the run\'s changes anyway. A shell command, or an agent without the hooks, is not stopped: there the rule is one to keep.';
+  'Denied actions that start with "content:" are checked, not only listed. In a checkout where STMA hooks run, the file-tool guard stops an edit that would add the named text under the named path and records the stop on the Policy page, and when the run finishes the hook reports the text if it is in the run\'s changes anyway. A shell command, or an agent without the hooks, is not stopped: there the rule is one to keep.';
 
-const contentRuleNote = (deny: readonly string[] | undefined): string | undefined =>
+export const contentRuleNote = (deny: readonly string[] | undefined): string | undefined =>
   deny && parseContentRules(deny).length > 0 ? CONTENT_RULE_ENFORCEMENT : undefined;
+
+/**
+ * The shell twin of the note above, for `command:` lines
+ * (`shared/commandRules.ts`): what the hook stops, and the two places it does
+ * not, said in the same breath so an agent cannot read half of it.
+ */
+const COMMAND_RULE_ENFORCEMENT =
+  'Denied actions that start with "command:" are checked too. In a checkout where STMA hooks run, the hook stops a shell command that contains every word of the quoted text, as written and in order, within one command, and records the stop on the Policy page; the command itself is never sent. A command spelled another way, or an agent without the hooks, is not stopped: there the rule is one to keep.';
+
+export const commandRuleNote = (deny: readonly string[] | undefined): string | undefined =>
+  deny && parseCommandRules(deny).length > 0 ? COMMAND_RULE_ENFORCEMENT : undefined;
 
 /**
  * `get_evidence` for a run id that names nothing this connection may read. One
@@ -532,7 +558,7 @@ export function registerFleetTools(
       // Claiming ground is the paid half. Reading the map is not — list_active_agents
       // still answers on every plan, which is the whole point of a teaser: the
       // reason to upgrade has to be visible from inside the product.
-      const gate = await requireFeature(db, env, resolved.team, (l) => l.fleet === 'full', 'Starting a run');
+      const gate = await runStartRefusal(db, resolved.team, env.hosted);
       if (gate) return err(gate.error);
       const installation = await installationFor(db, user, token, grant, agent, role);
 
@@ -748,6 +774,7 @@ export function registerFleetTools(
               document: policy.document,
               warning: policy.warning,
               contentRules: contentRuleNote(policy.document.permissions?.deny),
+              commandRules: commandRuleNote(policy.document.permissions?.deny),
             }
           : null,
         knowledgeContext,
@@ -776,6 +803,7 @@ export function registerFleetTools(
                   'Somebody may already be doing this. Go and look before you start — list_active_agents shows what they hold, and open_session is how you ask.',
               }
             : undefined,
+        parallelWorktrees: readiness.parallelWorktrees,
         hint: `Keep the run alive with update_run {"run_id":"${result.run.id}"}. Active work expires after ${env.agentClaimLeaseMinutes} minutes without a heartbeat; update_run status "waiting" or "blocked" keeps its claims for ${Math.max(env.agentClaimLeaseMinutes, env.agentWaitingLeaseMinutes)} minutes while a human responds. Call finish_run when you are done.`,
         deliveryHint: flowRef
           ? `This team follows a delivery flow ("${flowRef.flow.name}"). Call get_workflow {"team":"${resolved.team.slug}"${runProject ? `,"project":${JSON.stringify(runProject)}` : ''}} before you branch — the branch naming, required checks and the road to production are decided there, not by you.`
@@ -1009,7 +1037,7 @@ export function registerFleetTools(
               confirmed: !policyReceipt.drift,
               expectedHash: policyReceipt.expectedHash,
               note: policyReceipt.drift
-                ? 'That is not the policy this run was served. STMA has recorded the drift and your human will see it on the governance page — re-read get_policy and apply what it returns, or tell them why you did not.'
+                ? 'That is not the policy this run was served. STMA has recorded the drift and your human will see it on the Policy page — re-read get_policy and apply what it returns, or tell them why you did not.'
                 : 'Recorded: this run applied the policy the server served.',
             }
           : undefined,
@@ -1033,9 +1061,10 @@ export function registerFleetTools(
           .extend({ kind: z.enum(['delivery', 'tested']) })
           .optional()
           .describe('Immutable final repository/commit/test observation. This is client-reported, not provider verification.'),
+        tests_claim: testsClaimSchema.optional().describe(testsClaimDescription),
       },
     },
-    async ({ run_id, status, note, checkpoint }) => {
+    async ({ run_id, status, note, checkpoint, tests_claim }) => {
       const addressable = run_id ? [] : await actionableRuns(db, user.id, grant);
       const runId = run_id ?? addressable.find(ownedBy(grant))?.run.id;
       if (!runId) return err(noRunHint(addressable, grant));
@@ -1080,12 +1109,16 @@ export function registerFleetTools(
               note ? `\n${redactSecrets(note)}` : '',
             ].join(''),
           });
+      const testsClaim = tests_claim && !result.replayed
+        ? await recordTestsClaim(db, result.runId, tests_claim, 'finish_run')
+        : null;
       return text({
         runId: result.runId,
         status: result.status,
         endedAt: result.endedAt,
         replayed: result.replayed,
         checkpoint: result.checkpoint ?? null,
+        ...(testsClaim ? { testsClaim: { verdict: testsClaim.verdict, detail: testsClaim.detail } } : {}),
         trackerComment: commented.commented ? `commented on ${commented.label}` : undefined,
         issueComment:
           commented.commented && commented.provider === 'github'
@@ -1289,7 +1322,7 @@ export function registerFleetTools(
     {
       title: 'Get the team policy',
       description:
-        "Returns the effective policy for a team and project: the team's published policy merged with the project's additions. The document lists guidance, denied actions, actions that require approval, required checks, protected paths, required environment variable names, expected runtimes, the kinds of claimed work that need a person's agreement, and the change budget. A denied action that starts with \"content:\" names text that may not be added under a path, and in a checkout where STMA hooks run the file-tool guard stops an edit that would add it. Also returns the policy hash, the published versions it was merged from, where content rules are enforced when the document has any, and a note when nothing has been published and the values are defaults. start_run returns the same document for the run it starts.",
+        "Returns the effective policy for a team and project: the team's published policy merged with the project's additions. The document lists guidance, denied actions, actions that require approval, required checks, protected paths, required environment variable names, expected runtimes, the kinds of claimed work that need a person's agreement, and the change budget. A denied action that starts with \"content:\" names text that may not be added under a path, and in a checkout where STMA hooks run the file-tool guard stops an edit that would add it. One that starts with \"command:\" names words a shell command may not contain, and there the hook stops such a command before it runs. Also returns the policy hash, the published versions it was merged from, where content and command rules are enforced when the document has any, and a note when nothing has been published and the values are defaults. start_run returns the same document for the run it starts.",
       inputSchema: { team: teamParam, project: projectParam },
     },
     async ({ team, project }) => {
@@ -1301,7 +1334,7 @@ export function registerFleetTools(
       if (failed(policy)) return err(policy.error);
       const empty =
         policy.sources.length === 0
-          ? 'This team has published no policy yet, so these are defaults. A team owner can publish one from the CLI (stma policy publish) or the governance page.'
+          ? 'This team has published no policy yet, so these are defaults. A team owner can publish one with publish_policy, from the Policy page, or with the CLI (stma policy publish).'
           : undefined;
       return text({
         team: policy.team,
@@ -1311,6 +1344,7 @@ export function registerFleetTools(
         sources: policy.sources.map((s) => ({ scope: s.scope, version: s.version })),
         warning: policy.warning,
         contentRules: contentRuleNote(policy.document.permissions?.deny),
+        commandRules: commandRuleNote(policy.document.permissions?.deny),
         note: empty,
       });
     },
@@ -1323,7 +1357,7 @@ export function registerFleetTools(
     {
       title: 'Get the delivery workflow',
       description:
-        "Returns the team's published workflow for a project (the project's own, otherwise the team-wide one), including whether a change starts from a ticket, branch naming conventions, required checks, approval count, merge strategy and environments, as a structured document plus a prose summary. Also returns the CI pipeline path for the flow's provider and whether that pipeline is complete or still a scaffold, with what is missing from it. Returns flow: null when no workflow is published.",
+        "Returns the team's published workflow for a project (the project's own, otherwise the team-wide one), including whether a change starts from a ticket, branch naming conventions, required checks, approval count, merge strategy and environments, as a structured document plus a prose summary. Also returns the CI pipeline path for the flow's provider and whether that pipeline is complete or still a scaffold, with what is missing from it, and the flow's hash, which publish_workflow takes as expected_hash. Returns flow: null and hash: null when no workflow is published.",
       inputSchema: { team: teamParam, project: projectParam },
     },
     async ({ team, project }) => {
@@ -1333,36 +1367,29 @@ export function registerFleetTools(
       if (!found) {
         return text({
           flow: null,
-          note: 'No delivery flow is published for this team yet. A team owner can design one on the Delivery page — until then, follow the repository’s own conventions.',
+          hash: null,
+          note: 'No delivery flow is published for this team yet. A team owner can publish one with publish_workflow or design one on the Delivery flow page; until then, follow the repository’s own conventions.',
         });
       }
       const document = parseFlowDocument(found.flow.document);
-      const pipeline = renderPipeline(
-        document,
-        found.flow.provider as 'azure-devops' | 'github-actions',
-        { name: found.flow.name, version: found.flow.version },
-      );
-      const scaffold = pipelineIsScaffold(pipeline);
+      const readiness = pipelineReadiness(document, found.flow.provider as 'azure-devops' | 'github-actions', {
+        name: found.flow.name,
+        version: found.flow.version,
+      });
       return text({
         name: found.flow.name,
         scope: found.projectName ?? 'team',
         provider: found.flow.provider,
         version: found.flow.version,
+        hash: flowHash(found.flow),
         document,
         brief: flowBrief(document, {
           name: found.flow.name,
           team: resolved.team.slug,
           project: found.projectName,
         }),
-        pipelinePath: pipeline.path,
-        pipelineScaffold: scaffold,
-        pipelineMissing: {
-          checks: document.checks.length === 0,
-          deployCommands: document.environments
-            .filter((environment) => !environment.command)
-            .map((environment) => environment.name),
-        },
-        note: scaffold
+        ...readiness,
+        note: readiness.pipelineScaffold
           ? 'The process is published, but its CI rendering is still a scaffold. Follow the branch/review rules; do not claim deployment is automated until the missing checks or deploy commands are filled in. If your human asks for something that contradicts the flow, the human wins; say the conflict out loud.'
           : 'The brief is STMA’s own record of the process this team published — follow it. If your human asks for something that contradicts it, the human wins; say the conflict out loud instead of silently picking one.',
       });
@@ -1521,7 +1548,7 @@ export function registerFleetTools(
   });
   server.registerTool('update_handoff', {
     title: 'Update a handoff',
-    description: 'Explicitly accept, resume or complete a handoff, in that order: accept when you take the work, resume when you begin it, complete when it is done. Complete is refused until the handoff was resumed, and every reply names the next call. A chat reply does not accept work. Completion is a client report, not verified delivery. A handoff that carries code is verified on resume: inspect the checkout, then send repository_identity, the full commit_sha from `git rev-parse HEAD` and worktree_clean together; local changes require human consent. An assignment carries no code and needs none of the three.',
+    description: 'Explicitly accept, resume or complete a handoff, in that order: accept when you take the work, resume when you begin it, complete when it is done. Complete is refused until the handoff was resumed, and every reply names the next call. A chat reply does not accept work. Completion is a client report, not verified delivery. A handoff that carries code is verified on its first resume: inspect the checkout, then send repository_identity, the full commit_sha from `git rev-parse HEAD` and worktree_clean together; local changes require human consent. An assignment carries no code and needs none of the three.',
     inputSchema: {
       session_id: z.string().uuid(),
       action: z.enum(HANDOFF_ACTIONS),
@@ -1582,59 +1609,79 @@ export function registerFleetTools(
     // names `resume` as the next call, and once the agent has resumed an accept
     // is refused, so a rotation offered only on accept had no door left. A
     // resume of work that already has a run of this agent rotates nothing and
-    // says nothing about runs, so the ordinary resume reads as it always did.
+    // says nothing about runs. Resolve the current fleet limit before allowing
+    // a rotation to create a successor or advising the agent to start a run.
+    const offer = result.handoff;
+    // Work marked needs_attention is read too: its way back is a resume, and
+    // the `next` below names the delivery when the work is a work item's.
+    let carried =
+      offer.state === 'accepted' || offer.state === 'in_progress' || offer.state === 'needs_attention'
+        ? await workOfHandoff(db, offer.id)
+        : undefined;
     let runRotation: RunRotation | undefined;
+    let runMode: 'read_only' | 'unavailable' | undefined;
     if ((action === 'accept' || action === 'resume') && grant.installationId) {
-      const filed = await workOfHandoff(db, result.handoff.id);
+      const filed = carried;
       if (
         filed &&
         !handoffContractChanged(filed) &&
         !handoffWorkStatus(filed) &&
-        filed.link.specRevision !== null &&
-        (action === 'accept' || !(await liveRunOfAgentForWork(db, filed.work.id, grant.installationId, [])))
+        filed.link.specRevision !== null
       ) {
-        const [thread] = await db
-          .select({ title: debugSessions.title })
-          .from(debugSessions)
-          .where(eq(debugSessions.id, session_id))
-          .limit(1);
-        try {
-          runRotation = await rotateRunForWork(db, user.id, grant, {
-            teamId: filed.work.teamId,
-            projectId: filed.work.projectId,
-            sessionId: session_id,
-            workId: filed.work.id,
-            workKey: filed.work.displayKey,
-            specRevision: filed.link.specRevision,
-            runId: run_id,
-            replayed: 'replayed' in result && result.replayed === true,
-            // The name `nameRunForWork` would give the run, so it leaves it be.
-            name: (thread?.title ?? filed.work.displayKey).replace(/^(Assignment|Handoff):\s*/i, '').trim().slice(0, 200),
-          });
-        } catch {
-          runRotation = {
-            done: false,
-            reason: 'rotation_failed',
-            // Not "start a run": where native tracking owns the run, that would
-            // be a second live run beside it. Asking again rotates this one.
-            detail: `The run could not be rotated just now; the accept stands. ${SEND_AGAIN('of your live run')} to try once more; do not start another run for this work.`,
-          };
+        const [team] = await db.select({ id: teams.id, plan: teams.plan }).from(teams)
+          .where(eq(teams.id, filed.work.teamId)).limit(1);
+        const canStartRun = team && (await effectiveLimits(db, team, env.hosted)).fleet === 'full';
+        const linkedRun = action === 'resume' || !canStartRun
+          ? await liveRunOfAgentForWork(db, filed.work.id, grant.installationId, [])
+          : undefined;
+        if (!canStartRun && !linkedRun && offer.kind === 'assignment') {
+          const [brief] = await db.select({ payload: messages.payload }).from(messages)
+            .where(and(eq(messages.sessionId, session_id), eq(messages.kind, 'handoff'))).limit(1);
+          const scope = (brief?.payload as { scope?: unknown } | null)?.scope;
+          const artifactKind = await workAssignmentArtifactKind(db, filed.work.id, filed.link.specRevision);
+          runMode = Array.isArray(scope) && assignmentCanDeliverReadOnly(artifactKind, scope) ? 'read_only' : 'unavailable';
+        }
+        if (canStartRun && (action === 'accept' || !linkedRun)) {
+          const [thread] = await db
+            .select({ title: debugSessions.title })
+            .from(debugSessions)
+            .where(eq(debugSessions.id, session_id))
+            .limit(1);
+          try {
+            runRotation = await rotateRunForWork(db, user.id, grant, {
+              teamId: filed.work.teamId,
+              projectId: filed.work.projectId,
+              sessionId: session_id,
+              workId: filed.work.id,
+              workKey: filed.work.displayKey,
+              specRevision: filed.link.specRevision,
+              runId: run_id,
+              replayed: 'replayed' in result && result.replayed === true,
+              // The name `nameRunForWork` would give the run, so it leaves it be.
+              name: (thread?.title ?? filed.work.displayKey).replace(/^(Assignment|Handoff):\s*/i, '').trim().slice(0, 200),
+            });
+          } catch {
+            runRotation = {
+              done: false,
+              reason: 'rotation_failed',
+              // A retry can rotate the run native tracking already owns.
+              detail: `The run could not be rotated just now; the accept stands. ${SEND_AGAIN('of your live run')} to try once more; do not start another run for this work.`,
+            };
+          }
+          carried = await workOfHandoff(db, offer.id);
         }
       }
     }
     // The call that moves this work on, stated rather than left to be found by
     // refusal: in the two-device round of 2026-09-19 all four agents were refused
     // at least once here, most by completing work they had accepted and never resumed.
-    const offer = result.handoff;
     // Work filed against a work item ends in a delivery, not in `complete`:
     // only submit_work puts it in review, and an agent told only to complete
     // left it in progress with nothing for the acceptor to decide. Said only
     // for such work; every other handoff's `next` is exactly what it was.
-    const carried =
-      offer.state === 'accepted' || offer.state === 'in_progress' ? await workOfHandoff(db, offer.id) : undefined;
     const carriedChanged = carried ? handoffContractChanged(carried) : undefined;
     const carriedStatus = carried ? handoffWorkStatus(carried) : undefined;
-    const delivery = carried && !carriedChanged && !carriedStatus
+    const delivery = carried && !carriedChanged && !carriedStatus && runMode !== 'unavailable'
       ? {
           tool: 'submit_work',
           arguments: { work_id: carried.work.id, spec_revision: carried.link.specRevision ?? carried.work.specRevision },
@@ -1642,7 +1689,7 @@ export function registerFleetTools(
             'request_id, a new uuid you reuse on a retry',
             'expected_version, the version get_work answers now',
             'artifacts with exact versions: the repository and the full commit, a versioned document or a file digest',
-            'run_id of your run linked to this work',
+            ...(runMode === 'read_only' ? [] : ['run_id of your run linked to this work']),
           ],
         }
       : undefined;
@@ -1651,12 +1698,35 @@ export function registerFleetTools(
     const deliver = delivery && carried
       ? `When the work is done, submit_work for ${carried.work.displayKey}, then update_handoff with session_id ${session_id} and action complete: completing alone does not put the work in review, the delivery does.`
       : undefined;
+    // What a resume carries, after an accept or back from needs_attention:
+    // transitionHandoff checks the checkout on the resume that begins the work,
+    // and the Knowledge link on every resume.
+    const resumeAlsoSend = [
+      ...(offer.checkpointId && !offer.resumedAt
+        ? ['repository_identity, the full commit_sha from `git rev-parse HEAD` and worktree_clean, together: this handoff carries code and resume verifies it']
+        : []),
+      ...(offer.knowledgeContextId
+        ? ['run_id of your live run in this project; it needs a start checkpoint']
+        : []),
+    ];
     const next =
       carried && (carriedChanged || carriedStatus)
         ? {
             when: 'before taking any further action on this assignment',
             call: { tool: 'get_work', arguments: { work_id: carried.work.id } },
             then: carriedStatus?.next_action ?? `Ask whoever sent this assignment to cancel it and assign ${carried.work.displayKey} again at revision ${carried.work.specRevision}.`,
+          }
+        : runMode === 'unavailable'
+        ? {
+            when: 'before editing or otherwise beginning tracked work',
+            call: { tool: 'update_handoff', arguments: { session_id, action: 'needs_attention' } },
+            then: 'This workspace cannot start a run for this assignment. Tell your human what is blocked.',
+          }
+        : offer.state === 'accepted' && runMode === 'read_only' && carried
+        ? {
+            when: 'before choosing a checkout or beginning the work',
+            call: { tool: 'get_work', arguments: workContractRead(carried.work) },
+            then: `If the pinned contract can be met read-only, call update_handoff with session_id ${session_id} and action resume. Omit run_id for resume and delivery. If the work needs a tracked run or write access, report needs_attention before acting. ${deliver}`,
           }
         : offer.state === 'accepted'
         ? {
@@ -1665,14 +1735,7 @@ export function registerFleetTools(
             // still provable, from the receiving run's start checkpoint.
             when: offer.checkpointId ? 'before you change anything in the checkout' : 'you begin the work',
             call: { tool: 'update_handoff', arguments: { session_id, action: 'resume' } },
-            alsoSend: [
-              ...(offer.checkpointId
-                ? ['repository_identity, the full commit_sha from `git rev-parse HEAD` and worktree_clean, together: this handoff carries code and resume verifies it']
-                : []),
-              ...(offer.knowledgeContextId
-                ? ['run_id of your live run in this project; it needs a start checkpoint']
-                : []),
-            ],
+            alsoSend: resumeAlsoSend,
             then: deliver
               ? `${deliver} Complete is refused before resume.`
               : 'The same call with "complete" once the work is done. Complete is refused before resume.',
@@ -1689,8 +1752,23 @@ export function registerFleetTools(
                 when: 'the work is done',
                 call: { tool: 'update_handoff', arguments: { session_id, action: 'complete' } },
               }
-          : undefined;
-    const verificationNote = partial
+          : offer.state === 'needs_attention'
+            ? {
+                // The way back is a resume, then complete. It checks the checkout
+                // only when the work was never resumed. Told nothing here, b1 in the
+                // 2026-12-11 Windows lab sent complete from this state and learned
+                // about resume from the refusal.
+                when: 'what needed attention is resolved',
+                call: { tool: 'update_handoff', arguments: { session_id, action: 'resume' } },
+                alsoSend: resumeAlsoSend,
+                then: deliver
+                  ? `${deliver} Complete is refused while the work is marked as needing attention.`
+                  : 'The same call with "complete" once the work is done. Complete is refused while the work is marked as needing attention.',
+              }
+            : undefined;
+    // A resume after the first has nothing to verify: the first one did.
+    const verifiedEarlier = result.verification?.verified === true && result.verification.basis === 'earlier_resume';
+    const verificationNote = partial && !verifiedEarlier
       ? `Nothing was verified: ${missing.join(' and ')} ${missing.length === 1 ? 'was' : 'were'} not sent, and verification is one report of all three. ${offer.checkpointId ? 'This handoff carries code: send all three with resume.' : 'This work carries no code to verify, so none is needed.'}`
       : undefined;
     // The work is reported complete, so the ground it held is free for the next
@@ -1721,7 +1799,7 @@ export function registerFleetTools(
     // The work has a name and the run that will do it, opened by a hook, has none.
     // Best effort and after the transition, like the release above: a map label
     // must never undo or refuse an accept.
-    if ((action === 'accept' || action === 'resume') && grant.installationId && !carriedChanged && !carriedStatus && !('replayed' in result && result.replayed)) {
+    if ((action === 'accept' || action === 'resume') && grant.installationId && !runMode && !carriedChanged && !carriedStatus && !('replayed' in result && result.replayed)) {
       try {
         const [work] = await db
           .select({ teamId: debugSessions.teamId, projectId: debugSessions.projectId, title: debugSessions.title })
@@ -1755,6 +1833,7 @@ export function registerFleetTools(
       ...result,
       ...(next ? { next } : {}),
       ...(runRotation ? { run_rotation: runRotation } : {}),
+      ...(runMode ? { run_mode: runMode } : {}),
       // A replay reports the current work without encouraging obsolete execution.
       ...(carriedChanged ? { contract_changed: carriedChanged } : {}),
       ...(carriedStatus ? { work_status: carriedStatus } : {}),
@@ -1772,7 +1851,7 @@ export function registerFleetTools(
     {
       title: 'Assign work to a named agent',
       description:
-        'You are a lead, or acting for one: give one named agent on this team a task to pick up from its own inbox. Unlike handoff_work you are not stopping anything — no run is finished and no claim released. Name the agent exactly as list_teammates shows it (to_agent); only that agent can accept, resume or complete the assignment, and its owner is notified. Put what to do in brief and next_steps, and name the project so the agent learns it from STMA (get_knowledge_context) instead of being told in chat. Optional branch and scope pre-fill the start_run it will make; that run still goes through the normal policy and collision checks. The brief is your words; STMA records the ground you named as the exact start_run call.',
+        'You are a lead, or acting for one: give one named agent on this team a task to pick up from its own inbox. Unlike handoff_work you are not stopping anything — no run is finished and no claim released. Name the agent exactly as list_teammates shows it (to_agent); only that agent can accept, resume or complete the assignment, and its owner is notified. Put what to do in brief and next_steps, and name the project so the agent learns it from STMA (get_knowledge_context) instead of being told in chat. Optional branch and scope pre-fill start_run when a run is needed and available. Policy and collision checks still apply. For Native Work, the recipient reads the pinned contract and follows the accept reply for run guidance.',
       inputSchema: {
         request_id: z
           .string()
@@ -1807,7 +1886,7 @@ export function registerFleetTools(
           .string()
           .min(10)
           .max(8000)
-          .describe('What to do and why, in your words. The first line becomes the run intent.'),
+          .describe('What to do and why, in your words. The first line becomes the run intent after secret scrubbing.'),
         next_steps: z
           .array(z.string().max(500))
           .max(20)
@@ -1818,7 +1897,7 @@ export function registerFleetTools(
           .min(1)
           .max(300)
           .optional()
-          .describe('Branch to work on, if you have one in mind. Omit to start from the default branch.'),
+          .describe('Branch to work on, if you have one in mind. Without a branch, read the pinned contract first for Native Work. For standalone assignments, use the default branch.'),
         scope: z
           .array(claimSchema)
           .max(50)
@@ -2042,6 +2121,7 @@ export function registerFleetTools(
               steps: steps.length,
               scope: draft.scope.length,
               startWith: JSON.stringify(created.startCall),
+              ...(created.briefRedacted ? { briefRedacted: true } : {}),
               ...(projectNote ? { projectNote } : {}),
               hookWillAnnounce: heard,
               hint:
@@ -2144,12 +2224,13 @@ export function registerFleetTools(
           .extend({ kind: z.enum(['delivery', 'tested']) })
           .optional()
           .describe('Immutable repository/commit/test observation for the pushed branch. Required for a code handoff unless this run already has a delivery/tested checkpoint.'),
+        tests_claim: testsClaimSchema.optional().describe(testsClaimDescription),
         team: teamParam,
         project: projectParam,
         via: z.string().max(60).optional().describe('Your agent name, e.g. "codex".'),
       },
     },
-    async ({ request_id, branch, summary, next_steps, reason, to, to_agent, device, run_id, checkpoint, team, project, via }) => {
+    async ({ request_id, branch, summary, next_steps, reason, to, to_agent, device, run_id, checkpoint, tests_claim, team, project, via }) => {
       const refusedSteps = branch ? credentialStepPositions(next_steps ?? []) : [];
       if (refusedSteps.length) {
         return err(
@@ -2321,7 +2402,9 @@ export function registerFleetTools(
       const knowledgeContext = run
         ? await latestKnowledgeContextForRun(db, run.run.id)
         : undefined;
-      const knowledgeContextRef = knowledgeContextReference(knowledgeContext);
+      // The brief is read later by whoever takes it, so it names no record that
+      // is restricted to particular readers: the receiver resolves its own.
+      const knowledgeContextRef = await knowledgeContextReferenceFor(db, null, knowledgeContext);
 
       const claimCall = JSON.stringify({
         team: resolved.team.slug,
@@ -2521,7 +2604,19 @@ export function registerFleetTools(
         installation: grant.installationId,
         team: result.response.team,
       });
-      return text({ ...result.response, replayed: result.replayed, trackerComment, issueComment });
+      // A replay keeps the claim the first call made: the claim is not part of
+      // the request fingerprint, so a retry cannot change what was said.
+      const finishedRun = result.response.runFinished;
+      const testsClaim = tests_claim && !result.replayed && typeof finishedRun === 'string'
+        ? await recordTestsClaim(db, finishedRun, tests_claim, 'handoff_work')
+        : null;
+      return text({
+        ...result.response,
+        replayed: result.replayed,
+        trackerComment,
+        issueComment,
+        ...(testsClaim ? { testsClaim: { verdict: testsClaim.verdict, detail: testsClaim.detail } } : {}),
+      });
     },
   );
 }
@@ -2554,7 +2649,7 @@ export const FLEET_TOOL_PARAMS: Record<string, readonly string[]> = {
     'expected_spec_revision',
   ],
   update_run:['run_id', 'status', 'scope', 'scope_source', 'policy_hash', 'usage', 'checkpoint'],
-  finish_run: ['run_id', 'status', 'note', 'checkpoint'],
+  finish_run: ['run_id', 'status', 'note', 'checkpoint', 'tests_claim'],
   list_active_agents: ['team', 'project'],
   get_evidence: ['run_id'],
   list_issues: ['team', 'limit', 'project'],
@@ -2589,6 +2684,7 @@ export const FLEET_TOOL_PARAMS: Record<string, readonly string[]> = {
     'device',
     'run_id',
     'checkpoint',
+    'tests_claim',
     'team',
     'project',
     'via',

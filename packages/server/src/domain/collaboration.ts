@@ -17,7 +17,7 @@ import {
 } from '../db/schema';
 import { grantAllowsProject, type AgentGrant } from '../lib/grants';
 import { verifyCheckpointResume } from './checkpoints';
-import { getKnowledgeContext, knowledgeContextReference, retainedContextReplayError } from './knowledge';
+import { getKnowledgeContext, knowledgeContextReference, knowledgeContextReferenceFor, retainedContextReplayError } from './knowledge';
 import { handoffWorkRefusal, workOfHandoff } from './workLinks';
 import { fingerprintJson } from '../lib/canonical';
 import { canonicalRepositoryIdentity } from '../lib/projects';
@@ -220,6 +220,9 @@ const contextVersionsChanged = (
  * A refusal an agent can act on: the state the work is in and the call that
  * moves it. "Cannot complete a accepted handoff." was all it said, and agents
  * found `resume` by elimination — 21 times across the agent lab's runs.
+ * Work marked `needs_attention` goes back through `resume` as well: told the
+ * holder had let go, an agent in the 2026-12-07 Windows lab sent `complete`
+ * from there and got only the first sentence.
  */
 function lifecycleRefusal(action: string, state: string): string {
   const named = state.replace('_', ' ');
@@ -232,6 +235,10 @@ function lifecycleRefusal(action: string, state: string): string {
     return `${base} It is accepted but not resumed: send action "resume" first, which records that the work began, then "complete".`;
   if (action === 'complete' && state === 'offered')
     return `${base} Three calls, in order: "accept", "resume" when you begin, "complete" when the work is done.`;
+  if (action === 'complete' && state === 'needs_attention')
+    return `${base} It was marked as needing attention: once that is resolved, send action "resume" to continue, then "complete".`;
+  if (action === 'accept' && state === 'needs_attention')
+    return `${base} This agent already accepted it and marked it as needing attention: send "resume" when the work continues, then "complete".`;
   if (action === 'resume' && state === 'offered') return `${base} Send action "accept" first, then "resume".`;
   if (action === 'accept' && state === 'in_progress')
     return `${base} This agent already accepted and resumed it: continue the work, then send "complete".`;
@@ -359,13 +366,42 @@ export async function transitionHandoff(
       needs_attention: 'needs_attention',
     }[action];
     let verification:
-      | { verified: true; checkpointId: string; repositoryIdentity: string; commitSha: string; basis: 'observed_checkout' | 'receiving_run_start' }
+      | {
+          verified: true;
+          checkpointId: string;
+          repositoryIdentity: string;
+          commitSha: string;
+          basis: 'observed_checkout' | 'receiving_run_start' | 'earlier_resume';
+        }
       | { verified: false; reason: string }
       | undefined;
     // The receiving run's own record of where it began, when that is what verified the resume.
     let verifiedByStart = false;
     if (action === 'resume') {
-      if (offer.checkpointId) {
+      if (offer.checkpointId && offer.resumedAt) {
+        // The checkpoint is verified once, by the resume that begins the work. A
+        // later resume (the way back from needs_attention, or a repeat) continues
+        // that work, and the receiver's commits since then are the work itself.
+        // Compared with the handed-over commit again, a receiver that had resumed,
+        // committed, marked the work as needing attention and then opened a new
+        // client session (whose run began on its own commit) was refused on every
+        // resume, and complete is refused from needs_attention: only the sender
+        // could free the handoff, by cancelling it (found 2026-12-11). The first
+        // resume's proof stands, and resumedAt keeps its time below.
+        const [checkpoint] = await tx
+          .select()
+          .from(runCheckpoints)
+          .where(eq(runCheckpoints.id, offer.checkpointId))
+          .limit(1);
+        if (!checkpoint) return { error: 'The handoff checkpoint is no longer available.' };
+        verification = {
+          verified: true,
+          checkpointId: checkpoint.id,
+          repositoryIdentity: checkpoint.repositoryIdentity,
+          commitSha: checkpoint.commitSha,
+          basis: 'earlier_resume',
+        };
+      } else if (offer.checkpointId) {
         if (!observed) {
           return {
             error:
@@ -578,7 +614,7 @@ export async function transitionHandoff(
         verification,
         ...(filed ? { replayed: true as const } : {}),
         knowledgeUpdate: {
-          previous: knowledgeContextReference(previous),
+          previous: await knowledgeContextReferenceFor(tx as unknown as Db, userId, previous),
           current,
           changed: contextVersionsChanged(previous, current),
         },
@@ -651,7 +687,7 @@ export async function transitionHandoff(
       if ('error' in current) return { error: current.error };
       resumedKnowledgeContextId = current.contextId;
       knowledgeUpdate = {
-        previous: knowledgeContextReference(previous),
+        previous: await knowledgeContextReferenceFor(tx as unknown as Db, userId, previous),
         current: current as Record<string, unknown>,
         changed: contextVersionsChanged(previous, current as Record<string, unknown>),
       };
@@ -665,8 +701,9 @@ export async function transitionHandoff(
         ...(action === 'accept'
           ? { acceptedBy: userId, installationId: grant!.installationId, acceptedAt: now }
           : {}),
+        // When the work began: a resume back from needs_attention is not a new start.
         ...(action === 'resume'
-          ? { resumedAt: now, resumedKnowledgeContextId: resumedKnowledgeContextId ?? null }
+          ? { resumedAt: offer.resumedAt ?? now, resumedKnowledgeContextId: resumedKnowledgeContextId ?? null }
           : {}),
         ...(action === 'complete' ? { completedAt: now } : {}),
       })

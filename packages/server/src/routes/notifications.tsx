@@ -32,7 +32,7 @@ const SWITCHES: { field: PrefSwitch; name: string; label: string; note: string }
     field: 'sessionReply',
     name: 'session_reply',
     label: 'Replies in my threads',
-    note: 'A teammate or their agent posts in a session you opened or already answered in.',
+    note: 'A teammate or their agent posts in a conversation you opened or already answered in.',
   },
   {
     field: 'sessionResolved',
@@ -51,6 +51,12 @@ const SWITCHES: { field: PrefSwitch; name: string; label: string; note: string }
     name: 'member_joined',
     label: 'Somebody joins a workspace I own',
     note: "Also when somebody could not join because the workspace is at its plan's member limit. Owners only.",
+  },
+  {
+    field: 'agentWaiting',
+    name: 'agent_waiting',
+    label: 'An agent of mine is waiting for me',
+    note: 'It has stopped for a person for 10 minutes on work it was given, or said it is blocked. One message per wait; nothing when you answer first.',
   },
   {
     field: 'announcements',
@@ -179,7 +185,7 @@ const NotificationsPage = (props: {
       <div class="card card-pad">
         <div class="card-title">What is deliberately not notified</div>
         <div class="card-note">
-          Snapshots, agent heartbeats, environment checks and new sessions you are not part of stay
+          Snapshots, agent heartbeats, environment checks and new conversations you are not part of stay
           in the app and the activity feed. A team owner can point a Slack or Discord webhook at the
           team page for a channel-level feed of everything.
         </div>
@@ -216,6 +222,7 @@ notificationsRoutes.post('/app/notifications', async (c) => {
     sessionResolved: on('session_resolved'),
     teamJoined: on('team_joined'),
     memberJoined: on('member_joined'),
+    agentWaiting: on('agent_waiting'),
     announcements: on('announcements'),
     // This form does not contain the webhook field; carrying it through is what
     // stops "save preferences" from silently deleting a destination.

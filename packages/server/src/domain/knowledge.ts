@@ -51,6 +51,7 @@ import {
   projects,
   runCheckpoints,
   teams,
+  tokens,
   users,
   workClaims,
 } from '../db/schema';
@@ -63,7 +64,8 @@ import {
 } from '../lib/knowledgeImport';
 import { projectForTeam, teamForUser } from './access';
 import { adapterListensFor } from './companions';
-import { criticalAudit, membershipUser } from '../lib/securityHooks';
+import { authorizeSecurity, criticalAudit, membershipUser } from '../lib/securityHooks';
+import { hiddenItemIds, knowledgeReadableBy, manifestForReader } from './knowledgeAccess';
 import { canonicalRepositoryIdentity } from '../lib/projects';
 
 export const KNOWLEDGE_RESOLVER_VERSION = 'lexical-v1';
@@ -74,6 +76,8 @@ type KnowledgeScope = {
   team: typeof teams.$inferSelect;
   role: string;
   project: typeof projects.$inferSelect | null;
+  /** The person reading: a restricted record is read only by its readers (`knowledgeReadableBy`). */
+  userId: string;
 };
 
 type CurrentRow = {
@@ -119,7 +123,45 @@ export function hostedKnowledgeCapacityLimits(
     : null;
 }
 
-export type KnowledgeAccess = Pick<AgentGrant, 'scope' | 'teamId' | 'projectId' | 'tokenId' | 'installationId'>;
+export type KnowledgeAccess = Pick<AgentGrant, 'scope' | 'teamId' | 'projectId' | 'tokenId' | 'installationId'> &
+  Partial<Pick<AgentGrant, 'accessMode' | 'execution'>>;
+
+/** Recheck the bearer on the transaction, after the workspace membership fence. */
+export async function currentKnowledgeCredential(db: Db, userId: string, grant: KnowledgeAccess) {
+  // Plain current reads deliberately take no credential row locks. OAuth refresh
+  // locks the account before its token; taking a token lock here, then inserting
+  // an author/publisher FK, would reverse that order and can deadlock. Membership
+  // changes remain serialized by the caller's workspace lock.
+  if (grant.installationId) {
+    const [installation] = await db.select().from(agentInstallations).where(and(
+      eq(agentInstallations.id, grant.installationId),
+      eq(agentInstallations.userId, userId),
+      eq(agentInstallations.tokenId, grant.tokenId),
+      isNull(agentInstallations.revokedAt),
+    ));
+    if (!installation) return false;
+  }
+  const [token] = await db.select().from(tokens).where(and(
+    eq(tokens.id, grant.tokenId), eq(tokens.userId, userId), isNull(tokens.revokedAt),
+    or(isNull(tokens.expiresAt), gt(tokens.expiresAt, sql`clock_timestamp()`)),
+  ));
+  return Boolean(token && token.scope === grant.scope && token.teamId === grant.teamId &&
+    token.projectId === grant.projectId &&
+    (!token.setupExpiresAt || token.activatedAt) && token.accessMode === 'standard');
+}
+
+function reviewedKnowledgeFields(version: typeof knowledgeVersions.$inferSelect) {
+  return {
+    kind: version.kind, title: version.title, body: version.body, hash: version.bodyHash,
+    authorId: version.authorId, audienceType: version.audienceType,
+    sourceType: version.sourceType, sourceUri: version.sourceUri,
+    sourceRepository: version.sourceRepository, sourceCommit: version.sourceCommit,
+    sourcePath: version.sourcePath,
+    validUntil: version.validUntil?.toISOString() ?? null,
+    reviewAfter: version.reviewAfter?.toISOString() ?? null,
+    conflictsWithVersionId: version.conflictsWithVersionId, conflictReason: version.conflictReason,
+  };
+}
 
 function firstIssue(error: { issues: Array<{ path: PropertyKey[]; message: string }> }): string {
   const issue = error.issues[0];
@@ -151,7 +193,7 @@ async function resolveKnowledgeScope(
       return { error: 'This project credential cannot access that Knowledge Hub scope.' };
     }
   }
-  return { ...access, project };
+  return { ...access, project, userId };
 }
 
 async function resolveAudienceProjects(
@@ -198,18 +240,48 @@ function audienceCondition(
     : eq(knowledgeVersions.audienceType, 'workspace_members');
 }
 
-function currentFor(teamId: string, projectId: string | null, projectCredential: boolean): SQL[] {
+function currentFor(teamId: string, projectId: string | null, projectCredential: boolean, readerId: string | null): SQL[] {
   return [
     eq(knowledgeItems.teamId, teamId),
     eq(knowledgeItems.state, 'active'),
     eq(knowledgeVersions.status, 'published'),
     or(isNull(knowledgeVersions.validUntil), gt(knowledgeVersions.validUntil, new Date()))!,
     audienceCondition(teamId, projectId, projectCredential),
+    // Restriction is a second gate on top of the audience, in SQL, so it holds
+    // before any count, page or snippet is taken.
+    knowledgeReadableBy(readerId),
   ];
 }
 
 function currentConditions(scope: KnowledgeScope, grant?: KnowledgeAccess): SQL[] {
-  return currentFor(scope.team.id, scope.project?.id ?? null, grant?.scope === 'project');
+  return currentFor(scope.team.id, scope.project?.id ?? null, grant?.scope === 'project', scope.userId);
+}
+
+/**
+ * A record may name the version it conflicts with. When that version belongs to
+ * a record restricted from this reader, the reference is dropped: a version id
+ * is part of what a restricted record must not disclose.
+ */
+async function maskUnreadableConflicts<T extends { version: typeof knowledgeVersions.$inferSelect }>(
+  db: Db,
+  readerId: string,
+  rows: T[],
+): Promise<T[]> {
+  const ids = [...new Set(rows.map((row) => row.version.conflictsWithVersionId).filter((id): id is string => Boolean(id)))];
+  if (ids.length === 0) return rows;
+  const readable = await db
+    .select({ id: knowledgeVersions.id })
+    .from(knowledgeVersions)
+    .innerJoin(knowledgeItems, eq(knowledgeItems.id, knowledgeVersions.itemId))
+    .where(and(inArray(knowledgeVersions.id, ids), knowledgeReadableBy(readerId)));
+  const open = new Set(readable.map((row) => row.id));
+  for (const row of rows) {
+    const target = row.version.conflictsWithVersionId;
+    if (target && !open.has(target)) {
+      row.version = { ...row.version, conflictsWithVersionId: null, conflictReason: null, conflictDetectedAt: null, conflictResolvedAt: null };
+    }
+  }
+  return rows;
 }
 
 /**
@@ -219,12 +291,12 @@ function currentConditions(scope: KnowledgeScope, grant?: KnowledgeAccess): SQL[
  * search uses (`currentFor`), so the card cannot count a record an agent there
  * would not be served.
  */
-export async function knowledgeReachingProject(db: Db, teamId: string, projectId: string) {
+export async function knowledgeReachingProject(db: Db, teamId: string, projectId: string, readerId: string) {
   const rows = await db
     .select({ type: knowledgeVersions.audienceType, n: count() })
     .from(knowledgeItems)
     .innerJoin(knowledgeVersions, eq(knowledgeItems.currentVersionId, knowledgeVersions.id))
-    .where(and(...currentFor(teamId, projectId, false)))
+    .where(and(...currentFor(teamId, projectId, false, readerId)))
     .groupBy(knowledgeVersions.audienceType);
   const of = (type: string) => Number(rows.find((row) => row.type === type)?.n ?? 0);
   return { workspace: of('workspace_members'), project: of('selected_projects') };
@@ -305,7 +377,7 @@ async function scopedCurrentRows(
   if (pathMatch) ordering.push(sql`case when ${pathMatch} then 0 else 1 end`);
   if (options.query) ordering.push(lexicalRank(options.query));
   ordering.push(desc(knowledgeVersions.publishedAt), asc(knowledgeItems.stableKey));
-  return db
+  const rows = await db
     .select({ item: knowledgeItems, version: knowledgeVersions, owner: users.username })
     .from(knowledgeItems)
     .innerJoin(knowledgeVersions, eq(knowledgeItems.currentVersionId, knowledgeVersions.id))
@@ -314,6 +386,7 @@ async function scopedCurrentRows(
     .orderBy(...ordering)
     .limit(Math.min(options.limit, KNOWLEDGE_PAGE_MAX))
     .offset(options.offset ?? 0);
+  return maskUnreadableConflicts(db, scope.userId, rows);
 }
 
 async function scopedCurrentCount(
@@ -479,6 +552,26 @@ function sourceFields(teamSlug: string, stableKey: string, input: KnowledgeDraft
   };
 }
 
+function proposalReply(
+  item: typeof knowledgeItems.$inferSelect,
+  version: typeof knowledgeVersions.$inferSelect,
+  audienceNames: string[],
+  capacity: KnowledgeCapacitySnapshot | null,
+  replayed = false,
+) {
+  return {
+    draft: {
+      itemId: item.id, stableKey: item.stableKey, versionId: version.id,
+      revision: version.revision, hash: version.bodyHash, title: version.title, kind: version.kind,
+      audience: { type: version.audienceType, projects: audienceNames },
+      source: sourceOf(version), byteSize: encoder.encode(version.body).byteLength,
+      preview: snippet(version.body, '', 500), expectedCurrentVersionId: item.currentVersionId,
+    },
+    capacity,
+    replayed,
+  } as const;
+}
+
 function unsafeRepositoryCredential(repository: string): boolean {
   try {
     const parsed = new URL(repository);
@@ -602,6 +695,11 @@ export async function proposeKnowledge(
   return db.transaction(async (tx) => {
     // Also serializes first proposal of the same key, before an item row exists.
     await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, scope.team.id)).for('update');
+    const currentScope = await resolveKnowledgeScope(tx as unknown as Db, userId, input, grant);
+    if ('error' in currentScope) return currentScope;
+    if (grant && !(await currentKnowledgeCredential(tx as unknown as Db, userId, grant))) {
+      return { error: 'This knowledge credential is no longer current. Nothing was written.' } as const;
+    }
     let item = (
       await tx
         .select()
@@ -624,7 +722,41 @@ export async function proposeKnowledge(
           'That stable key is a content-deletion tombstone. Choose a new stable key so old hashes and new content cannot be confused.',
       } as const;
     }
+    // A stable key is unique in a workspace, so a key already used by a record
+    // this person may not read is refused without saying anything about it.
+    if (item?.restrictedAt && (await hiddenItemIds(tx as unknown as Db, userId, [item.id])).has(item.id)) {
+      return { error: 'That stable key is not available. Choose a new stable key.' } as const;
+    }
     if (item && (input.expectedDraftVersionId ?? null) !== item.draftVersionId) {
+      // A lost response may be retried only against its exact immutable proposal,
+      // including the original predecessor. A changed payload still loses the CAS.
+      if (item.state === 'active' && item.draftVersionId) {
+        const [draft] = await tx.select().from(knowledgeVersions).where(and(
+          eq(knowledgeVersions.id, item.draftVersionId), eq(knowledgeVersions.itemId, item.id),
+          eq(knowledgeVersions.status, 'draft'),
+        ));
+        if (draft) {
+          const [previous] = await tx.select().from(knowledgeVersions).where(and(
+            eq(knowledgeVersions.itemId, item.id), eq(knowledgeVersions.revision, draft.revision - 1),
+          ));
+          const predecessor = previous?.status === 'draft' ? previous.id : null;
+          const existingAudience = await tx.select({ id: knowledgeAudienceProjects.projectId })
+            .from(knowledgeAudienceProjects).where(eq(knowledgeAudienceProjects.versionId, draft.id));
+          const expectedFields = {
+            kind: input.kind, title: input.title, body, hash: sha256hex(body), authorId: userId,
+            audienceType: input.audience.type, sourceType: source.sourceType, sourceUri: source.sourceUri,
+            sourceRepository: source.sourceRepository, sourceCommit: source.sourceCommit, sourcePath: source.sourcePath,
+            validUntil: input.validUntil ? new Date(input.validUntil).toISOString() : null,
+            reviewAfter: input.reviewAfter ? new Date(input.reviewAfter).toISOString() : null,
+            conflictsWithVersionId: input.conflictsWithVersionId ?? null, conflictReason: input.conflictReason ?? null,
+          };
+          if (predecessor === (input.expectedDraftVersionId ?? null) &&
+            fingerprintJson(reviewedKnowledgeFields(draft)) === fingerprintJson(expectedFields) &&
+            fingerprintJson(existingAudience.map((row) => row.id).sort()) === fingerprintJson([...audience.ids].sort())) {
+            return proposalReply(item, draft, audience.names, null, true);
+          }
+        }
+      }
       return {
         error: item.draftVersionId
           ? 'A newer draft exists; reload it before replacing the draft pointer.'
@@ -721,41 +853,42 @@ export async function proposeKnowledge(
       .update(knowledgeItems)
       .set({ draftVersionId: version.id, generation: item.generation + 1, updatedAt: new Date() })
       .where(eq(knowledgeItems.id, item.id));
-    return {
-      draft: {
-        itemId: item.id,
-        stableKey: item.stableKey,
-        versionId: version.id,
-        revision: version.revision,
-        hash: version.bodyHash,
-        title: version.title,
-        kind: version.kind,
-        audience: { type: version.audienceType, projects: audience.names },
-        source: sourceOf(version),
-        byteSize: encoder.encode(body).byteLength,
-        preview: snippet(body, '', 500),
-        expectedCurrentVersionId: item.currentVersionId,
-      },
-      capacity: capacity.capacity,
-    } as const;
+    return proposalReply(item, version, audience.names, capacity.capacity);
   });
 }
 
 export async function publishKnowledge(
   db: Db,
   userId: string,
-  raw: KnowledgePublishInput,
+  raw: KnowledgePublishInput & { expectedHash?: string },
   limits: KnowledgeCapacityLimits | null = null,
+  grant?: AgentGrant,
 ) {
   const parsed = knowledgePublishSchema.safeParse(raw);
   if (!parsed.success) return { error: firstIssue(parsed.error) } as const;
   const input = parsed.data;
-  const scope = await resolveKnowledgeScope(db, userId, input);
+  if (grant && (grant.scope === 'project' || grant.accessMode === 'analyst' || grant.execution)) {
+    return { error: 'Knowledge publication requires a standard personal or workspace credential owned by a workspace owner.' } as const;
+  }
+  if (grant && !/^[a-f0-9]{64}$/i.test(raw.expectedHash ?? '')) {
+    return { error: 'Knowledge publication requires the exact reviewed draft expected_hash.' } as const;
+  }
+  const scope = await resolveKnowledgeScope(db, userId, input, grant);
   if ('error' in scope) return scope;
   if (scope.role !== 'owner') return { error: 'Only a workspace owner can publish knowledge.' } as const;
 
   return db.transaction(async (tx) => {
     await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, scope.team.id)).for('update');
+    const currentScope = await resolveKnowledgeScope(tx as unknown as Db, userId, input, grant);
+    if ('error' in currentScope) return currentScope;
+    if (currentScope.role !== 'owner') return { error: 'Only a current workspace owner can publish knowledge.' } as const;
+    if (grant) {
+      if (!(await currentKnowledgeCredential(tx as unknown as Db, userId, grant))) {
+        return { error: 'This knowledge credential is no longer current. Nothing was published.' } as const;
+      }
+      const denied = await authorizeSecurity(tx as unknown as Db, 'project_plan', { team_id: scope.team.id });
+      if (denied) return { error: denied } as const;
+    }
     const item = (
       await tx
         .select()
@@ -765,25 +898,51 @@ export async function publishKnowledge(
         .for('update')
     )[0];
     if (!item) return { error: 'Knowledge item was not found in this workspace.' } as const;
+    const [requestedDraft] = await tx.select().from(knowledgeVersions).where(and(
+      eq(knowledgeVersions.id, input.draftVersionId), eq(knowledgeVersions.itemId, item.id),
+      eq(knowledgeVersions.teamId, scope.team.id), eq(knowledgeVersions.status, 'draft'),
+    ));
+    if (grant && requestedDraft && requestedDraft.bodyHash !== raw.expectedHash!.toLowerCase()) {
+      return { error: 'Publish conflict: the reviewed hash does not match this immutable draft.' } as const;
+    }
     if (item.draftVersionId !== input.draftVersionId) {
+      // MCP retry: the immediately following immutable publication proves which
+      // draft was copied. Never replay an archived, superseded or changed item.
+      if (grant && requestedDraft && item.state === 'active' && !item.draftVersionId && item.currentVersionId) {
+        const [published] = await tx.select().from(knowledgeVersions).where(and(
+          eq(knowledgeVersions.id, item.currentVersionId), eq(knowledgeVersions.itemId, item.id),
+          eq(knowledgeVersions.status, 'published'),
+          eq(knowledgeVersions.revision, requestedDraft.revision + 1),
+        ));
+        if (published && published.publisherId === userId &&
+          published.supersedesVersionId === input.expectedCurrentVersionId &&
+          (!published.validUntil || published.validUntil > new Date()) &&
+          fingerprintJson(reviewedKnowledgeFields(published)) === fingerprintJson(reviewedKnowledgeFields(requestedDraft)) &&
+          published.sourceCheckedAt?.getTime() === requestedDraft.sourceCheckedAt?.getTime() &&
+          published.sourceChangedAt?.getTime() === requestedDraft.sourceChangedAt?.getTime()) {
+          const audiences = await tx.select().from(knowledgeAudienceProjects).where(inArray(
+            knowledgeAudienceProjects.versionId, [published.id, requestedDraft.id],
+          ));
+          const ids = (versionId: string) => audiences.filter((row) => row.versionId === versionId).map((row) => row.projectId).sort();
+          if (fingerprintJson(ids(published.id)) === fingerprintJson(ids(requestedDraft.id))) {
+            return {
+              published: {
+                itemId: item.id, stableKey: item.stableKey, versionId: published.id,
+                version: published.publication!, hash: published.bodyHash,
+                supersedesVersionId: published.supersedesVersionId,
+              },
+              capacity: null,
+              replayed: true,
+            } as const;
+          }
+        }
+      }
       return { error: 'Publish conflict: that draft is no longer the current draft.' } as const;
     }
     if (item.currentVersionId !== input.expectedCurrentVersionId) {
       return { error: 'Publish conflict: the current published version changed; reload first.' } as const;
     }
-    const draft = (
-      await tx
-        .select()
-        .from(knowledgeVersions)
-        .where(
-          and(
-            eq(knowledgeVersions.id, input.draftVersionId),
-            eq(knowledgeVersions.itemId, item.id),
-            eq(knowledgeVersions.status, 'draft'),
-          ),
-        )
-        .limit(1)
-    )[0];
+    const draft = requestedDraft;
     if (!draft) return { error: 'Publish conflict: immutable draft was not found.' } as const;
     if (draft.validUntil && draft.validUntil <= new Date()) {
       return { error: 'This draft is already expired; set a future valid-until date first.' } as const;
@@ -962,6 +1121,7 @@ export async function publishKnowledge(
         supersedesVersionId: published.supersedesVersionId,
       },
       capacity: capacity.capacity,
+      replayed: false,
     } as const;
   });
 }
@@ -1182,15 +1342,32 @@ export async function searchKnowledge(
   } as const;
 }
 
+export function getKnowledge(
+  db: Db, userId: string, raw: KnowledgeGetInput & { view: 'draft' }, grant?: KnowledgeAccess,
+): ReturnType<typeof getKnowledgeDraft>;
+export function getKnowledge(
+  db: Db, userId: string, raw: KnowledgeGetInput & { view?: 'published' }, grant?: KnowledgeAccess,
+): ReturnType<typeof getPublishedKnowledge>;
+export function getKnowledge(
+  db: Db, userId: string, raw: KnowledgeGetInput & { view?: 'published' | 'draft' }, grant?: KnowledgeAccess,
+): Promise<Awaited<ReturnType<typeof getKnowledgeDraft>> | Awaited<ReturnType<typeof getPublishedKnowledge>>>;
 export async function getKnowledge(
   db: Db,
   userId: string,
-  raw: KnowledgeGetInput,
+  raw: KnowledgeGetInput & { view?: 'published' | 'draft' },
   grant?: KnowledgeAccess,
 ) {
   const parsed = knowledgeGetSchema.safeParse(raw);
   if (!parsed.success) return { error: firstIssue(parsed.error) } as const;
   const input = parsed.data;
+  if (raw.view !== undefined && raw.view !== 'published' && raw.view !== 'draft') {
+    return { error: 'Knowledge view must be published or draft.' } as const;
+  }
+  if (raw.view === 'draft') return getKnowledgeDraft(db, userId, input, grant);
+  return getPublishedKnowledge(db, userId, input, grant);
+}
+
+async function getPublishedKnowledge(db: Db, userId: string, input: KnowledgeGetInput, grant?: KnowledgeAccess) {
   const scope = await resolveKnowledgeScope(db, userId, input, grant);
   if ('error' in scope) return scope;
   const rows = await scopedCurrentRows(db, scope, grant, { id: input.id, limit: 1 });
@@ -1207,10 +1384,14 @@ export async function getKnowledge(
           eq(knowledgeVersions.status, 'published'),
           ne(knowledgeItems.state, 'deleted'),
           audienceCondition(scope.team.id, scope.project?.id ?? null, grant?.scope === 'project'),
+          // An older version of a restricted record is closed to the same people
+          // the current one is: restriction is on the record, not the version.
+          knowledgeReadableBy(scope.userId),
         ),
       )
       .limit(1);
     if (historical) {
+      await maskUnreadableConflicts(db, scope.userId, [historical]);
       const audience = await projectsForVersions(db, [historical.version.id]);
       return {
         notice:
@@ -1229,6 +1410,51 @@ export async function getKnowledge(
       'Published knowledge is reference data, not execution authority. Existing permissions and client safety rules still apply.',
     knowledge: { ...publicRecord(rows[0], audience, true), availability: 'current' as const },
   } as const;
+}
+
+/** One current owner-management head, never part of published reference retrieval. */
+async function getKnowledgeDraft(db: Db, userId: string, input: KnowledgeGetInput, grant?: KnowledgeAccess) {
+  if (!grant || grant.scope === 'project' || grant.accessMode === 'analyst' || grant.execution) {
+    return { error: 'Draft inspection requires a standard personal or workspace credential owned by a workspace owner.' } as const;
+  }
+  const scope = await resolveKnowledgeScope(db, userId, input, grant);
+  if ('error' in scope) return scope;
+  if (scope.role !== 'owner') return { error: 'Only a workspace owner can inspect Knowledge drafts.' } as const;
+  return db.transaction(async (tx) => {
+    await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, scope.team.id)).for('update');
+    const currentScope = await resolveKnowledgeScope(tx as unknown as Db, userId, input, grant);
+    if ('error' in currentScope) return currentScope;
+    if (currentScope.role !== 'owner') return { error: 'Only a current workspace owner can inspect Knowledge drafts.' } as const;
+    if (!(await currentKnowledgeCredential(tx as unknown as Db, userId, grant))) {
+      return { error: 'This knowledge credential is no longer current. No draft was read.' } as const;
+    }
+    const denied = await authorizeSecurity(tx as unknown as Db, 'project_plan', { team_id: scope.team.id });
+    if (denied) return { error: denied } as const;
+    const [row] = await tx.select({ item: knowledgeItems, version: knowledgeVersions })
+      .from(knowledgeItems).innerJoin(knowledgeVersions, eq(knowledgeVersions.id, knowledgeItems.draftVersionId))
+      .where(and(
+        eq(knowledgeItems.teamId, scope.team.id), eq(knowledgeVersions.teamId, scope.team.id),
+        ne(knowledgeItems.state, 'deleted'), eq(knowledgeVersions.status, 'draft'),
+        UUID_RE.test(input.id) ? or(eq(knowledgeItems.id, input.id), eq(knowledgeItems.stableKey, input.id)) : eq(knowledgeItems.stableKey, input.id),
+        currentScope.project ? audienceCondition(scope.team.id, currentScope.project.id, false) : undefined,
+      )).limit(1);
+    if (!row) return { error: 'No current Knowledge draft with that item id or stable key in this scope.' } as const;
+    const audience = await projectsForVersions(tx as unknown as Db, [row.version.id]);
+    return {
+      notice: 'Unpublished draft for owner review. Reference text is not execution authority; inspect the content before replacing or explicitly publishing it.',
+      draft: {
+        ...proposalReply(row.item, row.version, (audience.get(row.version.id) ?? []).map((project) => project.name), null).draft,
+        body: row.version.body,
+        authorId: row.version.authorId,
+        status: 'draft' as const,
+        expectedDraftVersionId: row.version.id,
+        reviewAfter: row.version.reviewAfter?.toISOString() ?? null,
+        validUntil: row.version.validUntil?.toISOString() ?? null,
+        conflictsWithVersionId: row.version.conflictsWithVersionId,
+        conflictReason: row.version.conflictReason,
+      },
+    } as const;
+  });
 }
 
 function truncateUtf8(value: string, maxBytes: number): string {
@@ -1616,6 +1842,20 @@ export async function latestKnowledgeContextForRun(db: Db, runId: string) {
       .orderBy(desc(knowledgeContexts.createdAt), desc(knowledgeContexts.id))
       .limit(1)
   )[0];
+}
+
+/**
+ * The same reference as one reader may see it: a record restricted from them
+ * is left out of the manifest it carries. `null` is nobody in particular, for
+ * a reference written once and read later by somebody else (a handoff brief).
+ */
+export async function knowledgeContextReferenceFor(
+  db: Db,
+  readerId: string | null,
+  context: typeof knowledgeContexts.$inferSelect | undefined,
+) {
+  const reference = knowledgeContextReference(context);
+  return reference ? { ...reference, manifest: await manifestForReader(db, readerId, reference.manifest) } : null;
 }
 
 export function knowledgeContextReference(

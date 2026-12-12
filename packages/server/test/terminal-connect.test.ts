@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { connectRepositoryProblem, listedMcpEntries } from '../../cli/src/index';
 import { appendCodexEntry, checkCodexEntry, removeCodexEntry } from '../../cli/src/codexConfig';
 import { agentEnrollments, agentInstallations, projects, teams } from '../src/db/schema';
 import { loadEnv } from '../src/env';
@@ -123,7 +124,7 @@ it('says whose workspace a code joins without spending it', async () => {
       scope: 'project',
       owner: 'terminal-lead',
       team: { slug: 'terminal-lab' },
-      project: { name: 'parcel-desk' },
+      project: { name: 'parcel-desk', repositoryBound: true },
     });
   }
   expect((await json('/api/agent-enrollments/preview', { code: `stma_enroll_${'0'.repeat(40)}` })).status).toBe(404);
@@ -214,4 +215,94 @@ it("appends a Codex entry without touching a byte of the owner's config, and rem
 
   expect(removeCodexEntry(next, 'stma-parcel-desk-1a2b')).toBe(existing);
   expect(removeCodexEntry(next, 'docs')).toBe(next);
+});
+
+
+it('reports missing origin before enrollment and preserves older bound-field-absent previews', () => {
+  expect(connectRepositoryProblem(undefined)).toMatch(/no usable origin.*no code was consumed/);
+  expect(connectRepositoryProblem('https://github.com/example/parcel-desk.git')).toBeUndefined();
+  expect(connectRepositoryProblem('https://github.com/example/parcel-desk.git', true)).toBeUndefined();
+});
+
+it('offers first binding on the same project and issues a terminal command only once a Git origin is set', async () => {
+  const [team] = await srv.db.select().from(teams).where(eq(teams.slug, 'terminal-lab'));
+  const [project] = await srv.db.insert(projects).values({ teamId: team!.id, name: 'legacy-unbound', slug: 'legacy-unbound' }).returning();
+  const fields = { name: 'unbound-agent', device: 'fixture', client: 'claude-code', access: `project:${project!.id}` };
+  const command = () => form('/app/tokens', { ...fields, mode: 'terminal' });
+  const path = '/app/teams/terminal-lab/projects/legacy-unbound';
+  const before = await (await fetch(srv.url + path + '/connections', { headers: { cookie } })).text();
+  expect(before).toContain(`href="${path}#git-origin"`);
+  expect(before).not.toContain('name="mode" value="terminal"');
+  expect((await command()).status).toBe(422);
+  expect(await srv.db.select().from(agentEnrollments).where(eq(agentEnrollments.projectId, project!.id))).toHaveLength(0);
+  // An older or non-terminal enrollment can still be previewed without consuming it.
+  const code = codeIn(await (await form('/app/tokens', fields)).text())!;
+  const response = await json('/api/agent-enrollments/preview', { code });
+  expect(response.status).toBe(200);
+  const preview = await response.json() as { project: { repositoryBound: boolean } };
+  expect(preview.project.repositoryBound).toBe(false);
+  expect(connectRepositoryProblem('https://github.com/example/parcel-desk.git', preview.project.repositoryBound)).toMatch(/owner.*Set Git origin.*no code was consumed/i);
+  const records = await srv.db.select().from(agentEnrollments).where(eq(agentEnrollments.projectId, project!.id));
+  expect(records).toHaveLength(1); expect(records[0]!.redeemedAt).toBeNull(); expect(records[0]!.installationId).toBeNull();
+  expect(connectRepositoryProblem(undefined, preview.project.repositoryBound)).toMatch(/no usable origin/);
+  expect((await json('/api/agent-enrollments/preview', { code })).status).toBe(200);
+  const setOrigin = (origin: string, jar = cookie) => form(path + '/repository', { origin }, jar);
+  const otherLogin = await form('/auth/dev', { username: 'another-terminal-user' }, '');
+  const otherCookie = otherLogin.headers.getSetCookie().map((item) => item.split(';')[0]).join('; ');
+  expect((await setOrigin('https://github.com/example/new-origin', otherCookie)).status).toBe(404);
+  for (const origin of ['not-a-remote', 'https://github.com/example/parcel-desk.git']) {
+    expect((await setOrigin(origin)).headers.get('location')).toContain('error=');
+  }
+  const linked = await Promise.all([setOrigin('https://github.com/example/new-origin.git'), setOrigin('git@github.com:example/new-origin.git')]);
+  expect(linked.map((r) => r.headers.get('location'))).toEqual(Array(2).fill(path + '/connections#connect'));
+  expect((await setOrigin('https://github.com/example/another')).headers.get('location')).toContain('error=');
+  const [same] = await srv.db.select().from(projects).where(eq(projects.id, project!.id));
+  expect(same).toMatchObject({ slug: project!.slug, repositoryIdentity: 'github.com/example/new-origin' });
+  const issued = await command();
+  expect(issued.status).toBe(200);
+  const after = await (await json('/api/agent-enrollments/preview', { code: codeIn(await issued.text()) })).json();
+  expect(after.project).toMatchObject({ name: project!.name, repositoryBound: true });
+});
+
+it('counts enrolled project identities in their own scope before they start any runs', async () => {
+  await form('/app/teams', { name: 'Identity Scopes' });
+  const [team] = await srv.db.select().from(teams).where(eq(teams.slug, 'identity-scopes'));
+  for (const [slug, names] of [['studio', ['studio-solo']], ['dispatch', ['dispatch-lead', 'dispatch-reviewer']]] as const) {
+    await form('/app/projects', { team: team!.slug, project: `https://github.com/example/${slug}.git` });
+    const list = await srv.db.select().from(projects).where(eq(projects.teamId, team!.id));
+    const project = list.find((p) => p.slug === slug)!;
+    for (const name of names) {
+      const issued = await form('/app/tokens', { mode: 'terminal', name, device: 'mac', client: 'codex', access: `project:${project.id}` });
+      const redeemed = await json('/api/agent-enrollments/redeem', { code: codeIn(await issued.text()), protocolVersion: 2, via: 'terminal' });
+      expect(redeemed.status).toBe(200);
+    }
+  }
+  const inventory = async (project: string) => (await fetch(srv.url + '/app/agents?tab=identities&team=identity-scopes&project=' + project, { headers: { cookie } })).text();
+  const studio = await inventory('studio');
+  expect(studio).toContain('1 agent identity in studio');
+  expect(studio).toContain('studio-solo');
+  expect(studio).not.toContain('dispatch-lead');
+  const dispatch = await inventory('dispatch');
+  expect(dispatch).toContain('2 agent identities in dispatch');
+  expect(dispatch).toContain('dispatch-reviewer');
+  expect(dispatch).not.toContain('studio-solo');
+  const workspace = await (await fetch(srv.url + '/app/agents?tab=identities&team=identity-scopes', { headers: { cookie } })).text();
+  expect(workspace).toContain('3 agent identities in Identity Scopes');
+});
+
+it("reads a plugin's server among the entries claude mcp list prints", () => {
+  // The lines as Claude Code 2.1.326 printed them, the plugin's first (2026-12-01).
+  const listed = [
+    'Checking MCP server health…',
+    '',
+    'plugin:stma:stma: https://stma.ai/mcp (HTTP) - ! Needs authentication',
+    'stma-parcel-desk-3f9a: https://stma.ai/mcp (HTTP) - ✓ Connected',
+    'github: https://api.githubcopilot.com/mcp/ (HTTP) - ✓ Connected',
+    'files: npx -y @modelcontextprotocol/server-filesystem (stdio) - ✓ Connected',
+  ].join('\n');
+  expect(listedMcpEntries(listed)).toEqual([
+    { name: 'plugin:stma:stma', url: 'https://stma.ai/mcp' },
+    { name: 'stma-parcel-desk-3f9a', url: 'https://stma.ai/mcp' },
+    { name: 'github', url: 'https://api.githubcopilot.com/mcp' },
+  ]);
 });

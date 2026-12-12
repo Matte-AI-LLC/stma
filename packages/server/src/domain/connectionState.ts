@@ -1,4 +1,4 @@
-import { ACTIVE_AGENT_RUN_STATUSES, CLAUDE_APP_CLIENT } from '@bridge/shared';
+import { ACTIVE_AGENT_RUN_STATUSES, HOSTED_CHAT_PRODUCT, isHostedChatClient, type HostedChatClient } from '@bridge/shared';
 import { and, desc, eq, inArray, isNotNull, or, sql } from 'drizzle-orm';
 import type { Db } from '../db';
 import {
@@ -8,6 +8,7 @@ import {
   oauthRefreshTokens,
   type tokens,
 } from '../db/schema';
+import { consoleAnchor } from '../lib/entry';
 import { isLocalAdapter } from './companions';
 import { TERMINAL_CONNECT_CAPABILITY } from './enrollments';
 
@@ -28,8 +29,8 @@ import { TERMINAL_CONNECT_CAPABILITY } from './enrollments';
  * 1. authorization: did the client complete sign-in, and is the credential
  *    still good (revoked, setup expired, awaiting the client, authorized,
  *    legacy and unverified, or needs to sign in again);
- * 2. local adapter: is a checkout-local adapter paired with this agent, and is
- *    it only what `stma connect` reported at setup time;
+ * 2. local adapter: whether a checkout-local adapter is paired with this agent,
+ *    or only that terminal setup code was redeemed; neither proves hooks loaded;
  * 3. last contact: the newest request or heartbeat, named by its source, never
  *    worded as "online";
  * 4. task: what the agent's run last reported, never "running" or "idle";
@@ -65,7 +66,7 @@ export type ContactSource = 'authenticated_request' | 'run_heartbeat' | 'oauth_t
 
 export type AdapterState =
   | 'not_applicable'
-  | 'installed_by_connect'
+  | 'setup_redeemed'
   | 'paired'
   | 'not_reported'
   | 'unpaired_adapter';
@@ -104,6 +105,9 @@ export const CONTACT_SOURCE_LABEL: Record<ContactSource, string> = {
 export const UNKNOWN_CLIENT_OPEN = 'whether the client is open right now';
 export const UNKNOWN_HOOKS_ON_DISK = 'whether hooks are present and trusted in the checkout';
 export const UNKNOWN_CONSOLE_OPEN = 'whether the Claude app is open right now';
+/** The same unknown for whichever console this is. */
+export const unknownConsoleOpen = (chat: HostedChatClient | null): string =>
+  chat && chat !== 'claude-app' ? `whether ${HOSTED_CHAT_PRODUCT[chat]} is open right now` : UNKNOWN_CONSOLE_OPEN;
 
 export interface ConnectionToken {
   name: string;
@@ -165,6 +169,8 @@ export interface NextStep {
 
 export interface ConnectionState {
   kind: ConnectionKind;
+  /** Which chat console, when `kind` is `console`; null otherwise. */
+  console: HostedChatClient | null;
   authorization: {
     state: AuthorizationState;
     label: string;
@@ -216,9 +222,13 @@ export const contactTimeOf = (installation: { lastSeenAt: Date; createdAt: Date 
     ? installation.lastSeenAt
     : null;
 
+/** Which chat console a client type is, if it is one. */
+const consoleOf = (clientType: string | undefined): HostedChatClient | null =>
+  isHostedChatClient(clientType) ? clientType : null;
+
 /** Which family of connection this is, from the registration alone. */
 export function connectionKind(installation: Pick<ConnectionInstallation, 'clientType' | 'capabilities'> | null): ConnectionKind {
-  if (installation?.clientType === CLAUDE_APP_CLIENT) return 'console';
+  if (isHostedChatClient(installation?.clientType)) return 'console';
   if (installation && isLocalAdapter(installation.capabilities)) return 'adapter';
   return 'agent';
 }
@@ -318,9 +328,9 @@ function adapterOf(input: ConnectionInput, kind: ConnectionKind): ConnectionStat
   }
   if (hasCapability(installation?.capabilities, TERMINAL_CONNECT_CAPABILITY)) {
     return {
-      state: 'installed_by_connect',
+      state: 'setup_redeemed',
       observedAt: installation?.createdAt ?? null,
-      note: 'Hooks were installed by stma connect at setup time; local files are not checked from here.',
+      note: 'The terminal setup code was redeemed. STMA has not verified installation in the checkout, native hook loading or trust, or hook execution.',
     };
   }
   if (input.adapters.length > 0) {
@@ -381,36 +391,41 @@ function nextStepOf(
 ): NextStep {
   const client = clientName(input.installation?.clientType);
   const isConsole = kind === 'console';
+  // Which app the person goes back to. The Claude wording predates ChatGPT and
+  // reads exactly as it did.
+  const chat = consoleOf(input.installation?.clientType);
+  const product = chat ? HOSTED_CHAT_PRODUCT[chat] : 'Claude';
+  const anchor = consoleAnchor(chat);
   switch (authorization.state) {
     case 'revoked':
       return isConsole
         ? {
             kind: 'console',
-            text: 'Add STMA to Claude again: the earlier connection was revoked and is not restored.',
-            href: '#claude-app',
+            text: `Add STMA to ${product} again: the earlier connection was revoked and is not restored.`,
+            href: anchor,
           }
         : { kind: 'console', text: 'Connect again with a fresh connection.', href: '#connect' };
     case 'setup_expired':
       return isConsole
         ? {
             kind: 'console',
-            text: 'Add STMA to Claude again; the earlier attempt was never completed.',
-            href: '#claude-app',
+            text: `Add STMA to ${product} again; the earlier attempt was never completed.`,
+            href: anchor,
           }
         : { kind: 'console', text: 'Create a fresh connection; this setup window has ended.', href: '#connect' };
     case 'awaiting_client':
       return {
         kind: 'client',
         text: isConsole
-          ? 'Finish adding the connector in Claude; its first request confirms this connection.'
+          ? `Finish adding the connector in ${product}; its first request confirms this connection.`
           : `Reload ${client} in that checkout once; its first MCP initialize confirms this connection.`,
       };
     case 'sign_in_again':
       return isConsole
         ? {
             kind: 'client',
-            text: 'In Claude, open the STMA connector in your connector settings and sign in again, or remove it and add STMA to Claude again.',
-            href: '#claude-app',
+            text: `In ${product}, open the STMA connector in your connector settings and sign in again, or remove it and add STMA to ${product} again.`,
+            href: anchor,
           }
         : {
             kind: 'terminal',
@@ -420,7 +435,7 @@ function nextStepOf(
       break;
   }
   if (kind === 'console') {
-    return { kind: 'none', text: 'This is your console. Ask Claude what is waiting for you in STMA.' };
+    return { kind: 'none', text: `This is your console. Ask ${product} what is waiting for you in STMA.` };
   }
   if (task.state === 'heartbeat_overdue') {
     return {
@@ -465,10 +480,12 @@ export function describeConnection(input: ConnectionInput, now: Date = new Date(
   const authorization = authorizationOf(input, now);
   const adapter = adapterOf(input, kind);
   const task = taskOf(input, kind, now);
+  const chat = kind === 'console' ? consoleOf(input.installation?.clientType) : null;
   const unknown =
-    kind === 'console' ? [UNKNOWN_CONSOLE_OPEN] : [UNKNOWN_HOOKS_ON_DISK, UNKNOWN_CLIENT_OPEN];
+    kind === 'console' ? [unknownConsoleOpen(chat)] : [UNKNOWN_HOOKS_ON_DISK, UNKNOWN_CLIENT_OPEN];
   return {
     kind,
+    console: chat,
     authorization,
     adapter,
     lastContact: lastContactOf(input),

@@ -8,7 +8,11 @@ import { and, desc, eq, isNull, ne, sql } from 'drizzle-orm';
 import type { Db } from '../db';
 import { deliveryFlows, projects, teams, users } from '../db/schema';
 import { namedProject, projectForTeam, teamForUser } from './access';
+import { currentKnowledgeCredential } from './knowledge';
+import { canonicalJson, fingerprintJson } from '../lib/canonical';
 import { effectiveLimits } from '../lib/entitlements';
+import type { AgentGrant } from '../lib/grants';
+import { authorizeSecurity } from '../lib/securityHooks';
 
 /**
  * Delivery flows: the team's "how work moves here" document as data.
@@ -29,6 +33,95 @@ const sameScope = (teamId: string, projectId: string | null) =>
     eq(deliveryFlows.status, 'active'),
   );
 
+/**
+ * What an agent's save carries beside the designer's fields (`publish_workflow`,
+ * 2026-12-03). The owner's agent writes the flow the designer writes, read from
+ * the repository's CI files instead of typed, and it goes through
+ * {@link saveDeliveryFlow} so the checks and the write stay the designer's.
+ */
+export interface AgentFlowSave {
+  grant: AgentGrant;
+  /**
+   * The hash `get_workflow` answered for the same team and project, or null
+   * when it answered `flow: null`. Undefined skips the check.
+   */
+  expectedHash?: string | null;
+}
+
+type ProjectRef = { id: string; slug: string; name: string };
+
+/**
+ * The project an agent's save is for. An agent names a project; it never
+ * creates one, so a typo is refused rather than opening a project with a flow
+ * of its own. A project-scoped connection saves its own project's flow whatever
+ * it names: the grant guard has already refused another project's name, and
+ * this holds when nothing was named at all.
+ */
+async function agentFlowProject(
+  db: Db,
+  teamId: string,
+  spelling: string | undefined,
+  grant: AgentGrant,
+): Promise<{ project: ProjectRef | null } | { error: string }> {
+  if (grant.scope === 'project') {
+    const [row] = grant.projectId
+      ? await db
+          .select()
+          .from(projects)
+          .where(and(eq(projects.id, grant.projectId), eq(projects.teamId, teamId)))
+          .limit(1)
+      : [];
+    if (!row) return { error: "This credential's project is no longer available. Nothing was saved." };
+    return { project: { id: row.id, slug: row.slug, name: row.name } };
+  }
+  if (!spelling) return { project: null };
+  const found = await projectForTeam(db, teamId, spelling);
+  if (!found) {
+    return {
+      error: `No project "${spelling.slice(0, 120)}" in this workspace; list_projects returns the projects there. Nothing was saved.`,
+    };
+  }
+  return { project: { id: found.id, slug: found.slug, name: found.name } };
+}
+
+/**
+ * What a flow is, for the check an agent's save carries: the scope it is stored
+ * at, its name, its provider and its document. Saving a flow again unchanged
+ * keeps its hash, so a re-save does not invalidate a read; anything that would
+ * change what `get_workflow` answers changes it.
+ */
+export function flowHash(flow: Pick<FlowRow, 'projectId' | 'name' | 'provider' | 'document'>): string {
+  return fingerprintJson({
+    scope: flow.projectId ?? null,
+    name: flow.name,
+    provider: flow.provider,
+    document: parseFlowDocument(flow.document),
+  });
+}
+
+/**
+ * A save's answer. Written out because the transaction returns from several
+ * places, and an inferred union of those literals makes `error` optional on
+ * every member, so `'error' in result` would no longer narrow it.
+ */
+export type SaveFlowResult =
+  | { error: string }
+  | {
+      flow: FlowRow;
+      /** False when the flow already stood as asked and nothing was written. */
+      published: boolean;
+      /** The version this save replaced; null when the scope had no flow of its own. */
+      previousVersion: number | null;
+      project: ProjectRef | null;
+      /** For an agent's first flow in a project: the workspace flow the project followed until now. */
+      inheritedFrom: FlowRow | null;
+    };
+
+const sameFlow = (row: FlowRow, next: { name: string; provider: string; document: DeliveryFlow }): boolean =>
+  row.name === next.name &&
+  row.provider === next.provider &&
+  canonicalJson(parseFlowDocument(row.document)) === canonicalJson(next.document);
+
 export async function saveDeliveryFlow(
   db: Db,
   userId: string,
@@ -42,7 +135,9 @@ export async function saveDeliveryFlow(
     /** Updating this flow in place; otherwise a new one is created. */
     flowId?: string;
   },
-) {
+  /** Set when an agent saves (`publish_workflow`); absent for the designer. */
+  agent?: AgentFlowSave,
+): Promise<SaveFlowResult> {
   const access = await teamForUser(db, userId, input.team);
   if (access && (await effectiveLimits(db, access.team)).readOnly) return { error: 'Evaluation ended. Existing flows remain readable; upgrade explicitly to publish new work.' } as const;
   if (!access || access.role !== 'owner') {
@@ -61,27 +156,89 @@ export async function saveDeliveryFlow(
   if (!name) return { error: 'The flow needs a name.' } as const;
 
   let projectId: string | null = null;
-  if (input.project) {
-    // Browser forms carry the durable project id. Older callers and MCP clients
-    // may still send a name/slug, so resolve that before lazy creation. This is
-    // important for repository-backed projects: findOrCreateProject(name)
-    // deliberately creates a legacy/name-only project, which used to leave the
-    // delivery flow beside (rather than inside) the bound repository project.
+  let project: ProjectRef | null = null;
+  if (agent) {
+    const resolved = await agentFlowProject(db, access.team.id, input.project, agent.grant);
+    if ('error' in resolved) return { error: resolved.error } as const;
+    project = resolved.project;
+    projectId = project?.id ?? null;
+  } else if (input.project) {
+    // Browser forms carry the durable project id. Older callers may still send
+    // a name/slug, so resolve that before lazy creation. This is important for
+    // repository-backed projects: findOrCreateProject(name) deliberately
+    // creates a legacy/name-only project, which used to leave the delivery flow
+    // beside (rather than inside) the bound repository project.
     const found = await namedProject(db, access.team, input.project, userId);
     if ('error' in found) return { error: found.error } as const;
     projectId = found.project.id;
+    project = { id: found.project.id, slug: found.project.slug, name: found.project.name };
   }
 
-  if (input.flowId) {
-    return db.transaction(async (tx) => {
-      // Serialize all scope changes for this team. The unique expression index
-      // is the final backstop; this lock lets concurrent saves finish cleanly
-      // instead of surfacing a constraint error to one owner.
-      await tx.execute(sql`select ${teams.id} from ${teams} where ${teams.id} = ${access.team.id} for update`);
+  // Serialize all scope changes for this team. The unique expression index is
+  // the final backstop; this lock lets concurrent saves finish cleanly instead
+  // of surfacing a constraint error to one owner.
+  return db.transaction(async (tx): Promise<SaveFlowResult> => {
+    await tx.execute(sql`select ${teams.id} from ${teams} where ${teams.id} = ${access.team.id} for update`);
+    let flowId = input.flowId;
+    /** The flow a project followed from the workspace until this save gave it its own. */
+    let inheritedFrom: FlowRow | null = null;
+    if (agent) {
+      // Under the lock, the same questions again with the credential's own: the
+      // publisher is still an owner, the credential is still current, and an
+      // organization's identity layer still allows it (`project_plan`: a human
+      // workspace administrator's workspace connection, never a project or
+      // service operator whose core membership happens to say owner).
+      const t = tx as unknown as Db;
+      const still = await teamForUser(t, userId, access.team.slug);
+      if (!still || still.role !== 'owner') return { error: 'Only a team owner can publish a delivery flow.' } as const;
+      if (!(await currentKnowledgeCredential(t, userId, agent.grant))) {
+        return { error: 'This connection is no longer current. Nothing was saved.' } as const;
+      }
+      const denied = await authorizeSecurity(t, 'project_plan', { team_id: access.team.id });
+      if (denied) return { error: denied } as const;
+      // Locked: archiving a flow takes no workspace lock, and an archive landing
+      // between this read and the update below would leave the new version on
+      // a flow nobody is served. No key update, because nothing here changes a
+      // key another row could be pointing at.
+      const [own] = await tx
+        .select()
+        .from(deliveryFlows)
+        .where(sameScope(access.team.id, projectId))
+        .limit(1)
+        .for('no key update');
+      // A flow already saved as asked saves nothing, whatever the check below
+      // would say: nothing anybody wrote is replaced, and a retry after a lost
+      // answer lands here rather than on a refusal.
+      if (own && sameFlow(own, { name, provider, document: parsed.data })) {
+        return { flow: own, published: false, previousVersion: own.version, project, inheritedFrom } as const;
+      }
+      const [workspaceFlow] =
+        !own && projectId
+          ? await tx.select().from(deliveryFlows).where(sameScope(access.team.id, null)).limit(1)
+          : [];
+      inheritedFrom = workspaceFlow ?? null;
+      if (agent.expectedHash !== undefined) {
+        // What get_workflow answers for this team and project: the scope's own
+        // flow, otherwise (for a project) the workspace flow it inherits.
+        const current = own ?? inheritedFrom;
+        const expected = agent.expectedHash === null ? null : agent.expectedHash.toLowerCase();
+        if ((current ? flowHash(current) : null) !== expected) {
+          const now = current
+            ? `"${current.name}" v${current.version}${own ? '' : ', inherited from the workspace'}`
+            : 'no flow';
+          return {
+            error: `The delivery flow here changed after it was read: get_workflow now answers ${now} for this team and project. Nothing was saved; get_workflow returns the current flow and its hash.`,
+          } as const;
+        }
+      }
+      flowId = own?.id;
+    }
+
+    if (flowId) {
       const currentRows = await tx
         .select()
         .from(deliveryFlows)
-        .where(and(eq(deliveryFlows.id, input.flowId!), eq(deliveryFlows.teamId, access.team.id)))
+        .where(and(eq(deliveryFlows.id, flowId), eq(deliveryFlows.teamId, access.team.id)))
         .limit(1);
       const current = currentRows[0];
       if (!current) return { error: 'That flow is not in this team.' } as const;
@@ -108,14 +265,11 @@ export async function saveDeliveryFlow(
         })
         .where(eq(deliveryFlows.id, current.id))
         .returning();
-      return { flow: rows[0]! } as const;
-    });
-  }
+      return { flow: rows[0]!, published: true, previousVersion: current.version, project, inheritedFrom } as const;
+    }
 
-  // One active flow per scope: the previous answer to "how does work move
-  // here" is archived, not deleted — it stays readable in the table.
-  return db.transaction(async (tx) => {
-    await tx.execute(sql`select ${teams.id} from ${teams} where ${teams.id} = ${access.team.id} for update`);
+    // One active flow per scope: the previous answer to "how does work move
+    // here" is archived, not deleted — it stays readable in the table.
     await tx
       .update(deliveryFlows)
       .set({ status: 'archived', updatedAt: new Date() })
@@ -132,7 +286,7 @@ export async function saveDeliveryFlow(
         createdBy: userId,
       })
       .returning();
-    return { flow: rows[0]! } as const;
+    return { flow: rows[0]!, published: true, previousVersion: null, project, inheritedFrom } as const;
   });
 }
 
@@ -411,4 +565,30 @@ export function renderPipeline(
     previousByTrigger.set(env.deployOn, job);
   }
   return { path: pipelinePath(provider), yaml: `${lines.join('\n')}\n` };
+}
+
+/**
+ * What the rendered pipeline still lacks, in the words `get_workflow` and
+ * `publish_workflow` both answer with: the designer's readiness card as data.
+ */
+export function pipelineReadiness(
+  flow: DeliveryFlow,
+  provider: FlowProvider,
+  ctx: { name: string; version?: number },
+): {
+  pipelinePath: string;
+  pipelineScaffold: boolean;
+  pipelineMissing: { checks: boolean; deployCommands: string[] };
+} {
+  const pipeline = renderPipeline(flow, provider, ctx);
+  return {
+    pipelinePath: pipeline.path,
+    pipelineScaffold: pipelineIsScaffold(pipeline),
+    pipelineMissing: {
+      checks: flow.checks.length === 0,
+      deployCommands: flow.environments
+        .filter((environment) => !environment.command)
+        .map((environment) => environment.name),
+    },
+  };
 }

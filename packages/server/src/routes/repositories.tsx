@@ -246,6 +246,7 @@ repositoriesRoutes.post('/app/teams/:slug/repositories/:action', async (c) => {
       access.team.id,
       connection.provider as 'github' | 'azure-devops' | 'jira',
       connection.repo,
+      { actorId: user.id, action: 'integration_disconnected' },
     );
     return back();
   }

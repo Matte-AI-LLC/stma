@@ -33,6 +33,7 @@ import {
   completeSecondFactor,
   MFA_CHALLENGE_MINUTES,
   pendingSecondFactor,
+  recordCompletedBrowserSignIn,
   startSignIn,
 } from '../auth/signIn';
 import { hasActiveAuthenticator } from '../auth/secondFactor';
@@ -597,15 +598,15 @@ authRoutes.post('/auth/local/login', async (c) => {
       // one that somehow has one is refused rather than given a challenge.
       if (await hasActiveAuthenticator(tx as unknown as Db, current.id)) return false;
       const remainingDays = (current.reviewAccessUntil!.getTime() - Date.now()) / 86_400_000;
-      await startSignIn(c, current.id, {
+      return startSignIn(c, current.id, {
         method: 'test',
         next,
         sessionDays: Math.min(REVIEW_SESSION_DAYS, remainingDays),
         db: tx as unknown as Db,
       });
-      return true;
     });
     if (!signedIn) return fail(TEST_ACCOUNT_UNAVAILABLE);
+    if (signedIn.kind === 'session') await recordCompletedBrowserSignIn(c, user.id, signedIn.sessionId);
     logLine({ evt: 'auth', a: 'test_login', u: user.username });
     return c.redirect(next);
   }

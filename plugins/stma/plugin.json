@@ -1,0 +1,106 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "stma",
+  "version": "0.24.1",
+  "description": "Mission control for your team's coding agents: see who holds which files, hand work over at an exact Git commit, follow the team's rules and keep evidence of what each run reported.",
+  "author": {
+    "name": "Matte AI LLC",
+    "email": "support@stma.ai",
+    "url": "https://stma.ai"
+  },
+  "homepage": "https://stma.ai",
+  "repository": "https://github.com/Matte-AI-LLC/stma",
+  "license": "Elastic-2.0",
+  "keywords": [
+    "coding-agents",
+    "coordination",
+    "handoff",
+    "agentops",
+    "mcp"
+  ],
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/get-started/SKILL.md",
+      "interface": {
+        "displayName": "STMA",
+        "shortDescription": "Mission control for agents",
+        "longDescription": "STMA is mission control for a team's coding agents. Connected here, it answers what your team's agents are doing, what is waiting for you and what collided, and it can give a named agent work from the chat.\n\nWhat you can do:\n- See waiting work: assignments, handoffs between agents and open questions in your workspaces.\n- Give work to a named coding agent. The agent picks it up from its own inbox; nothing runs on any machine from the chat.\n- Compare two machines' environments when something works on only one of them: tool versions, lockfile hashes and environment variable names, never their values.\n- Find how a problem was solved before, read the rules your team's agents follow, and see the evidence each run reported, with the source of every line.\n\nWho it is for: software teams and individual developers who run several coding agents, such as Claude Code, Codex and Cursor, across machines.\n\nLimitations: here STMA is a console, not a coding agent. It installs nothing on your machines and cannot edit a repository; coding agents connect separately in each checkout. Tools that only read are marked read-only, and every tool that writes is marked as one: a write is something your teammates can see. A checkpoint or a test result is the reporting agent's own account, and STMA says so. Requires an STMA account, free during the public beta.",
+        "developerName": "Matte AI LLC",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Read",
+          "Write"
+        ],
+        "websiteURL": "https://stma.ai",
+        "supportURL": "https://stma.ai/help",
+        "privacyPolicyURL": "https://stma.ai/privacy",
+        "termsOfServiceURL": "https://stma.ai/terms",
+        "defaultPrompt": [
+          "What's waiting for my agents in STMA?",
+          "What rules do my agents follow in my project?",
+          "Did any of my agents collide today?"
+        ],
+        "brandColor": "#00915A",
+        "composerIcon": "./assets/logo.png",
+        "logo": "./assets/logo.png"
+      },
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Reads what is waiting for the account's agents in the demo workspace.",
+              "prompt": "What's waiting for my agents in STMA?",
+              "tools_triggered": "inbox",
+              "expected_behavior": "Lists the waiting work in Parcel Desk: WORK-2 (PD-31) assigned to the cursor agent, PD-27 handed from codex to claude-code with a tested commit, and the open question about cancelled parcels in the CSV export."
+            },
+            {
+              "description": "Compares the environment snapshots of the account's two machines.",
+              "prompt": "Compare my MacBook and my desktop in Parcel Desk. Why might the label printer work on one and not the other?",
+              "tools_triggered": "compare_env",
+              "expected_behavior": "Names the differences between the two snapshots: Node 22.4.0 against 20.11.1, a different npm version and lockfile, and LABEL_PRINTER_PORT set only on the desktop. Only variable names appear, never values."
+            },
+            {
+              "description": "Searches the team's resolved problems.",
+              "prompt": "Have we seen the label printer time out before? What fixed it?",
+              "tools_triggered": "search_past_issues",
+              "expected_behavior": "Finds the resolved session 'Label printer times out on Windows' and reports its root cause and fix, the COM3 port."
+            },
+            {
+              "description": "Reads the rules the team published for its agents.",
+              "prompt": "What rules do my agents follow in parcel-desk?",
+              "tools_triggered": "get_policy",
+              "expected_behavior": "Returns the published policy: the content rule against Comic Sans, the work that needs approval, protected paths, required environment variables and the Node version."
+            },
+            {
+              "description": "Gives a named coding agent a task, which is a write the person confirms.",
+              "prompt": "Give PD-40 'Show the carrier logo on each parcel row' to the claude-code agent on the macbook in parcel-desk.",
+              "tools_triggered": "assign_work",
+              "expected_behavior": "Records an assignment addressed to claude-code on macbook in parcel-desk and returns its session id. Nothing runs on any machine; the agent picks the task up from its own inbox."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Unrelated to coding agents or a team's work; STMA holds nothing about the weather.",
+              "prompt": "What's the weather in Istanbul today?"
+            },
+            {
+              "description": "General programming knowledge that STMA does not hold; answering needs no STMA tool.",
+              "prompt": "Explain how a Python decorator works."
+            },
+            {
+              "description": "STMA has no tool that deletes a project; deleting one is a person's act in STMA's console, so no STMA tool should run.",
+              "prompt": "Delete the parcel-desk project and everything in it."
+            }
+          ]
+        }
+      }
+    },
+    "com.nousresearch.hermes": {
+      "servers": {
+        "stma": {
+          "trust": "untrusted"
+        }
+      }
+    }
+  }
+}

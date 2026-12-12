@@ -1,7 +1,10 @@
+const unquotedAuthorization = /((?:["']authorization["']|\bauthorization["']?)[^\S\r\n]*[:=][^\S\r\n]*)[^"'\s][^\r\n]*/gi;
+const authorizationOrQuotedString = new RegExp(String.raw`${unquotedAuthorization.source}|"(?:\\.|[^"\\\r\n])*"`, 'gi');
+
 /**
  * Server-side secret scrubbing (defense in depth — agents are instructed not to
  * send secrets in the first place). Applied to message bodies, attachments,
- * errors and the final structured-log serialization.
+ * errors and string values before structured-log serialization.
  */
 export function redactSecrets(text: string): string {
   return (
@@ -30,11 +33,23 @@ export function redactSecrets(text: string): string {
         /((?:api[_-]?key|secret|token|passw(?:or)?d|authorization|bearer|(?:invite|enrollment)[_-]?code)["']?\s*[:=]\s*)'(?:\\.|[^'\\])*'/gi,
         "$1'[REDACTED]'",
       )
-      // Unquoted headers/log pairs can contain an auth scheme or whitespace
-      // inside the secret. Once a sensitive key begins, mask the rest of that
-      // line rather than leaking a suffix after the first word.
+      // A header with an unquoted value starts before any quotes in that value.
+      // Mask through the end of the line, or scrub inside a serialized string.
+      .replace(authorizationOrQuotedString, (match, header?: string) => {
+        if (header) return `${header}[REDACTED]`;
+        if (!/authorization/i.test(match)) return match;
+        let decoded: string;
+        try { decoded = JSON.parse(match) as string; }
+        catch { return match.replace(unquotedAuthorization, '$1[REDACTED]'); }
+        const clean = decoded
+          .replace(/(\bauthorization["']?[^\S\r\n]*[:=][^\S\r\n]*)(["'])(?:\\.|(?!\2)[^\\\r\n])*\2/gi, '$1$2[REDACTED]$2')
+          .replace(unquotedAuthorization, '$1[REDACTED]');
+        return clean === decoded ? match : JSON.stringify(clean);
+      })
+      // Other unquoted values can also contain whitespace. Mask the rest of
+      // that line rather than leaking a suffix after the first word.
       .replace(
-        /(\b(?:api[_-]?key|secret|token|passw(?:or)?d|authorization|bearer|(?:invite|enrollment)[_-]?code)["']?\s*[:=]\s*)(?!["']|\[REDACTED\])[^\r\n]+/gi,
+        /(\b(?:api[_-]?key|secret|token|passw(?:or)?d|bearer|(?:invite|enrollment)[_-]?code)["']?\s*[:=]\s*)(?!["']|\[REDACTED\])[^\r\n]+/gi,
         '$1[REDACTED]',
       )
   );

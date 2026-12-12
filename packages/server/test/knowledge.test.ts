@@ -1123,7 +1123,7 @@ describe('strict import boundary', () => {
 });
 
 describe('MCP and browser surfaces', () => {
-  it('registers the five additive names and enforces the project credential end to end', async () => {
+  it('registers the Knowledge names and enforces the project credential end to end', async () => {
     const listResponse = await fetch(`${srv.url}/mcp`, {
       method: 'POST',
       headers: {
@@ -1139,6 +1139,7 @@ describe('MCP and browser surfaces', () => {
       'get_knowledge',
       'get_knowledge_context',
       'propose_knowledge',
+      'publish_knowledge',
       'report_knowledge_receipt',
       'search_knowledge',
     ]);
@@ -1174,6 +1175,14 @@ describe('MCP and browser surfaces', () => {
     });
     expect(proposal.isError, proposal.text).toBe(false);
     expect(proposal.data.published).toBe(false);
+    const publication = await callTool(projectPat, 'publish_knowledge', {
+      item_id: proposal.data.draft.itemId,
+      draft_version_id: proposal.data.draft.versionId,
+      expected_current_version_id: proposal.data.draft.expectedCurrentVersionId,
+      expected_hash: proposal.data.draft.hash,
+    });
+    expect(publication.isError).toBe(true);
+    expect(publication.text).toContain('scoped');
     const hidden = await callTool(projectPat, 'search_knowledge', { query: 'review me' });
     expect(hidden.data.total).toBe(0);
   });
@@ -1236,12 +1245,14 @@ describe('MCP and browser surfaces', () => {
     // A record added from here starts addressed to this project and comes back here.
     expect(inProject).toContain('Add for Payments API only');
     expect(inProject).toContain('name="scope_project" value="payments-api"');
-    expect(inProject).toMatch(/<option value="selected_projects" selected[^>]*>Selected projects only/);
-    expect(inProject).toContain('id="kh-projects" name="projects" value="payments-api"');
+    // The picker starts with this project ticked and Global not.
+    expect(inProject).toMatch(/id="kh-applies-value"[^>]*>Payments API</);
+    expect(inProject).toMatch(/name="projects" value="payments-api" checked/);
+    expect(inProject).not.toMatch(/name="audience" value="workspace_members" checked/);
 
     // The workspace page lists everything and says who each record applies to.
     const workspace = await get('/app/teams/knowledge-team/knowledge');
-    expect(record(workspace, 'scope-everyone')).toContain('every project');
+    expect(record(workspace, 'scope-everyone')).toContain('global');
     expect(record(workspace, 'scope-storefront')).toContain('only:');
     expect(record(workspace, 'scope-storefront')).toContain('href="/app/teams/knowledge-team/projects/storefront/knowledge"');
     expect(workspace).not.toContain('id="knowledge-elsewhere"');
@@ -1328,7 +1339,7 @@ it('hands a refused knowledge draft back with everything still in it', async () 
   // And with the scope it draws the chrome of that scope. A POST never computes
   // the rail on its own, so the page that answered a refused draft used to sit
   // under a rail that said "no workspace yet" beside the workspace's records.
-  expect(page).toContain('class="rail-group">Payments API</span>');
+  expect(page).toContain('class="n in">Payments API<');
   expect(page).toContain('href="/app/teams/knowledge-team/projects/payments-api/knowledge"');
   // A successful write returns to the page it was made on, in that page's address.
   const published = await fetch(`${srv.url}/app/teams/knowledge-team/knowledge/drafts`, {
@@ -1379,3 +1390,65 @@ it('keeps the fields of a refused import and says the file has to be picked agai
   // rather than leaving somebody to wonder why one box emptied itself.
   expect(page).toContain('the file has to be chosen again');
 });
+
+/**
+ * The project picker (2026-12-02, the owner's word): projects are chosen from a
+ * list with Global at the top, not typed as comma-separated slugs.
+ */
+describe('choosing who a record applies to', () => {
+  const post = (fields: Array<[string, string]>) =>
+    fetch(`${srv.url}/app/teams/knowledge-team/knowledge/drafts`, {
+      method: 'POST',
+      redirect: 'manual',
+      headers: { ...ownerCookie, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams(fields),
+    });
+  const draft = (key: string) => [
+    ['stable_key', key],
+    ['title', `Picker ${key}`],
+    ['kind', 'reference'],
+    ['body', `Body of ${key}.`],
+    ['audience_picker', '1'],
+  ] as Array<[string, string]>;
+  const audienceOf = async (key: string) => {
+    const page = await (await fetch(`${srv.url}/app/teams/knowledge-team/knowledge`, { headers: ownerCookie })).text();
+    const at = page.indexOf(`Picker ${key}</div>`);
+    expect(at, `${key} is listed`).toBeGreaterThan(0);
+    return page.slice(at, page.indexOf('</section>', at));
+  };
+
+  it('draws Global and every project of the workspace, Global ticked on the workspace page', async () => {
+    const page = await (await fetch(`${srv.url}/app/teams/knowledge-team/knowledge`, { headers: ownerCookie })).text();
+    expect(page).toContain('<details class="pick" data-pick');
+    expect(page).toMatch(/id="kh-applies-value"[^>]*>Global: every project</);
+    expect(page).toMatch(/name="audience" value="workspace_members" checked/);
+    expect(page).toMatch(/name="projects" value="payments-api"/);
+    expect(page).toMatch(/name="projects" value="storefront"/);
+    expect(page).not.toContain('Comma-separated names/slugs');
+  });
+
+  it('saves Global as every project, and ticked projects as those projects', async () => {
+    expect((await post([...draft('pick-global'), ['audience', 'workspace_members']])).status).toBe(302);
+    expect(await audienceOf('pick-global')).toContain('global');
+
+    expect((await post([...draft('pick-two'), ['projects', 'payments-api'], ['projects', 'storefront']])).status).toBe(302);
+    const two = await audienceOf('pick-two');
+    expect(two).toContain('only:');
+    expect(two).toContain('Payments API');
+    expect(two).toContain('Storefront');
+
+    // With script off both can be ticked; Global already reaches every project.
+    expect((await post([...draft('pick-both'), ['audience', 'workspace_members'], ['projects', 'storefront']])).status).toBe(302);
+    expect(await audienceOf('pick-both')).toContain('global');
+  });
+
+  it('refuses a choice of nobody, and keeps what was typed', async () => {
+    const refused = await post(draft('pick-nobody'));
+    expect(refused.status).toBe(422);
+    const page = await refused.text();
+    expect(page).toContain('Choose who this record applies to: Global, or at least one project.');
+    expect(page).toContain('value="pick-nobody"');
+    expect(page).toMatch(/id="kh-applies-value"[^>]*>Choose projects</);
+  });
+});
+

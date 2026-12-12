@@ -1,4 +1,4 @@
-import { parseContentRules } from '@bridge/shared';
+import { parseCommandRules, parseContentRules } from '@bridge/shared';
 import { membershipUser } from '../lib/securityHooks';
 import { bindExecutionRun, currentExecutionBinding, currentExecutionGrant, managedResourceRefusal } from '../lib/executionSecurity';
 import {
@@ -33,6 +33,7 @@ import {
   agentEvents,
   agentInstallations,
   agentRuns,
+  handoffs,
   memberships,
   policyReceipts,
   projects,
@@ -40,7 +41,9 @@ import {
   tokens,
   users,
   workClaims,
+  workLinks,
 } from '../db/schema';
+import { queueAgentWaiting } from '../lib/notifications';
 import {
   projectSplitWarning,
   resolveProjectForWriteInTransaction,
@@ -50,7 +53,7 @@ import { redactSecrets } from '../lib/redact';
 import { publishChange } from '../lib/stream';
 import { track } from '../lib/track';
 import { teamForUser } from './access';
-import { effectiveLimits } from '../lib/entitlements';
+import { effectiveLimits, runStartRefusal } from '../lib/entitlements';
 import { fingerprintJson } from '../lib/canonical';
 import type { AgentGrant } from '../lib/grants';
 import { writeRunCheckpoint } from './checkpoints';
@@ -223,7 +226,7 @@ export async function runForOwner(db: Db, runId: string, userId: string) {
     .innerJoin(agentInstallations, eq(agentRuns.installationId, agentInstallations.id))
     .innerJoin(users, eq(agentInstallations.userId, users.id))
     .leftJoin(projects, eq(agentRuns.projectId, projects.id))
-    .where(and(eq(agentRuns.id, runId), eq(agentInstallations.userId, userId)))
+    .where(and(eq(agentRuns.id, runId), eq(agentInstallations.userId, userId), sql`exists (select 1 from ${memberships} current_member where current_member.team_id=${agentRuns.teamId} and current_member.user_id=${agentInstallations.userId})`))
     .limit(1);
   return rows[0];
 }
@@ -235,6 +238,36 @@ export async function runForOwner(db: Db, runId: string, userId: string) {
  * one inserts rows that name this run (a delivery, a link): their foreign-key
  * check takes `key share` on it, which `update` would make wait on us.
  */
+/**
+ * Whether a run is doing work somebody gave it: linked to a Native Work item,
+ * or run by an installation (or the agent its adapter listens for) holding an
+ * assignment or handoff it accepted and has not finished. A plain session at a
+ * keyboard is neither, and its turn ends are not news to anybody.
+ */
+async function runIsOnGivenWork(
+  tx: Db,
+  found: { run: { id: string }; installation: { id: string; companionOf: string | null } },
+): Promise<boolean> {
+  const [link] = await tx
+    .select({ id: workLinks.id })
+    .from(workLinks)
+    .where(and(eq(workLinks.runId, found.run.id), eq(workLinks.kind, 'run'), isNull(workLinks.supersededAt)))
+    .limit(1);
+  if (link) return true;
+  const installations = [found.installation.id, ...(found.installation.companionOf ? [found.installation.companionOf] : [])];
+  const [given] = await tx
+    .select({ id: handoffs.id })
+    .from(handoffs)
+    .where(
+      and(
+        inArray(handoffs.installationId, installations),
+        inArray(handoffs.state, ['accepted', 'in_progress', 'needs_attention']),
+      ),
+    )
+    .limit(1);
+  return Boolean(given);
+}
+
 async function runForOwnerLocked(db: Db, runId: string, userId: string) {
   const rows = await db
     .select({ run: agentRuns, installation: agentInstallations, owner: users, project: projects })
@@ -242,7 +275,7 @@ async function runForOwnerLocked(db: Db, runId: string, userId: string) {
     .innerJoin(agentInstallations, eq(agentRuns.installationId, agentInstallations.id))
     .innerJoin(users, eq(agentInstallations.userId, users.id))
     .leftJoin(projects, eq(agentRuns.projectId, projects.id))
-    .where(and(eq(agentRuns.id, runId), eq(agentInstallations.userId, userId)))
+    .where(and(eq(agentRuns.id, runId), eq(agentInstallations.userId, userId), sql`exists (select 1 from ${memberships} current_member where current_member.team_id=${agentRuns.teamId} and current_member.user_id=${agentInstallations.userId})`))
     .for('no key update', { of: agentRuns });
   return rows[0];
 }
@@ -352,7 +385,8 @@ export async function startAgentRun(
   if (!existingInstallation) return { error: 'Unknown or revoked agent installation.' } as const;
   const access = await teamForUser(db, userId, input.team);
   if (!access) return { error: `You are not a member of team "${input.team}".` } as const;
-  if ((await effectiveLimits(db, access.team)).fleet !== 'full') return { error: 'Starting new runs requires an active fleet entitlement. Existing work can still be finished or handed off.' } as const;
+  const refusal = await runStartRefusal(db, access.team);
+  if (refusal) return refusal;
 
   // A run for a work item. Its scope is read here, without a lock, only to know
   // which project counter the link will take last; everything that decides is
@@ -726,6 +760,7 @@ async function conflictsForRun(db: Db, found: RunOwner, runId: string, claims: W
     .where(
       and(
         ne(agentRuns.id, runId),
+        sql`exists (select 1 from ${memberships} current_member where current_member.team_id=${agentRuns.teamId} and current_member.user_id=${agentInstallations.userId})`,
         eq(agentRuns.teamId, found.run.teamId),
         inArray(agentRuns.status, ACTIVE),
         gt(workClaims.leaseExpiresAt, new Date()),
@@ -1131,6 +1166,16 @@ export async function heartbeatAgentRun(
       .update(agentInstallations)
       .set({ lastSeenAt: now })
       .where(eq(agentInstallations.id, found.installation.id));
+    // The run just stopped for a person. Its human hears about it only if it
+    // said it is blocked, or it is doing work somebody gave it, and only if it
+    // is still stopped ten minutes later (`queueAgentWaiting`): the hook marks
+    // every turn end `waiting`, and a person at the keyboard needs no mail.
+    const stoppedBefore = found.run.status === 'waiting' || found.run.status === 'blocked';
+    if (!stoppedBefore && (nextStatus === 'waiting' || nextStatus === 'blocked')) {
+      if (nextStatus === 'blocked' || (await runIsOnGivenWork(tx, found))) {
+        await queueAgentWaiting(tx, { userId: found.installation.userId, teamId: found.run.teamId, runId, now });
+      }
+    }
     // A heartbeat means the run is alive, so its scope is alive too. Renewing only
     // when the caller resends `claims` let a well-behaved agent keep the run active
     // while its leases quietly expired — the collision vanished from the agent map
@@ -1227,7 +1272,8 @@ export async function guardRunWrite(
     if (!team) return undefined;
     let reason: string | undefined;
     const identity = canonicalRepositoryIdentity(input.repositoryIdentity);
-    if (!identity || identity !== found.project?.repositoryIdentity || input.worktree !== found.run.worktree) reason = 'checkout_mismatch';
+    if (!found.project?.repositoryIdentity) reason = 'project_repository_unbound';
+    else if (!identity || identity !== found.project.repositoryIdentity || input.worktree !== found.run.worktree) reason = 'checkout_mismatch';
     const policy = await effectivePolicy(tx, userId, { team: team.slug, project: found.project?.name, projectId: found.run.projectId });
     if ('error' in policy || policy.projectId !== found.run.projectId) reason = 'policy_unavailable';
     const held = await tx.select().from(workClaims).where(and(eq(workClaims.runId, runId), eq(workClaims.source, 'planned')));
@@ -1277,6 +1323,9 @@ export async function guardRunWrite(
     // run finished on this ground", so it could not say who it was waiting for
     // (T3 Mac round, 2026-09-23).
     if (blocking.length) reason = 'work_conflict';
+    const conflictRuns = [...new Set(blocking.map((c) => c.existing.runId))];
+    const ownConflicts = conflictRuns.length ? await tx.select({ id: agentRuns.id }).from(agentRuns)
+      .where(and(inArray(agentRuns.id, conflictRuns), eq(agentRuns.installationId, found.installation.id))) : [];
     const allowed = !reason;
     if (allowed) await replaceRunClaimsForFound(tx, found, claims, claimLeaseMinutes);
     await addAgentEvent(tx, runId, 'write_guard_decision', {
@@ -1285,7 +1334,8 @@ export async function guardRunWrite(
       waitingRunIds: [...new Set(waiting.map((c) => c.existing.runId))],
     });
     return { allowed, reason: reason ?? 'scope_reserved', runId,
-      conflictRuns: [...new Set(blocking.map((c) => c.existing.runId))],
+      conflictRuns,
+      ownConflictRuns: ownConflicts.map((row) => row.id),
       // Who holds the ground, so the stopped agent can tell its human a name
       // rather than a run id (measured 2026-09-19: "the hook did not say"), what
       // that run is doing and when its hold lapses — one describeHolder, so this
@@ -1305,6 +1355,12 @@ export async function guardRunWrite(
         'error' in policy
           ? []
           : parseContentRules(policy.document.permissions.deny).map((rule) => rule.rule),
+      // The published `command:` deny lines, verbatim, for the hook's shell
+      // guard to cache: it checks shell commands locally without asking.
+      commandRules:
+        'error' in policy
+          ? []
+          : parseCommandRules(policy.document.permissions.deny).map((rule) => rule.rule),
     };
   });
 }

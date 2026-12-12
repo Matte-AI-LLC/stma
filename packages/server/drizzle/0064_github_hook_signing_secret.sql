@@ -1,0 +1,1 @@
+ALTER TABLE "teams" ADD COLUMN "github_hook_secret" text;

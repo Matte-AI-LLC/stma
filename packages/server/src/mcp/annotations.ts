@@ -23,15 +23,20 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
  * entry states it. `idempotentHint` is set only where a repeat is answered as a
  * replay by construction.
  *
+ * A read states `destructiveHint: false` as well (2026-12-01). MCP reads the
+ * hint only when `readOnlyHint` is false, but OpenAI's plugin guidelines ask
+ * for all three hints as an explicit true or false on every tool, and saying it
+ * costs a reader that ignores it nothing.
+ *
  * A tool cannot register without an entry and a title: `requireAnnotations`
  * throws when the server is built, and layers.test.ts holds these keys to the
  * pinned tool list.
  */
 export type ToolHints =
-  | { readOnlyHint: true; openWorldHint: boolean }
+  | { readOnlyHint: true; destructiveHint: false; openWorldHint: boolean }
   | { readOnlyHint: false; destructiveHint: true; openWorldHint: boolean; idempotentHint?: true };
 
-const read = (openWorld = false): ToolHints => ({ readOnlyHint: true, openWorldHint: openWorld });
+const read = (openWorld = false): ToolHints => ({ readOnlyHint: true, destructiveHint: false, openWorldHint: openWorld });
 const write = (openWorld = false, idempotent = false): ToolHints => ({
   readOnlyHint: false,
   destructiveHint: true,
@@ -44,6 +49,7 @@ export const TOOL_ANNOTATIONS: Readonly<Record<string, ToolHints>> = {
   whoami: read(),
   list_teammates: read(),
   list_projects: read(),
+  create_project: write(false, true),
   onboard_repo: read(),
   create_invite: write(),
   // snapshots and environment
@@ -69,7 +75,11 @@ export const TOOL_ANNOTATIONS: Readonly<Record<string, ToolHints>> = {
   finish_run: write(true),
   list_active_agents: read(),
   get_policy: read(),
+  // a change already in place publishes no version, so a repeat changes nothing
+  publish_policy: write(false, true),
   get_workflow: read(),
+  // a flow saved as it already stands saves nothing, so a repeat changes nothing
+  publish_workflow: write(false, true),
   get_evidence: read(),
   list_issues: read(true),
   list_clickup_tasks: read(true),
@@ -84,6 +94,13 @@ export const TOOL_ANNOTATIONS: Readonly<Record<string, ToolHints>> = {
   get_knowledge: read(),
   report_knowledge_receipt: write(),
   propose_knowledge: write(),
+  publish_knowledge: write(false, true),
+  // project notes: a note is replayed by its request id; reading moves only
+  // this connection's read marker
+  share_project_note: write(false, true),
+  list_project_notes: read(),
+  // where the work in a project stands: reads only, marks nothing read
+  get_continuation: read(),
   // native work: every write is replayed by its request id, and `assign` (an
   // update_work operation) notifies the owner of the agent it names
   list_work: read(),
@@ -99,6 +116,11 @@ export const TOOL_ANNOTATIONS: Readonly<Record<string, ToolHints>> = {
   dispatch_work: write(true, true),
   get_execution: read(),
   cancel_execution: write(true, true),
+  // access management: reading and previewing change nothing; an applied plan
+  // is replayed by its request id
+  get_access: read(),
+  preview_access_change: read(),
+  apply_access_change: write(false, true),
 };
 
 /**

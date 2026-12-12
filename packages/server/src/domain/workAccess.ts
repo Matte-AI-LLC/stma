@@ -1,6 +1,6 @@
-import { and, eq, inArray, isNull, notInArray, or } from 'drizzle-orm';
+import { and, eq, exists, gt, inArray, isNotNull, isNull, notInArray, or, sql } from 'drizzle-orm';
 import type { Db } from '../db';
-import { agentInstallations, agentRuns, handoffs, memberships, workLinks } from '../db/schema';
+import { agentInstallations, agentRuns, handoffs, memberships, tokens, workLinks } from '../db/schema';
 import { authorizeSecurity, currentSecurityPrincipal, membershipUser } from '../lib/securityHooks';
 import { collaborationAccess } from './collaboration';
 import { adapterListeningFor } from './companions';
@@ -57,10 +57,60 @@ export function createdWork(principal: WorkPrincipal, work: WorkItemRow): boolea
 
 /**
  * An agent's own draft, while it is still a draft: the one place an agent may
- * write a contract. Once a person has moved it on, it is the person's.
+ * write a contract. Once it is ready, further contract changes belong to a person.
  */
 export function isOwnDraft(principal: WorkPrincipal, work: WorkItemRow): boolean {
   return principal.kind === 'agent' && work.state === 'draft' && createdWork(principal, work);
+}
+
+/**
+ * An owner's ordinary workspace-capable agent may finish planning its own
+ * draft. This is only draft -> ready, never general contract authority or a
+ * person's acceptance. Callers supply access freshly read under the Work
+ * locks for a mutation; read models use the same check as an advisory hint.
+ * The composition gets an explicit capability check rather than inheriting
+ * a human browser permission from the account behind the credential.
+ */
+export async function mayReadyOwnDraft(
+  db: Db,
+  principal: WorkPrincipal,
+  access: WorkAccess,
+  work: WorkItemRow,
+): Promise<boolean> {
+  if (
+    principal.kind !== 'agent' || access.role !== 'owner' ||
+    !isOwnDraft(principal, work) || work.archivedAt ||
+    principal.grant.scope === 'project' || principal.grant.execution ||
+    (principal.grant.accessMode !== undefined && principal.grant.accessMode !== 'standard')
+  ) return false;
+  const grant = principal.grant;
+  if (
+    principal.tokenId !== grant.tokenId || principal.installationId !== grant.installationId ||
+    (grant.scope === 'personal' && (grant.teamId !== null || grant.projectId !== null)) ||
+    (grant.scope === 'team' && (grant.teamId !== work.teamId || grant.projectId !== null))
+  ) return false;
+  if (await authorizeSecurity(db, 'project_plan', {
+    team_id: work.teamId,
+    project_id: work.projectId,
+    user_id: principal.userId,
+  })) return false;
+  // HTTP authentication can precede a wait for the Work locks. Re-read this
+  // narrow capability's persisted credential there, without taking token or
+  // installation locks after Work. PostgreSQL's transaction time would retain
+  // an already-expired credential while a command waits, so use the live clock.
+  const [credential] = await db.select({ id: tokens.id }).from(tokens).where(and(
+    eq(tokens.id, grant.tokenId), eq(tokens.userId, principal.userId),
+    eq(tokens.scope, grant.scope), eq(tokens.accessMode, 'standard'),
+    grant.scope === 'personal' ? isNull(tokens.teamId) : eq(tokens.teamId, work.teamId),
+    isNull(tokens.projectId), isNull(tokens.revokedAt),
+    or(isNull(tokens.expiresAt), gt(tokens.expiresAt, sql`clock_timestamp()`)),
+    or(isNull(tokens.setupExpiresAt), isNotNull(tokens.activatedAt)),
+    principal.installationId ? exists(db.select({ id: agentInstallations.id }).from(agentInstallations).where(and(
+      eq(agentInstallations.id, principal.installationId), eq(agentInstallations.userId, principal.userId),
+      eq(agentInstallations.tokenId, grant.tokenId), isNull(agentInstallations.revokedAt),
+    ))) : undefined,
+  )).limit(1);
+  return Boolean(credential);
 }
 
 /** Handoff states in which an assignment or handoff is still somebody's open work. */

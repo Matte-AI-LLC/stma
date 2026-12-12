@@ -35,7 +35,7 @@ const AUTH_PILL: Record<string, string> = {
 
 const ADAPTER_WORDS: Record<string, string> = {
   not_applicable: 'not applicable',
-  installed_by_connect: 'installed by stma connect',
+  setup_redeemed: 'terminal setup code redeemed',
   paired: 'paired',
   not_reported: 'none reported',
   unpaired_adapter: 'adapter not paired',

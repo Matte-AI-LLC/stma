@@ -156,7 +156,7 @@ attentionRoutes.get('/app/teams/:slug/attention', async (c) => {
             : `${reading.ended} run${reading.ended === 1 ? '' : 's'} that reported an overlap in the last ${reading.endedDays} days ${reading.ended === 1 ? 'has' : 'have'} since ended. No action. `}
           {reading.ended > 0 ? (
             <>
-              <a href={`/app/teams/${access.team.slug}/governance`}>Open Governance (read only)</a> ·{' '}
+              <a href={`/app/teams/${access.team.slug}/governance`}>Open Policy (read only)</a> ·{' '}
               <a href={`/app/handoffs?team=${access.team.slug}`}>Open Dispatched (read only)</a>
             </>
           ) : null}

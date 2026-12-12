@@ -18,7 +18,7 @@ import {
 import { DAY_MS, MONTH_MS, readCounters } from '../lib/counters';
 import { DEVICE_WINDOW_DAYS, deviceWindowStart } from '../lib/devices';
 import { PLANS, planName, type PlanId, type PlanLimits } from '../lib/entitlements';
-import { activePlanGrants } from '../lib/planGrants';
+import { activePlanGrants, grantAppliesToPlan } from '../lib/planGrants';
 import { humanMembership } from '../lib/seats';
 
 /**
@@ -289,7 +289,8 @@ export async function betaLedger(db: Db, limit = BETA_LEDGER_MAX): Promise<BetaL
   for (const r of deviceRows) deviceMap.set(r.id, Math.max(deviceMap.get(r.id) ?? 0, r.v));
 
   const workspaces = shown.map((row) => {
-    const grant = grants.get(row.id) ?? null;
+    const candidate = grants.get(row.id);
+    const grant = candidate && grantAppliesToPlan(candidate.plan, row.plan) ? candidate : null;
     // Where it stands the moment the flag is unset. `planName` sends an id
     // nobody recognises to free, the way `planLimits` and the sweep read it.
     const landsOn = (grant?.plan ?? planName(row.plan)) as PlanId;

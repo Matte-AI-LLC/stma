@@ -5,7 +5,7 @@ import os from 'node:os';
 import type { ExecutionClaimDto, ExecutionEventInput, ExecutionHeartbeatDto, ExecutionJobDto, ExecutionLeaseInput, ExecutionTargetDto } from '@bridge/shared';
 import { executionConfigureSchema } from '@bridge/shared';
 import { nativeHookCommand } from './nativeInstall.js';
-import { runWorkerHook, workerAttemptRequest, workerStartRequest, type WorkerHookContext, type WorkerHookState } from './workerHook.js';
+import { runWorkerHook, workerAttemptRequest, WorkerRequestError, workerStartRequest, type WorkerHookContext, type WorkerHookState } from './workerHook.js';
 import { inspectWorkerRuntime, launchWorkerRuntime, nativeWorkerExecutable, verifyWorkerApiAuth, WORKER_MCP_ALIAS, type RuntimeLaunch, type RuntimeObservation, type WorkerRuntimeHandle } from './workerRuntime.js';
 import { acquireWorkerLock, canonicalCheckout, checkoutFingerprint, ensureWorkerPrivateDirectory, prepareWorkerDirectory, readWorkerJson, signalWorker, workerControl, workerDirectory, writeWorkerJson, type WorkerConfig, type WorkerJournal } from './workerState.js';
 import { linuxWorkerService, macWorkerService, windowsWorkerService } from './workerService.js';
@@ -20,6 +20,35 @@ function serverOrigin(value: string): string {
   const url = new URL(value);
   if (url.username || url.password || url.search || url.hash || url.pathname !== '/' || (url.protocol !== 'https:' && !(url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname)))) throw new Error('Select an HTTPS server origin (HTTP is allowed only on loopback).');
   return url.origin;
+}
+type WorkerCredential = { server: string; token: string };
+/**
+ * A browser-approved profile's access token lasts an hour, and a worker runs for longer. STMA
+ * answers 401 before it writes anything, so the request is sent once more with a freshly resolved
+ * credential. A revoked connection is refused again, and that refusal reaches the caller.
+ */
+export function refreshingWorkerRequest(initial: WorkerCredential, resolve: () => Promise<WorkerCredential>, send: typeof workerAttemptRequest = workerAttemptRequest): WorkerRequest {
+  let current = initial;
+  return async <T>(endpoint: string, body?: unknown): Promise<T> => {
+    try { return await send<T>(current, endpoint, body); }
+    catch (error) {
+      if (!(error instanceof WorkerRequestError) || error.status !== 401) throw error;
+      let fresh: WorkerCredential;
+      try { fresh = await resolve(); } catch { throw error; }
+      if (serverOrigin(fresh.server) !== serverOrigin(current.server)) throw new Error('Worker credential server changed.');
+      if (fresh.token === current.token) throw error;
+      current = fresh;
+      return await send<T>(current, endpoint, body);
+    }
+  };
+}
+/**
+ * The status of a claim the server definitely refused: it answered with a 4xx other than 408 or
+ * 429, so nothing was leased. Anything else (no answer, a timeout, 408, 429, 5xx) may be temporary.
+ */
+function claimRefusal(error: unknown): number | undefined {
+  if (!(error instanceof WorkerRequestError)) return undefined;
+  return error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429 ? error.status : undefined;
 }
 export function installWorkerHookRuntime(directory: string, sourceFile: string): string {
   const source = readFileSync(sourceFile);
@@ -79,18 +108,24 @@ export interface WorkerDependencies {
   buildStartRequest?: (context: WorkerHookContext) => Record<string, unknown>;
   codexHome?: string;
   pollMs?: number;
+  /** One operator-facing line; never a credential, server answer body or runtime output. */
+  log?: (line: string) => void;
 }
-/** Single-checkout foreground owner. No automatic recovery or execution retry. */
+/** Single-checkout foreground owner. No automatic recovery or execution retry; a failed claim started nothing and is polled again. */
 export async function superviseWorker(config: WorkerConfig, directory: string, dependencies: WorkerDependencies): Promise<void> {
   if (canonicalCheckout(config.checkout) !== config.checkout || checkoutFingerprint(config.checkout) !== config.fingerprint) throw new Error('Configured checkout identity changed.');
   if (!dependencies.apiKey) throw new Error('Explicit provider API key is absent.');
   if (config.runtime === 'codex-read-only-v1') codexWorkerModel(config.codexModel);
   const previous = readWorkerJson<WorkerJournal>(path.join(directory, 'journal.json'));
-  if (previous && !['idle', 'terminal'].includes(previous.phase)) throw new Error('Unresolved execution: checkout is quarantined. Use a new dedicated checkout.');
+  // `claiming` records no attempt identity and nothing is spawned before `spawn_intent`, so no
+  // process of this worker can exist. The owner lock below still refuses a second live owner.
+  if (previous && !['idle', 'claiming', 'terminal'].includes(previous.phase)) throw new Error('Unresolved execution: checkout is quarantined. Use a new dedicated checkout.');
   const owner = randomUUID(); const release = acquireWorkerLock(directory, owner);
   const now = dependencies.now ?? Date.now; const sleep = dependencies.wait ?? wait;
   const random = dependencies.random ?? Math.random;
+  const log = dependencies.log ?? ((line: string) => console.error(line));
   let emptyPolls = 0;
+  let failedClaims = 0;
   let keepLock = false;
   const journal = (phase: WorkerJournal['phase'], values: Partial<WorkerJournal> = {}) => writeWorkerJson(path.join(directory, 'journal.json'), { schema: 1, workerId: owner, phase, updatedAt: new Date(now()).toISOString(), ...values });
   writeWorkerJson(path.join(directory, 'control.json'), { owner, command: 'run' });
@@ -105,7 +140,25 @@ export async function superviseWorker(config: WorkerConfig, directory: string, d
       journal('claiming');
       let claimed: ExecutionClaimDto | { job: null };
       try { claimed = await dependencies.request('/api/agent/worker/claim', { target_id: config.targetId, worker_id: owner }); }
-      catch { keepLock = true; journal('quarantined', { reason: 'claim_response_unknown' }); return; }
+      catch (error) {
+        // A failed claim started nothing here: no attempt identity or credential arrived, so no
+        // process can exist and the checkout stays usable. A lease the server granted while its
+        // answer was lost expires there and is marked lost by the server, not by this worker.
+        const refused = claimRefusal(error);
+        if (refused !== undefined) {
+          journal('idle', { reason: 'claim_refused' });
+          throw new Error(refused === 401
+            ? 'The server no longer accepts this worker\'s connection (HTTP 401). No execution started and this checkout stays usable. Reconnect the checkout\'s STMA profile, then run stma worker start again.'
+            : `The server refused this worker's claim (HTTP ${refused}). No execution started and this checkout stays usable. Check the target on Agent connections, then run stma worker start again.`);
+        }
+        journal('idle', { reason: 'claim_unavailable' });
+        if (failedClaims === 0) log(`Claim request failed (${error instanceof WorkerRequestError ? `HTTP ${error.status}` : 'no answer'}). No execution started; polling again with backoff.`);
+        const backoff = Math.min((dependencies.pollMs ?? 5_000) * 2 ** failedClaims, 30_000);
+        failedClaims = Math.min(failedClaims + 1, 16);
+        await sleep(backoff + Math.floor(Math.max(0, Math.min(0.999999, random())) * 500));
+        continue;
+      }
+      if (failedClaims > 0) { log('Claim requests are answered again; polling resumed.'); failedClaims = 0; }
       if (!claimed.job) {
         journal('idle');
         const backoff = Math.min((dependencies.pollMs ?? 5_000) * 2 ** emptyPolls, 30_000);
@@ -342,7 +395,7 @@ export async function workerCommand(action: string | undefined, flags: WorkerFla
   if (!existing) throw new Error('Configure this dedicated checkout first.');
   const approved = await options.connect(existing.profile, existing.server);
   if (serverOrigin(approved.server) !== existing.server) throw new Error('Worker credential server changed.');
-  const request: WorkerRequest = (endpoint, body) => workerAttemptRequest(approved, endpoint, body);
+  const request = refreshingWorkerRequest(approved, () => options.connect(existing.profile, existing.server));
   if (action === 'disable') {
     if (existsSync(path.join(directory, 'owner.lock'))) signalWorker(directory, 'disable');
     await request('/api/agent/worker/disable', { target_id: existing.targetId }); console.log('Target disabled. Running process cancellation remains pending until observed.'); return;

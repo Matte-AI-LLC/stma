@@ -241,8 +241,8 @@ it('answers a mixed collision with one story through the tool', async () => {
   expect(mixed.data.conflicts.map((c: any) => c.rightOfWay).sort()).toEqual(['theirs', 'yours']);
   const advice = mixed.data.conflictAdvice as string;
   // Both halves, both named, and the one that says "carry on" says where.
-  expect(advice).toContain('The ground to leave alone is public/app.js');
-  expect(advice).toContain('You were first on public/styles.css');
+  expect(advice).toContain('The ground to leave alone is "public/app.js"');
+  expect(advice).toContain('You were first on "public/styles.css"');
   expect(advice).not.toContain('Do not stop on its account');
   expect(advice.indexOf('leave alone')).toBeLessThan(advice.indexOf('You were first'));
 

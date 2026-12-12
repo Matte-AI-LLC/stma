@@ -2,14 +2,21 @@ import { randomUUID } from 'node:crypto';
 import { WORK_ARTIFACT_KINDS, WORK_PRIORITIES, WORK_RISK_TIERS } from '@bridge/shared';
 import type { Child } from 'hono/jsx';
 import { timeAgo } from '../lib/format';
-import { connectionsHref } from '../lib/scope';
-import { PERSON_BLOCKER_KINDS, CRITERION_KINDS, EDIT_SPARE_ROWS, PROVIDERS, rowField, type CriterionRow } from '../lib/workForm';
+import { connectionsHref, sectionHref } from '../lib/scope';
+import {
+  PERSON_BLOCKER_KINDS, CRITERION_KINDS, EDIT_SPARE_ROWS, MAX_CRITERIA_FORM_ROWS,
+  NEW_CRITERIA_ROWS, PROVIDERS, rowField, type CriterionRow,
+} from '../lib/workForm';
 import type { WorkExecutionRow } from '../lib/workExecution';
 import type { QueueRow, WorkQueue } from '../lib/workQueue';
 import type { User } from '../types';
+import type { HarnessView } from '../domain/harnessView';
+import { AgentAssist } from './AgentAssist';
 import { Band, Field, PageHead, teamTrail, scopedTrail } from './Console';
 import { FlowEmpty } from './ProductFlow';
 import { AppLayout } from './Layout';
+import { CriterionNext, HandoverCard, SOURCE_TAG, StartCard } from './WorkHarness';
+import { RESULT_LABEL, RESULT_PILL } from './workWords';
 
 /**
  * The Work pages: the project's list, the workspace queue, the New work form and
@@ -53,21 +60,6 @@ const STATE_PILL: Record<string, string> = {
 export const StatePill = ({ state }: { state: string }) => (
   <span class={`pill ${STATE_PILL[state] ?? 'pill-muted'}`}>{STATE_LABEL[state] ?? state}</span>
 );
-
-const RESULT_PILL: Record<string, string> = {
-  pass: 'pill-active',
-  fail: 'pill-danger',
-  unknown: 'pill-muted',
-  stale: 'pill-warn',
-  inconclusive: 'pill-warn',
-};
-const RESULT_LABEL: Record<string, string> = {
-  pass: 'Passes',
-  fail: 'Fails',
-  unknown: 'Unknown',
-  stale: 'Stale',
-  inconclusive: 'Inconclusive',
-};
 
 const REASON_TEXT: Record<string, string> = {
   no_delivery: 'No delivery has been submitted.',
@@ -198,7 +190,7 @@ export class Typed {
     let most = -1;
     for (const name of Object.keys(held.typed)) {
       const match = /^c(\d+)_/.exec(name);
-      if (match) most = Math.max(most, Number(match[1]));
+      if (match && Number(match[1]) < MAX_CRITERIA_FORM_ROWS) most = Math.max(most, Number(match[1]));
     }
     return most + 1;
   }
@@ -234,8 +226,9 @@ export function refillCriteria(
   refused: Refused | undefined,
   formId: string,
 ): { refused: Refused | undefined; rows: (CriterionRow | undefined)[]; count: number; dropped: DroppedRow[] } {
+  const capacity = Math.max(NEW_CRITERIA_ROWS, current.length + EDIT_SPARE_ROWS);
   if (!refused || refused.formId !== formId) {
-    return { refused, rows: [...current], count: current.length + EDIT_SPARE_ROWS, dropped: [] };
+    return { refused, rows: [...current], count: capacity, dropped: [] };
   }
   const posted = new Map<number, Record<string, string>>();
   const typed: Record<string, string> = {};
@@ -246,6 +239,7 @@ export function refillCriteria(
       continue;
     }
     const index = Number(match[1]);
+    if (index >= MAX_CRITERIA_FORM_ROWS) continue;
     posted.set(index, { ...(posted.get(index) ?? {}), [match[2]!]: value });
   }
   const byId = new Map(current.map((row) => [row.id, row]));
@@ -291,7 +285,7 @@ export function refillCriteria(
   return {
     refused: { ...refused, typed },
     rows: entries.map((entry) => entry.row),
-    count: entries.length,
+    count: Math.max(capacity, entries.length),
     dropped,
   };
 }
@@ -328,6 +322,7 @@ export const RefusalBand = ({ refused }: { refused: Refused }) => (
 
 /** What a one-shot `?ok=` word says. A closed set: the address never supplies a sentence. */
 export const OK_TEXT: Record<string, string> = {
+  linked: 'Record linked. Earlier links remain in the history when corrected.',
   created: 'Work item created as a draft.',
   patched: 'Saved.',
   unchanged: 'Nothing changed: what you saved is what the work already holds, so nothing was recorded.',
@@ -344,11 +339,13 @@ export const OK_TEXT: Record<string, string> = {
   dependency_removed: 'Dependency removed.',
   blocker_set: 'Blocker recorded.',
   blocker_resolved: 'Blocker resolved.',
-  assigned: 'Assignment sent. The agent\'s prompt hook will announce it where the hooks are installed.',
+  assigned: 'Assignment sent. A paired prompt hook can announce it when loaded and trusted; STMA has not observed delivery. The agent can also read its STMA inbox.',
   assigned_quiet:
     'Assignment sent. No paired hook will announce it, so tell the agent to read its STMA inbox.',
   assigned_own_hook:
-    'Assignment sent. This agent was connected with stma connect, so its own prompt hook announces the work at its next prompt where those hooks are still installed; STMA does not see whether they are.',
+    'Assignment sent. This agent redeemed a stma connect code. Its prompt hook can announce the work at the next prompt if installed, loaded and trusted; STMA has not verified those local steps. The agent can also read its STMA inbox.',
+  assigned_redacted:
+    'Assignment sent with sensitive-looking text redacted. Review the assignment thread before relying on its instructions; ask the agent to read its STMA inbox.',
   accepted: 'Accepted. This records your decision on this delivery; nothing is merged or deployed by it.',
   changes_requested: 'Changes requested. The work is back in progress.',
   external_attached: 'Tied to the GitHub issue. STMA reads it and never writes to it.',
@@ -845,6 +842,42 @@ export interface ContractValues {
   independent: boolean;
 }
 
+/** A value a form offers, and what a person reads it as (`domain/formOptions.ts`). */
+export interface Choice {
+  value: string;
+  label: string;
+}
+
+/**
+ * What the Work forms can offer instead of asking for a typed value
+ * (2026-12-03): the names providers reported, the labels in use, the other
+ * work a dependency may name and the records a link may name. Each list is a
+ * suggestion; the write checks what it is sent exactly as before.
+ */
+export interface WorkFormOptions {
+  subjects: Choice[];
+  labels: string[];
+  dependencies?: Choice[];
+  linkable?: { kind: string; id: string; label: string }[];
+  suggestedHandoffs?: { handoffId: string; sessionId: string; title: string }[];
+}
+
+/** The datalist the provider-check name fields point at. */
+const SUBJECTS_LIST = 'wk-subjects';
+
+/** Suggestions for a text field: it still takes any value, and offers these. */
+const Suggestions = ({ id, options }: { id: string; options: readonly Choice[] }) => (
+  <datalist id={id}>
+    {options.map((option) => (
+      <option value={option.value}>{option.label}</option>
+    ))}
+  </datalist>
+);
+
+/** A labels field's help, naming the labels this project already uses. */
+const labelsHelp = (base: string, used: readonly string[] | undefined) =>
+  used?.length ? `${base} Already used here: ${used.join(', ')}.` : base;
+
 /** A rule too rich for the four choices, in words, so "keep" says what it keeps. */
 function ruleWords(rule: unknown): string {
   const r = rule as {
@@ -880,6 +913,7 @@ const CriteriaRows = ({
   count,
   typed,
   dropped = [],
+  subjects = false,
 }: {
   formId: string;
   rows: readonly (CriterionRow | undefined)[];
@@ -887,107 +921,132 @@ const CriteriaRows = ({
   typed: Typed;
   /** Rows of a refused form whose criterion the contract no longer has (`refillCriteria`). */
   dropped?: readonly DroppedRow[];
-}) => (
-  <div class="wk-crits">
-    {dropped.length ? (
-      <p class="small wk-tight">
-        Removed from the contract since you opened this form, so not kept here as{' '}
-        {dropped.length === 1 ? 'a criterion' : 'criteria'}:{' '}
-        {dropped.map((row, index) => (
-          <>
-            {index ? '; ' : ''}
-            <span class="mono">{row.id}</span>
-            {row.text ? <> (what you had: {cut(row.text, 160)})</> : null}
-          </>
-        ))}
-        . Add {dropped.length === 1 ? 'it' : 'them'} again as a new criterion if still needed.
-      </p>
-    ) : null}
-    {Array.from({ length: count }, (_, index) => {
-      const row = rows[index];
-      const f = (name: string) => rowField(index, name);
-      const id = typed.v(formId, f('id'), row?.id ?? '');
-      const kind = typed.v(formId, f('kind'), row?.kind ?? 'agent_report');
-      const keep = typed.v(formId, f('keep'), row?.keep ?? '');
-      return (
-        <fieldset class="wk-crit">
-          <legend>
-            Criterion {index + 1}
-            {id ? <span class="mono muted"> · {id}</span> : null}
-          </legend>
-          <Hidden name={f('id')} value={id} />
-          <Hidden name={f('keep')} value={keep} />
+  /** Whether the page carries the SUBJECTS_LIST datalist of reported names. */
+  subjects?: boolean;
+}) => {
+  const posted = typed.rows(formId) ?? 0;
+  let visible = 1;
+  const fields = Array.from({ length: count }, (_, index) => {
+    const row = rows[index];
+    const f = (name: string) => rowField(index, name);
+    const id = typed.v(formId, f('id'), row?.id ?? '');
+    const text = typed.v(formId, f('text'), row?.text ?? '');
+    const kind = typed.v(formId, f('kind'), row?.kind ?? 'agent_report');
+    const keep = typed.v(formId, f('keep'), row?.keep ?? '');
+    const provider = typed.v(formId, f('provider'), row?.provider || 'github');
+    const subject = typed.v(formId, f('subject'), row?.subject ?? '');
+    const required = !row && index >= posted ? true : typed.on(formId, f('required'), row?.required ?? true);
+    // Empty rows from the no-script form may also have been posted. Reveal
+    // through the last stored or edited row, preserving numbering on refusal.
+    if (id || text || kind !== 'agent_report' || subject || provider !== 'github' || !required) visible = index + 1;
+    return (
+      <fieldset class="wk-crit">
+        <legend>
+          Criterion {index + 1}
+          {id ? <span class="mono muted"> · {id}</span> : null}
+        </legend>
+        <Hidden name={f('id')} value={id} />
+        <Hidden name={f('keep')} value={keep} />
+        <div class="field">
+          <label for={`${formId}-${f('text')}`}>
+            What must be true{' '}
+            <span class={`fmark ${row?.id ? 'fmark-req' : 'fmark-opt'}`}>{row?.id ? 'required' : 'optional'}</span>
+          </label>
+          <textarea class="in" id={`${formId}-${f('text')}`} name={f('text')} rows={2} maxlength={1000}>
+            {text}
+          </textarea>
+        </div>
+        <div class="wk-crit-row">
+          <label class="wk-check">
+            <input type="checkbox" name={f('required')} checked={required} />
+            Required for acceptance
+          </label>
           <div class="field">
-            <label for={`${formId}-${f('text')}`}>
-              What must be true{' '}
-              <span class={`fmark ${row?.id ? 'fmark-req' : 'fmark-opt'}`}>{row?.id ? 'required' : 'optional'}</span>
-            </label>
-            <textarea class="in" id={`${formId}-${f('text')}`} name={f('text')} rows={2} maxlength={1000}>
-              {typed.v(formId, f('text'), row?.text ?? '')}
-            </textarea>
-          </div>
-          <div class="wk-crit-row">
-            <label class="wk-check">
-              <input type="checkbox" name={f('required')} checked={typed.on(formId, f('required'), row?.required ?? true)} />
-              Required for acceptance
-            </label>
-            <div class="field">
-              <label for={`${formId}-${f('kind')}`}>Evidence</label>
-              <select class="in" id={`${formId}-${f('kind')}`} name={f('kind')}>
-                <Options
-                  options={[
-                    ...CRITERION_KINDS,
-                    ...(kind === 'keep' || row?.kind === 'keep'
-                      ? [{ value: 'keep', label: 'Keep the current rule' }]
-                      : []),
-                  ]}
-                  selected={kind}
-                />
-              </select>
-            </div>
-          </div>
-          <div class="wk-crit-row">
-            <div class="field">
-              <label for={`${formId}-${f('provider')}`}>Provider (provider check only)</label>
-              <select class="in" id={`${formId}-${f('provider')}`} name={f('provider')}>
-                <Options options={PROVIDERS} selected={typed.v(formId, f('provider'), row?.provider || 'github')} />
-              </select>
-            </div>
-            <div class="field">
-              <label for={`${formId}-${f('subject')}`}>Workflow or pipeline name (provider check only)</label>
-              <input
-                class="in"
-                id={`${formId}-${f('subject')}`}
-                name={f('subject')}
-                maxlength={200}
-                value={typed.v(formId, f('subject'), row?.subject ?? '')}
-                placeholder="the exact name the provider reports"
+            <label for={`${formId}-${f('kind')}`}>Evidence</label>
+            <select class="in wk-evidence-kind" id={`${formId}-${f('kind')}`} name={f('kind')}>
+              <Options
+                options={[
+                  ...CRITERION_KINDS,
+                  ...(kind === 'keep' || row?.kind === 'keep'
+                    ? [{ value: 'keep', label: 'Keep the current rule' }]
+                    : []),
+                ]}
+                selected={kind}
               />
-            </div>
+            </select>
           </div>
-          {kind === 'keep' && keep ? (
-            <p class="small muted wk-tight">
-              Kept as is: {(() => {
-                try {
-                  return ruleWords((JSON.parse(keep) as { verification_rule?: unknown }).verification_rule);
-                } catch {
-                  return 'a custom rule';
-                }
-              })()}
-              .
-            </p>
-          ) : null}
-          {row?.id ? (
-            <label class="wk-check small">
-              <input type="checkbox" name={f('remove')} checked={typed.on(formId, f('remove'), false)} />
-              Remove this criterion. Its id is never reused, so old evidence keeps its meaning.
-            </label>
-          ) : null}
-        </fieldset>
-      );
-    })}
-  </div>
-);
+        </div>
+        <div class="wk-crit-row wk-provider-fields">
+          <div class="field">
+            <label for={`${formId}-${f('provider')}`}>Provider</label>
+            <select class="in" id={`${formId}-${f('provider')}`} name={f('provider')}>
+              <Options options={PROVIDERS} selected={provider} />
+            </select>
+          </div>
+          <div class="field">
+            <label for={`${formId}-${f('subject')}`}>Workflow or pipeline name</label>
+            <input
+              class="in"
+              id={`${formId}-${f('subject')}`}
+              name={f('subject')}
+              maxlength={200}
+              list={subjects ? SUBJECTS_LIST : undefined}
+              autocomplete="off"
+              value={subject}
+              placeholder={subjects ? 'pick a reported name, or type it exactly' : 'the exact name the provider reports'}
+            />
+          </div>
+        </div>
+        {kind === 'keep' && keep ? (
+          <p class="small muted wk-tight">
+            Kept as is: {(() => {
+              try {
+                return ruleWords((JSON.parse(keep) as { verification_rule?: unknown }).verification_rule);
+              } catch {
+                return 'a custom rule';
+              }
+            })()}
+            .
+          </p>
+        ) : null}
+        {row?.id ? (
+          <label class="wk-check small">
+            <input type="checkbox" name={f('remove')} checked={typed.on(formId, f('remove'), false)} />
+            Remove this criterion. Its id is never reused, so old evidence keeps its meaning.
+          </label>
+        ) : null}
+      </fieldset>
+    );
+  });
+  // The next disclosure is inside the last revealed row so a keyboard user can
+  // add one at a time even when the client script is unavailable.
+  const extra = fields.slice(visible).reduceRight<Child>((next, row, index) => (
+    <details data-more-criteria={index === 0 ? '' : undefined}>
+      <summary class="btn btn-sm">Add criterion</summary>
+      <div class="wk-crits">{row}{next}</div>
+    </details>
+  ), null);
+  return (
+    <div class="wk-crits">
+      {dropped.length ? (
+        <p class="small wk-tight">
+          Removed from the contract since you opened this form, so not kept here as{' '}
+          {dropped.length === 1 ? 'a criterion' : 'criteria'}:{' '}
+          {dropped.map((row, index) => (
+            <>
+              {index ? '; ' : ''}
+              <span class="mono">{row.id}</span>
+              {row.text ? <> (what you had: {cut(row.text, 160)})</> : null}
+            </>
+          ))}
+          . Add {dropped.length === 1 ? 'it' : 'them'} again as a new criterion if still needed.
+        </p>
+      ) : null}
+      {fields.slice(0, visible)}
+      {extra}
+    </div>
+  );
+};
 
 const ContractFields = ({
   formId,
@@ -1121,6 +1180,7 @@ export interface NewWorkProps {
   team: { slug: string; name: string };
   project: { slug: string; name: string };
   members: Member[];
+  options?: WorkFormOptions;
   refused?: Refused;
 }
 
@@ -1137,7 +1197,7 @@ export const NewWorkPage = (p: NewWorkProps) => {
     artifact_kind: '',
     independent: false,
   };
-  const count = typed.rows(id) ?? 8;
+  const count = Math.max(NEW_CRITERIA_ROWS, typed.rows(id) ?? 0);
   return (
     <AppLayout
       user={p.user}
@@ -1152,6 +1212,8 @@ export const NewWorkPage = (p: NewWorkProps) => {
       }
     >
       {p.refused ? <RefusalBand refused={p.refused} /> : null}
+      <div class="edgrid">
+      <div class="col">
       <form method="post" action={base} class="wk-form card card-pad" id={id}>
         <Hidden name="form_id" value={id} />
         <Hidden name="request_id" value={randomUUID()} />
@@ -1189,15 +1251,16 @@ export const NewWorkPage = (p: NewWorkProps) => {
             <input class="in" id={`${id}-due`} name="due" type="date" value={typed.v(id, 'due', '')} />
           </Field>
         </div>
-        <Field id={`${id}-labels`} label="Labels" help="Separated by commas. At most 10.">
+        <Field id={`${id}-labels`} label="Labels" help={labelsHelp('Separated by commas. At most 10.', p.options?.labels)}>
           <input class="in" id={`${id}-labels`} aria-describedby={`${id}-labels-help`} name="labels" value={typed.v(id, 'labels', '')} />
         </Field>
         <h2 class="wk-h">Acceptance criteria</h2>
         <p class="small muted wk-tight">
-          Each criterion says what must be true and what evidence can show it. Leave unused rows empty. A provider check names
-          the exact workflow or pipeline a connected repository reports; an agent's own report never satisfies it.
+          Each criterion says what must be true and what evidence can show it. For a provider check, choose the exact workflow
+          or pipeline a connected repository reports.
         </p>
-        <CriteriaRows formId={id} rows={[]} count={count} typed={typed} />
+        <CriteriaRows formId={id} rows={[]} count={count} typed={typed} subjects={Boolean(p.options?.subjects.length)} />
+        {p.options?.subjects.length ? <Suggestions id={SUBJECTS_LIST} options={p.options.subjects} /> : null}
         <div class="wk-actions">
           <button class="btn btn-primary" type="submit">
             File as draft
@@ -1208,6 +1271,14 @@ export const NewWorkPage = (p: NewWorkProps) => {
         </div>
       </form>
       <ImportForm base={base} members={p.members} user={p.user} typed={typed} />
+      </div>
+      <AgentAssist
+        lead="Your coding agent can file this from the conversation you are having with it, acceptance criteria included."
+        prompt={`File the work we just discussed as STMA work in ${p.project.name} with create_work: a title, the goal, what is out of scope, the paths it touches and how to tell it is done. Leave it as a draft for me to read.`}
+        tools={['create_work']}
+        who="Any agent connected to this project can file a draft. It is ready, and can be assigned, once it has an owner, an acceptor, a goal, a target kind and a criterion; filing starts no agent."
+      />
+      </div>
     </AppLayout>
   );
 };
@@ -1378,9 +1449,12 @@ export interface DetailProps {
   members: Member[];
   agents: AgentChoice[] | null;
   isAuthority: boolean;
+  options?: WorkFormOptions;
   /** The contract's scope paths as the form edits them. */
   scopePaths: string;
   independent: boolean;
+  /** The harness readings (`domain/harnessView.ts`): Start here, each criterion's next step, the handoff view. */
+  harness?: HarnessView;
   refused?: Refused;
   ok?: string;
 }
@@ -1429,6 +1503,12 @@ function artifactLine(artifact: Rec, index: number): { head: string; version: st
   }
 }
 
+/** The first code artifact's commit of a delivery, shortened, or null for a delivery with none. */
+function deliveryCommit(delivery: Rec): string | null {
+  const code = ((delivery.artifacts as Rec[] | undefined) ?? []).find((artifact) => artifact.kind === 'code');
+  return code?.commit_sha ? String(code.commit_sha).slice(0, 12) : null;
+}
+
 /**
  * The selectors of a criterion's rule, each with the result readiness gave it.
  * Before there is a delivery readiness reads no selector at all, and the rule
@@ -1441,12 +1521,22 @@ function selectorsOf(criterion: Rec, read: Rec | undefined): Rec[] {
   return rule.map((selector, index) => ({ ...selector, result: 'unknown', ...(read_.length === rule.length ? read_[index] : {}) }));
 }
 
+/**
+ * Each selector with whose word it reads (the agent's report, a provider's
+ * observation, a person's check) and, under a result that is not a pass,
+ * STMA's own reading of why. Four kinds of word, never folded into one.
+ */
 const RuleSelectors = ({ selectors }: { selectors: Rec[] }) => (
   <ul class="wk-list">
     {selectors.map((s) => (
       <li>
-        {selectorWords(s as any)}: <span class={`pill ${RESULT_PILL[s.result] ?? 'pill-muted'}`}>{RESULT_LABEL[s.result] ?? 'Unavailable'}</span>
-        {s.detail ? <div class="small muted">{s.detail}</div> : s.reason ? <div class="small muted">{REASON_TEXT[s.reason] ?? s.reason}</div> : null}
+        <span class="muted">{SOURCE_TAG[s.source] ?? s.source}:</span> {selectorWords(s as any)}:{' '}
+        <span class={`pill ${RESULT_PILL[s.result] ?? 'pill-muted'}`}>{RESULT_LABEL[s.result] ?? 'Unavailable'}</span>
+        {s.detail ? (
+          <div class="small muted">STMA: {s.detail}</div>
+        ) : s.reason ? (
+          <div class="small muted">STMA: {REASON_TEXT[s.reason] ?? s.reason}</div>
+        ) : null}
       </li>
     ))}
   </ul>
@@ -1566,6 +1656,118 @@ const REOPEN_WORDS: Record<string, string> = {
     'Reopening it returns it to in progress and clears its acceptance: work that depends on it waits again until a new delivery is accepted.',
   cancelled: 'Reopening it returns it to draft.',
   draft: 'Reopening it brings it back as a draft.',
+};
+
+const LINK_GROUPS = [
+  { kind: 'run', label: 'Runs' },
+  { kind: 'assignment', label: 'Assignments' },
+  { kind: 'handoff', label: 'Handoffs' },
+  { kind: 'knowledge', label: 'Knowledge' },
+] as const;
+
+/** The `record` value that says the record is pasted below rather than listed. */
+export const PASTED_RECORD = 'paste';
+
+/**
+ * Which record a link names, chosen rather than pasted (2026-12-03): the form
+ * asked for a UUID. The list is this project's newest records that no work
+ * holds yet, plus the Knowledge that reaches it; an older record is one
+ * choice away, by its ID. The write checks either the same way, and the
+ * correction a link may be is chosen from this work's own links.
+ */
+const LinkRecordFields = ({
+  typed,
+  choices,
+  links,
+}: {
+  typed: Typed;
+  choices: readonly { kind: string; id: string; label: string }[];
+  links: readonly ExecutionRow[];
+}) => {
+  const record = typed.v('link', 'record', '');
+  const replaces = typed.v('link', 'replaces_link_id', '');
+  const pasteFields = (
+    <>
+      <Field id="link-kind" label="Record type" required={!choices.length}>
+        <select class="in" id="link-kind" name="kind">
+          {LINK_GROUPS.map((group) => (
+            <option value={group.kind} selected={typed.v('link', 'kind', 'run') === group.kind}>
+              {group.kind}
+            </option>
+          ))}
+        </select>
+      </Field>
+      <Field id="link-target" label="Record ID" required={!choices.length} help="From an agent's reply or the record's page address. It must be in this project.">
+        <input
+          class="in"
+          id="link-target"
+          aria-describedby="link-target-help"
+          name="target_id"
+          required={!choices.length}
+          value={typed.v('link', 'target_id', '')}
+        />
+      </Field>
+    </>
+  );
+  return (
+    <>
+      {choices.length ? (
+        <>
+          <Field id="link-record" label="Record" required help="This project's newest runs, assignments and handoffs that no work holds yet, and the Knowledge that reaches it.">
+            <select class="in" id="link-record" name="record" required aria-describedby="link-record-help">
+              <option value="" selected={!record} disabled>
+                Choose a record…
+              </option>
+              {LINK_GROUPS.map((group) => {
+                const rows = choices.filter((choice) => choice.kind === group.kind);
+                return rows.length ? (
+                  <optgroup label={group.label}>
+                    {rows.map((choice) => {
+                      const value = `${choice.kind}:${choice.id}`;
+                      return (
+                        <option value={value} selected={record === value}>
+                          {choice.label}
+                        </option>
+                      );
+                    })}
+                  </optgroup>
+                ) : null;
+              })}
+              <optgroup label="Other">
+                <option value={PASTED_RECORD} selected={record === PASTED_RECORD}>
+                  A record not listed: paste its ID below
+                </option>
+              </optgroup>
+            </select>
+          </Field>
+          <details class="wk-paste" open={record === PASTED_RECORD}>
+            <summary>Paste a record's ID</summary>
+            {pasteFields}
+          </details>
+        </>
+      ) : (
+        <>
+          <p class="small muted m0">Nothing in this project is waiting to be linked, so paste the ID of the record.</p>
+          {pasteFields}
+        </>
+      )}
+      {links.length ? (
+        <Field id="link-replaces" label="Corrects an earlier link" help="Only to correct a link: choose the link this replaces and say why below. The earlier row is kept.">
+          <select class="in" id="link-replaces" aria-describedby="link-replaces-help" name="replaces_link_id">
+            <option value="" selected={!replaces}>
+              No, this is a new link
+            </option>
+            {links.map((link) => (
+              <option value={link.linkId} selected={replaces === link.linkId}>
+                {/* "Knowledge: refund-reference" already says what it is; a run's task key does not. */}
+                {link.title.toLowerCase().startsWith(link.kind) ? link.title : `${link.title} (${link.kind})`}
+              </option>
+            ))}
+          </select>
+        </Field>
+      ) : null}
+    </>
+  );
 };
 
 export const WorkDetailPage = (p: DetailProps) => {
@@ -1724,6 +1926,14 @@ export const WorkDetailPage = (p: DetailProps) => {
           </Band>
         ) : null}
 
+        {p.harness ? (
+          <StartCard
+            view={p.harness.start}
+            governanceHref={sectionHref(p.team.slug, p.project.slug, 'governance')}
+            notesHref={`/app/teams/${p.team.slug}/projects/${encodeURIComponent(p.project.slug)}/notes`}
+          />
+        ) : null}
+
         <div class="grid2">
           <div class="col">
             <Card title="Overview">
@@ -1820,8 +2030,14 @@ export const WorkDetailPage = (p: DetailProps) => {
                       {criteria.map((criterion) => {
                         const read = byCriterion.get(criterion.id);
                         const result = read?.result ?? 'unknown';
+                        const harness = p.harness?.criteria.find((entry) => entry.id === criterion.id);
+                        // The criterion's next step, and an earlier delivery's pass, read
+                        // across the whole row under it: three narrow cells could not hold
+                        // a sentence that names two commits.
+                        const nextRow = Boolean(harness && (harness.next || harness.earlier.length || (deliveryMatches && current)));
                         return (
-                          <tr>
+                          <>
+                          <tr id={`criterion-${criterion.id}`} class={nextRow ? 'wk-has-next' : undefined}>
                             <td>
                               <span class="mono">{criterion.id}</span> {criterion.required ? null : <span class="pill pill-muted">Optional</span>}
                               <div class="wk-text">{criterion.text}</div>
@@ -1843,12 +2059,34 @@ export const WorkDetailPage = (p: DetailProps) => {
                               <RuleSelectors selectors={selectorsOf(criterion, read)} />
                             </td>
                           </tr>
+                          {nextRow ? (
+                            <tr class="wk-next-row" id={`criterion-${criterion.id}-next`}>
+                              <td colspan={3}>
+                                {deliveryMatches && current && !harness?.earlier.length ? (
+                                  <div class="small muted">
+                                    About delivery {current.sequence}
+                                    {deliveryCommit(current) ? <> at commit <span class="mono">{deliveryCommit(current)}</span></> : null}.
+                                  </div>
+                                ) : null}
+                                <CriterionNext view={harness} />
+                              </td>
+                            </tr>
+                          ) : null}
+                          </>
                         );
                       })}
                     </tbody>
                   </table>
                 </div>
               )}
+              {p.harness && p.harness.earlierRead > 0 ? (
+                <p class="small muted card-pad wk-tight">
+                  An earlier delivery's pass is named beside a criterion and never counted for the current one.{' '}
+                  {p.harness.earlierRead === 1
+                    ? 'One earlier delivery was read for it.'
+                    : `The newest ${p.harness.earlierRead} earlier deliveries were read for it.`}
+                </p>
+              ) : null}
             </Card>
 
             <Card
@@ -1882,6 +2120,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                             : `bound to revision ${row.pinned}; the contract is now revision ${work.spec_revision}`}
                         {' · '}
                         {ago(row.at)}
+                        {` · link ${row.linkId}`}
                         {row.correctionReason ? ` · correction: ${cut(row.correctionReason, 160)}` : ''}
                       </div>
                     </li>
@@ -1889,7 +2128,34 @@ export const WorkDetailPage = (p: DetailProps) => {
                 </ul>
               )}
               <WorkExecutionHistory execution={p.managedExecution} team={p.team.slug} project={p.project.slug} revision={Number(work.spec_revision)} />
+              {p.options?.suggestedHandoffs?.map((offer) => (
+                <div class="card-pad" id={`suggest-${offer.handoffId}`}>
+                  <p class="small">A run on this work sent <a href={`/app/sessions/${offer.sessionId}`}>{offer.title}</a>.</p>
+                  <CommandForm ctx={ctx} formId={`link-${offer.handoffId}`} operation="link" inline>
+                    <Hidden name="record" value={`handoff:${offer.handoffId}`} />
+                    <button class="btn btn-sm" type="submit">Link handoff to {work.key}</button>
+                  </CommandForm>
+                </div>
+              ))}
+              {can('link') && !archived ? (
+                <details class="card-pad" open={p.refused?.formId === 'link'}>
+                  <summary>Link or correct an existing record</summary>
+                  <CommandForm ctx={ctx} formId="link" operation="link">
+                    <LinkRecordFields
+                      typed={typed}
+                      choices={p.options?.linkable ?? []}
+                      links={p.execution.filter((row) => !row.superseded)}
+                    />
+                    <Field id="link-reason" label="Reason">
+                      <textarea class="in" id="link-reason" name="reason" rows={2} maxlength={2000}>{typed.v('link', 'reason', '')}</textarea>
+                    </Field>
+                    <button class="btn btn-sm" type="submit">Save link</button>
+                  </CommandForm>
+                </details>
+              ) : null}
             </Card>
+
+            {p.harness ? <HandoverCard view={p.harness} runHref={(runId) => `/app/teams/${p.team.slug}/runs/${runId}`} /> : null}
 
             <Card title="Delivery review" id="delivery-review" note="Review the exact artifact versions, evidence and human decision together.">
               {!deliveryMatches ? (
@@ -2251,8 +2517,26 @@ export const WorkDetailPage = (p: DetailProps) => {
                     <summary>Add a dependency</summary>
                     <CommandForm ctx={ctx} formId="add-dependency" operation="add_dependency">
                       <div class="flow-form-row">
-                        <Field id="add-dependency-on" label="Depends on" required help="The key of another work item in this project, like WORK-12.">
-                          <input class="in" id="add-dependency-on" aria-describedby="add-dependency-on-help" name="depends_on" required maxlength={60} value={typed.v('add-dependency', 'depends_on', '')} />
+                        <Field
+                          id="add-dependency-on"
+                          label="Depends on"
+                          required
+                          help={p.options?.dependencies?.length
+                            ? 'Pick another work item of this project from the list, or type its key, like WORK-12.'
+                            : 'The key of another work item in this project, like WORK-12.'}
+                        >
+                          <input
+                            class="in"
+                            id="add-dependency-on"
+                            aria-describedby="add-dependency-on-help"
+                            name="depends_on"
+                            required
+                            maxlength={60}
+                            list={p.options?.dependencies?.length ? 'wk-dependencies' : undefined}
+                            autocomplete="off"
+                            value={typed.v('add-dependency', 'depends_on', '')}
+                          />
+                          {p.options?.dependencies?.length ? <Suggestions id="wk-dependencies" options={p.options.dependencies} /> : null}
                         </Field>
                         <Field id="add-dependency-rev" label="Needs revision" help="Optional: the contract revision it must be accepted at or after.">
                           <input
@@ -2474,7 +2758,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                       <Field
                         id="assign-brief"
                         label="Brief"
-                        help="Leave empty to send the goal and the acceptance criteria. The agent treats this as data from your team."
+                        help="Leave empty to send the goal and the acceptance criteria. Sensitive-looking text is redacted, including the rest of an Authorization: line. Use a separate line for each instruction and review the sent assignment thread. The agent treats the brief as data from your team."
                       >
                         <textarea class="in" id="assign-brief" aria-describedby="assign-brief-help" name="brief" rows={3} maxlength={8000}>
                           {typed.v('assign', 'brief', '')}
@@ -2495,7 +2779,7 @@ export const WorkDetailPage = (p: DetailProps) => {
             ) : null}
 
             {!archived && state !== 'cancelled' ? (
-              <Card title="Edit">
+              <Card title="Edit" id="edit-card">
                 <div class="card-pad wk-prose">
                   <details open={p.refused?.formId === 'edit-coordination'}>
                     <summary>Priority, due date, labels</summary>
@@ -2519,7 +2803,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                           />
                         </Field>
                       </div>
-                      <Field id="edit-coordination-labels" label="Labels" help="Separated by commas.">
+                      <Field id="edit-coordination-labels" label="Labels" help={labelsHelp('Separated by commas.', p.options?.labels)}>
                         <input
                           class="in"
                           id="edit-coordination-labels"
@@ -2610,7 +2894,9 @@ export const WorkDetailPage = (p: DetailProps) => {
                           count={contractRows.count}
                           typed={typed}
                           dropped={contractRows.dropped}
+                          subjects={Boolean(p.options?.subjects.length)}
                         />
+                        {p.options?.subjects.length ? <Suggestions id={SUBJECTS_LIST} options={p.options.subjects} /> : null}
                         <Field id="edit-contract-change" label="Why" help="Recorded on the revision.">
                           <input class="in" id="edit-contract-change" aria-describedby="edit-contract-change-help" name="change_reason" maxlength={1000} value={typed.v('edit-contract', 'change_reason', '')} />
                         </Field>

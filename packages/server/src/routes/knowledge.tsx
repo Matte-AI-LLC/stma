@@ -1,7 +1,9 @@
+import { uuidParams } from '../lib/uuidParams';
 import { KNOWLEDGE_KINDS } from '@bridge/shared';
 import { asc, eq } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import { loginRedirect } from '../auth/session';
+import type { Db } from '../db';
 import { projects } from '../db/schema';
 import {
   deleteKnowledgeContent,
@@ -16,17 +18,27 @@ import { validateKnowledgeImports } from '../lib/knowledgeImport';
 import { ensureRail } from '../lib/rail';
 import { projectInPath, scopedProjectParam, sectionHref } from '../lib/scope';
 import type { AppEnv } from '../types';
-import { projectForTeam } from '../domain/access';
+import { projectForTeam, teamForUser } from '../domain/access';
+import { applyFromConsole, knowledgeReadersForTeam, type AccessCommand } from '../domain/accessManagement';
+import { knowledgeKeyState, publishedKnowledge, reportedCommits, repositoryIdentities } from '../domain/formOptions';
+import { slugify } from '../lib/slug';
+import { AgentAssist } from '../ui/AgentAssist';
+import { AudiencePicker, type AudienceChoice } from '../ui/AudiencePicker';
 import { PageHead, teamTrail } from '../ui/Console';
 import { AppLayout } from '../ui/Layout';
 
 export const knowledgeRoutes = new Hono<AppEnv>();
 
 const value = (raw: unknown): string => (typeof raw === 'string' ? raw.trim() : '');
-const projectNames = (raw: unknown): string[] =>
-  value(raw)
-    .split(',')
-    .map((name) => name.trim())
+/**
+ * Every value a field was posted with. The project picker posts one `projects`
+ * per ticked box, which arrives as an array; an older form posted one
+ * comma-separated string. Both read the same.
+ */
+const values = (raw: unknown): string[] =>
+  (Array.isArray(raw) ? raw : [raw])
+    .flatMap((entry) => (typeof entry === 'string' ? entry.split(',') : []))
+    .map((entry) => entry.trim())
     .filter(Boolean);
 
 const dateValue = (raw: unknown): string | null | undefined => {
@@ -48,10 +60,57 @@ const backTo = (slug: string, form: Record<string, unknown>) => (key: string, me
   return `${sectionHref(slug, project || null, 'knowledge')}?${key}=${encodeURIComponent(message)}`;
 };
 
-const audienceFromForm = (form: Record<string, unknown>) =>
-  value(form.audience) === 'selected_projects'
-    ? ({ type: 'selected_projects', projects: projectNames(form.projects) } as const)
-    : ({ type: 'workspace_members' } as const);
+/**
+ * Global wins: it already reaches every project, so a project ticked beside it
+ * (possible with script off) changes nothing. With nothing ticked, a form that
+ * had the picker chose nobody, which is refused rather than read as everybody;
+ * a form without it (an older page, a script) keeps the old default.
+ */
+const audienceFromForm = (form: Record<string, unknown>) => {
+  const audience = values(form.audience);
+  const named = values(form.projects);
+  if (audience.includes('workspace_members')) return { type: 'workspace_members' } as const;
+  if (named.length > 0 || audience.includes('selected_projects')) return { type: 'selected_projects', projects: named } as const;
+  return form.audience_picker ? null : ({ type: 'workspace_members' } as const);
+};
+const NO_AUDIENCE = 'Choose who this record applies to: Global, or at least one project. Nothing was saved.';
+
+const KEY_HELP =
+  "Names the record across its versions. Left blank, it is derived from the title; an existing record's key, typed on purpose, writes that record's next version.";
+
+/**
+ * The stable key a form asked for: what was typed or, left blank, one derived
+ * from the title (2026-12-03). A derived key never lands on a record that
+ * exists, because that would quietly make this draft the next version of a
+ * record nobody named, so the form comes back asking for the key instead.
+ */
+async function keyFor(
+  db: Db,
+  userId: string,
+  slug: string,
+  form: Record<string, unknown>,
+): Promise<{ key: string } | { error: string }> {
+  const typed = value(form.stable_key);
+  if (typed) return { key: typed };
+  const title = value(form.title);
+  // An empty title is the domain's refusal to make, in its own words.
+  if (!title) return { key: typed };
+  const key = slugify(title);
+  const found = await teamForUser(db, userId, slug);
+  if (!found) return { key };
+  const state = await knowledgeKeyState(db, found.team.id, key, userId);
+  if (state === 'unavailable') {
+    return { error: `The key "${key}", the one this title gives, is not available. Type another key.` };
+  }
+  if (state === 'deleted') {
+    return { error: `The key "${key}", the one this title gives, belonged to erased content and cannot be used again. Type another key.` };
+  }
+  return state
+    ? {
+        error: `A record already has the key "${key}", the one this title gives. Type that key on purpose to write its next version, or type another key.`,
+      }
+    : { key };
+}
 
 /**
  * What a refused write hands back to the page: which form it came from,
@@ -134,6 +193,44 @@ export async function renderKnowledge(c: Context<AppEnv>, refused?: RefusedKnowl
   const slugOf = (id: string) => teamProjects.find((candidate) => candidate.id === id)?.slug;
   const home = `/app/teams/${model.team.slug}`;
   const scopeField = scopeProject ? <input type="hidden" name="scope_project" value={scopeProject.slug} /> : null;
+  // Who may read each record, for the owner's "Who can read" control.
+  const readers = isOwner ? await knowledgeReadersForTeam(c.get('db'), model.team.id) : null;
+  const pickerProjects = teamProjects.map((candidate) => ({ slug: candidate.slug, name: candidate.name }));
+  /** What a form's picker shows ticked: what was posted to it, or this page's own scope. */
+  const choiceFor = (form: RefusedKnowledge['form']): AudienceChoice => {
+    if (refused?.form === form) {
+      return { global: values(refused.typed.audience).includes('workspace_members'), projects: values(refused.typed.projects) };
+    }
+    return scopeProject ? { global: false, projects: [scopeProject.slug] } : { global: true, projects: [] };
+  };
+  // Members get it too: their agents may propose, and the page gives them no form.
+  const assist = (
+    <AgentAssist
+      lead={
+        scopeProject
+          ? `Your coding agent can write these records from the repository's docs and propose them for ${scopeProject.name}.`
+          : "Your coding agent can write these records from the repository's docs and propose them for the workspace."
+      }
+      prompt={
+        scopeProject
+          ? `Read the docs in this repository and propose what an agent working in ${scopeProject.name} should know (decisions, procedures, known fixes) as STMA Knowledge drafts with propose_knowledge, addressed to project ${scopeProject.slug}. One record per topic.`
+          : 'Read the docs in this repository and propose what every agent in our STMA workspace should know (decisions, procedures, known fixes) as Knowledge drafts with propose_knowledge. One record per topic.'
+      }
+      tools={['propose_knowledge', 'publish_knowledge']}
+      who="Any member's agent can propose, a project connection for its own project only. A draft reaches no agent until an owner publishes it here, or with publish_knowledge from an owner's workspace connection."
+    />
+  );
+
+  // What the owner's forms offer instead of a typed ID, repository or commit
+  // (domain/formOptions.ts). Read only for an owner: nobody else gets a form.
+  const suggestions = isOwner
+    ? {
+        published: await publishedKnowledge(db, model.team.id),
+        repositories: await repositoryIdentities(db, model.team.id),
+        commits: await reportedCommits(db, { teamId: model.team.id, repository: scopeProject?.repositoryIdentity ?? null }),
+      }
+    : null;
+  const typedConflict = was('draft', 'conflicts_with_version_id');
 
   const ownerForms = isOwner ? (
     <div class="edgrid" style="margin-top:16px">
@@ -147,22 +244,39 @@ export async function renderKnowledge(c: Context<AppEnv>, refused?: RefusedKnowl
         <div class="card-title">{scopeProject ? `Add for ${scopeProject.name} only` : 'Write a native draft'}</div>
         {scopeProject ? (
           <p class="small muted m0">
-            Starts addressed to this project. Choose Workspace members instead and it reaches every project.
+            Starts with this project ticked. Choose Global instead and it reaches every project.
           </p>
         ) : null}
         {refused?.form === 'draft' ? <div class="banner banner-error">{refused.error}</div> : null}
-        <div class="field"><label for="kh-key">Stable key</label><input class="in" id="kh-key" name="stable_key" required maxlength={120} placeholder="refund-reference" value={was('draft', 'stable_key')} /></div>
+        <div class="field"><label for="kh-key">Stable key</label><input class="in" id="kh-key" name="stable_key" maxlength={120} placeholder="derived from the title" aria-describedby="kh-key-help" value={was('draft', 'stable_key')} /><span class="help" id="kh-key-help">{KEY_HELP}</span></div>
         <div class="field"><label for="kh-title">Title</label><input class="in" id="kh-title" name="title" required maxlength={200} value={was('draft', 'title')} /></div>
         <div class="field"><label for="kh-kind">Kind</label><select class="in" id="kh-kind" name="kind">{KNOWLEDGE_KINDS.map((kind) => <option value={kind} selected={was('draft', 'kind') === kind}>{kind}</option>)}</select></div>
-        <div class="field"><label for="kh-audience">Audience</label><select class="in" id="kh-audience" name="audience"><option value="workspace_members" selected={was('draft', 'audience') === 'workspace_members'}>Workspace members</option><option value="selected_projects" selected={refused?.form === 'draft' ? was('draft', 'audience') === 'selected_projects' : Boolean(scopeProject)}>Selected projects only</option></select></div>
-        <div class="field"><label for="kh-projects">Existing projects</label><input class="in" id="kh-projects" name="projects" value={refused?.form === 'draft' ? was('draft', 'projects') : scopeProject?.slug} placeholder={teamProjects.map((p) => p.slug).join(', ') || 'Create a project first'} /><span class="help">Comma-separated names/slugs. Required only for selected-project audience; unknown projects are rejected.</span></div>
+        <AudiencePicker id="kh-applies" projects={pickerProjects} choice={choiceFor('draft')} />
         <div class="field"><label for="kh-body">Markdown or structured text</label><textarea class="in" id="kh-body" name="body" rows={10} required maxlength={65_536}>{was('draft', 'body')}</textarea><span class="help">Stored and rendered as text. Drafts never appear in current retrieval.</span></div>
-        <div class="field"><label for="kh-conflict-version">Conflicts with published version ID (optional)</label><input class="in" id="kh-conflict-version" name="conflicts_with_version_id" value={was('draft', 'conflicts_with_version_id')} /><span class="help">Pair this with a reason. An open conflict blocks publication until the conflicting current item is archived or withdrawn.</span></div>
+        <div class="field">
+          <label for="kh-conflict-version">Conflicts with (optional)</label>
+          <select class="in" id="kh-conflict-version" name="conflicts_with_version_id" aria-describedby="kh-conflict-version-help">
+            <option value="" selected={!typedConflict}>Nothing published</option>
+            {(suggestions?.published ?? []).map((choice) => (
+              <option value={choice.value} selected={typedConflict === choice.value}>
+                {choice.label}
+              </option>
+            ))}
+            {typedConflict && !suggestions?.published.some((choice) => choice.value === typedConflict) ? (
+              <option value={typedConflict} selected>
+                The version you chose, no longer published
+              </option>
+            ) : null}
+          </select>
+          <span class="help" id="kh-conflict-version-help">The published record this draft contradicts. Pair it with a reason: an open conflict blocks publication until that record is archived or withdrawn.</span>
+        </div>
         <div class="field"><label for="kh-conflict-reason">Conflict reason (optional)</label><input class="in" id="kh-conflict-reason" name="conflict_reason" maxlength={500} value={was('draft', 'conflict_reason')} /></div>
-        <div class="row" style="gap:10px"><div class="field" style="flex:1"><label for="kh-review">Review after</label><input class="in" id="kh-review" name="review_after" type="datetime-local" value={was('draft', 'review_after')} /></div><div class="field" style="flex:1"><label for="kh-valid">Valid until</label><input class="in" id="kh-valid" name="valid_until" type="datetime-local" value={was('draft', 'valid_until')} /></div></div>
+        <div class="row" style="gap:10px;flex-wrap:wrap"><div class="field" style="flex:1"><label for="kh-review">Review after</label><input class="in" id="kh-review" name="review_after" type="datetime-local" value={was('draft', 'review_after')} /></div><div class="field" style="flex:1"><label for="kh-valid">Valid until</label><input class="in" id="kh-valid" name="valid_until" type="datetime-local" value={was('draft', 'valid_until')} /></div></div>
         <button class="btn btn-primary" type="submit">Save draft for review</button>
       </form>
 
+      <div class="col">
+      {assist}
       <form
         class="card card-pad"
         method="post"
@@ -175,18 +289,43 @@ export async function renderKnowledge(c: Context<AppEnv>, refused?: RefusedKnowl
         <p class="small muted m0">The browser uploads the selected UTF-8 text. STMA does not open paths, follow symlinks, scan the repository or fetch URLs.</p>
         {refused?.form === 'import' ? <div class="banner banner-error">{refused.error}</div> : null}
         <div class="field"><label for="khi-file">.md, .markdown or .txt</label><input class="in" id="khi-file" type="file" name="file" accept=".md,.markdown,.txt,text/plain,text/markdown" required />{refused?.form === 'import' ? <span class="help">Everything else you typed is still here, but the file has to be chosen again: a browser will not let a page put a file back into this box.</span> : null}</div>
-        <div class="field"><label for="khi-key">Stable key</label><input class="in" id="khi-key" name="stable_key" required maxlength={120} value={was('import', 'stable_key')} /></div>
+        <div class="field"><label for="khi-key">Stable key</label><input class="in" id="khi-key" name="stable_key" maxlength={120} placeholder="derived from the title" aria-describedby="khi-key-help" value={was('import', 'stable_key')} /><span class="help" id="khi-key-help">{KEY_HELP}</span></div>
         <div class="field"><label for="khi-title">Title</label><input class="in" id="khi-title" name="title" required maxlength={200} value={was('import', 'title')} /></div>
         <div class="field"><label for="khi-kind">Kind</label><select class="in" id="khi-kind" name="kind">{KNOWLEDGE_KINDS.map((kind) => <option value={kind} selected={was('import', 'kind') === kind}>{kind}</option>)}</select></div>
-        <div class="field"><label for="khi-audience">Audience</label><select class="in" id="khi-audience" name="audience"><option value="workspace_members" selected={was('import', 'audience') === 'workspace_members'}>Workspace members</option><option value="selected_projects" selected={refused?.form === 'import' ? was('import', 'audience') === 'selected_projects' : Boolean(scopeProject)}>Selected projects only</option></select></div>
-        <div class="field"><label for="khi-projects">Existing projects</label><input class="in" id="khi-projects" name="projects" value={refused?.form === 'import' ? was('import', 'projects') : scopeProject?.slug} placeholder="payments-api" /></div>
-        <div class="field"><label for="khi-repo">Source repository identity</label><input class="in" id="khi-repo" name="repository" maxlength={300} placeholder="owner/repository" value={was('import', 'repository')} /><span class="help">Repository and full commit SHA are supplied together; credential-bearing remotes are rejected and canonicalized.</span></div>
-        <div class="field"><label for="khi-commit">Source commit</label><input class="in" id="khi-commit" name="commit" maxlength={64} value={was('import', 'commit')} /></div>
+        <AudiencePicker id="khi-applies" projects={pickerProjects} choice={choiceFor('import')} />
+        <div class="field">
+          <label for="khi-repo">Source repository identity</label>
+          <input class="in" id="khi-repo" name="repository" maxlength={300} placeholder="owner/repository" autocomplete="off" list={suggestions?.repositories.length ? 'khi-repos' : undefined} aria-describedby="khi-repo-help" value={was('import', 'repository')} />
+          <span class="help" id="khi-repo-help">Both or neither: a repository goes with the full SHA of the commit the file comes from. Credential-bearing remotes are rejected and the rest canonicalized.</span>
+          {suggestions?.repositories.length ? (
+            <datalist id="khi-repos">
+              {suggestions.repositories.map((identity) => <option value={identity}></option>)}
+            </datalist>
+          ) : null}
+        </div>
+        <div class="field">
+          <label for="khi-commit">Source commit</label>
+          <input class="in" id="khi-commit" name="commit" maxlength={64} autocomplete="off" list={suggestions?.commits.length ? 'khi-commits' : undefined} aria-describedby="khi-commit-help" value={was('import', 'commit')} />
+          <span class="help" id="khi-commit-help">
+            {suggestions?.commits.length
+              ? 'Pick a commit an agent reported from a clean checkout, or paste the full SHA.'
+              : 'The full SHA. Commits agents report from a clean checkout are offered here once there are some.'}
+          </span>
+          {suggestions?.commits.length ? (
+            <datalist id="khi-commits">
+              {suggestions.commits.map((choice) => <option value={choice.value}>{choice.label}</option>)}
+            </datalist>
+          ) : null}
+        </div>
         <button class="btn" type="submit">Validate &amp; save preview draft</button>
       </form>
+      </div>
     </div>
   ) : (
-    <div class="card card-pad" style="margin-top:16px"><p class="m0 small muted">Workspace owners review and publish drafts. Members can search current published knowledge.</p></div>
+    <div class="edgrid" style="margin-top:16px">
+      <div class="card card-pad"><p class="m0 small muted">Workspace owners review and publish drafts. Members can search current published knowledge.</p></div>
+      {assist}
+    </div>
   );
   const records = (
     <div style="margin-top:16px;display:flex;flex-direction:column;gap:12px">
@@ -211,7 +350,7 @@ export async function renderKnowledge(c: Context<AppEnv>, refused?: RefusedKnowl
             <div><div class="card-title">{draft?.title ?? current?.title ?? item.stableKey}</div><div class="card-note mono">{item.stableKey} · {item.state} · owner {owner ?? 'deleted account'}</div></div>
             <div class="row" style="gap:6px;flex-wrap:wrap;justify-content:flex-end">
               {audience.type !== 'selected_projects' ? (
-                <span class="pill pill-member" title="Served in every project of this workspace.">{scopeProject ? 'from the workspace' : 'every project'}</span>
+                <span class="pill pill-member" title="Served in every project of this workspace.">{scopeProject ? 'from the workspace' : 'global'}</span>
               ) : scopeProject ? (
                 <span class="pill pill-own" title="Addressed to chosen projects, this one among them.">{others.length === 0 ? 'this project only' : `this and ${others.length} other project${others.length === 1 ? '' : 's'}`}</span>
               ) : (
@@ -249,11 +388,14 @@ export async function renderKnowledge(c: Context<AppEnv>, refused?: RefusedKnowl
               </div>
             </details>
           ) : null}
+          {isOwner && readers?.get(item.id) ? (
+            <WhoCanRead teamSlug={model.team.slug} itemId={item.id} scopeField={scopeField} access={readers.get(item.id)!} />
+          ) : null}
           {isOwner && current ? (
             <div class="row" style="margin-top:12px;gap:8px"><form method="post" action={`/app/teams/${model.team.slug}/knowledge/${item.id}/lifecycle`}>{scopeField}<input type="hidden" name="state" value="archived" /><input type="hidden" name="expected_current_version_id" value={item.currentVersionId ?? ''} /><button class="btn btn-sm" type="submit">Archive</button></form><form method="post" action={`/app/teams/${model.team.slug}/knowledge/${item.id}/lifecycle`}>{scopeField}<input type="hidden" name="state" value="withdrawn" /><input type="hidden" name="expected_current_version_id" value={item.currentVersionId ?? ''} /><button class="btn btn-sm btn-danger" type="submit">Withdraw</button></form></div>
           ) : null}
           {isOwner && item.state !== 'deleted' ? (
-            <form method="post" action={`/app/teams/${model.team.slug}/knowledge/${item.id}/delete`} style="margin-top:12px" onsubmit="return confirm('Erase all stored text/source copies for this item and leave only tombstone hashes?')">
+            <form method="post" action={`/app/teams/${model.team.slug}/knowledge/${item.id}/delete`} style="margin-top:12px" data-confirm-title="Erase this record's content?" data-confirm="Every stored copy of its text and sources is erased and only tombstone hashes stay. This cannot be undone." data-confirm-action="Erase content">
               {scopeField}
               <input type="hidden" name="expected_generation" value={item.generation} />
               <button class="btn btn-sm btn-danger" type="submit">Erase content &amp; leave tombstone</button>
@@ -361,7 +503,8 @@ export async function renderKnowledge(c: Context<AppEnv>, refused?: RefusedKnowl
 knowledgeRoutes.post('/app/teams/:slug/knowledge/drafts', async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
-  const form = (await c.req.parseBody()) as Record<string, unknown>;
+  // `all`: the project picker posts one `projects` per ticked box.
+  const form = (await c.req.parseBody({ all: true })) as Record<string, unknown>;
   // A refusal hands the page back with everything still in it; only a success
   // redirects, and only a success has anything to say in a band.
   const refuse = (error: string) => renderKnowledge(c, { form: 'draft', typed: form, error });
@@ -371,16 +514,20 @@ knowledgeRoutes.post('/app/teams/:slug/knowledge/drafts', async (c) => {
   if (validUntil === undefined || reviewAfter === undefined) {
     return refuse('Review and validity dates must be valid.');
   }
+  const audience = audienceFromForm(form);
+  if (!audience) return refuse(NO_AUDIENCE);
+  const keyed = await keyFor(c.get('db'), user.id, c.req.param('slug'), form);
+  if ('error' in keyed) return refuse(keyed.error);
   const result = await proposeKnowledge(
     c.get('db'),
     user.id,
     {
       team: c.req.param('slug'),
-      stableKey: value(form.stable_key),
+      stableKey: keyed.key,
       kind: value(form.kind) as (typeof KNOWLEDGE_KINDS)[number],
       title: value(form.title),
       body: typeof form.body === 'string' ? form.body : '',
-      audience: audienceFromForm(form),
+      audience,
       source: { type: 'native' },
       validUntil,
       reviewAfter,
@@ -398,7 +545,7 @@ knowledgeRoutes.post('/app/teams/:slug/knowledge/drafts', async (c) => {
 knowledgeRoutes.post('/app/teams/:slug/knowledge/imports', async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
-  const form = (await c.req.parseBody()) as Record<string, unknown>;
+  const form = (await c.req.parseBody({ all: true })) as Record<string, unknown>;
   // The file itself cannot be handed back — no browser lets a page refill a
   // file input — but the ten fields typed around it can, and losing those was
   // the whole complaint.
@@ -417,16 +564,20 @@ knowledgeRoutes.post('/app/teams/:slug/knowledge/imports', async (c) => {
     },
   ]);
   if ('error' in checked) return refuse(checked.error);
+  const audience = audienceFromForm(form);
+  if (!audience) return refuse(NO_AUDIENCE);
+  const keyed = await keyFor(c.get('db'), user.id, c.req.param('slug'), form);
+  if ('error' in keyed) return refuse(keyed.error);
   const result = await proposeKnowledge(
     c.get('db'),
     user.id,
     {
       team: c.req.param('slug'),
-      stableKey: value(form.stable_key),
+      stableKey: keyed.key,
       kind: value(form.kind) as (typeof KNOWLEDGE_KINDS)[number],
       title: value(form.title),
       body: checked.files[0]!.text,
-      audience: audienceFromForm(form),
+      audience,
       source: {
         type: 'import',
         path: checked.files[0]!.path,
@@ -443,7 +594,7 @@ knowledgeRoutes.post('/app/teams/:slug/knowledge/imports', async (c) => {
     : c.redirect(back('notice', 'Import validated and saved as a draft preview. Nothing was published.'));
 });
 
-knowledgeRoutes.post('/app/teams/:slug/knowledge/:itemId/publish', async (c) => {
+knowledgeRoutes.post('/app/teams/:slug/knowledge/:itemId/publish', uuidParams('itemId'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const form = (await c.req.parseBody()) as Record<string, unknown>;
@@ -464,7 +615,46 @@ knowledgeRoutes.post('/app/teams/:slug/knowledge/:itemId/publish', async (c) => 
     : c.redirect(back('notice', `Published version ${result.published.version}.`));
 });
 
-knowledgeRoutes.post('/app/teams/:slug/knowledge/:itemId/lifecycle', async (c) => {
+/**
+ * Who can read one record (2026-12-05). The browser door to the same preview
+ * and apply the MCP access tools use (`domain/accessManagement.ts`): restrict
+ * the record to owners and chosen people, lift that, or add and remove one
+ * person. Every answer is the domain's own.
+ */
+knowledgeRoutes.post('/app/teams/:slug/knowledge/:itemId/access', uuidParams('itemId'), async (c) => {
+  const user = c.get('user');
+  if (!user) return loginRedirect(c);
+  const form = (await c.req.parseBody()) as Record<string, unknown>;
+  const back = backTo(c.req.param('slug'), form);
+  const db = c.get('db');
+  const found = await teamForUser(db, user.id, c.req.param('slug') ?? '');
+  if (!found) return c.notFound();
+  const itemId = c.req.param('itemId') ?? '';
+  const op = value(form.op);
+  const person = value(form.user_id);
+  const area = { kind: 'area' as const, id: itemId };
+  const subject = { kind: 'human' as const, id: person };
+  const commands: AccessCommand[] | null =
+    op === 'restrict' || op === 'unrestrict'
+      ? [{ operation: 'set_restriction', scope: area, restricted: op === 'restrict' }]
+      : (op === 'grant' || op === 'revoke') && person
+        ? [{ operation: op === 'grant' ? 'grant_permission' : 'revoke_permission', subject, scope: area, action: 'knowledge.read' }]
+        : null;
+  if (!commands) return c.redirect(back('error', 'Choose what to change about who can read this record.'));
+  const result = await applyFromConsole(db, { userId: user.id, label: user.username }, { kind: 'workspace', id: found.team.id }, commands, c.get('lifecycle'));
+  if (result.status === 'error') return c.redirect(back('error', result.message));
+  const notice = {
+    restrict: 'Restricted: owners and the people you add can read this record; nobody else is served it.',
+    unrestrict: 'Everybody its audience reaches can read this record again. The people you added keep their grants if you restrict it later.',
+    grant: 'Read access given.',
+    revoke: result.changes.some((change) => change.after.allowed)
+      ? 'Their direct grant was removed. They can still read it as an owner of this workspace.'
+      : 'Read access taken back. What they already read is outside STMA\'s reach.',
+  }[op as 'restrict' | 'unrestrict' | 'grant' | 'revoke'];
+  return c.redirect(back('notice', notice));
+});
+
+knowledgeRoutes.post('/app/teams/:slug/knowledge/:itemId/lifecycle', uuidParams('itemId'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const form = (await c.req.parseBody()) as Record<string, unknown>;
@@ -484,7 +674,7 @@ knowledgeRoutes.post('/app/teams/:slug/knowledge/:itemId/lifecycle', async (c) =
     : c.redirect(back('notice', `Knowledge ${state}.`));
 });
 
-knowledgeRoutes.post('/app/teams/:slug/knowledge/:itemId/delete', async (c) => {
+knowledgeRoutes.post('/app/teams/:slug/knowledge/:itemId/delete', uuidParams('itemId'), async (c) => {
   const user = c.get('user');
   if (!user) return loginRedirect(c);
   const form = (await c.req.parseBody()) as Record<string, unknown>;
@@ -506,3 +696,83 @@ knowledgeRoutes.post('/app/teams/:slug/knowledge/:itemId/delete', async (c) => {
         ),
       );
 });
+
+/** The owner's "Who can read" control for one record. */
+function WhoCanRead(props: {
+  teamSlug: string;
+  itemId: string;
+  scopeField: unknown;
+  access: {
+    restricted: boolean;
+    readers: Array<{ userId: string; label: string; origins: string[] }>;
+    others: Array<{ userId: string; label: string }>;
+  };
+}) {
+  const action = `/app/teams/${props.teamSlug}/knowledge/${props.itemId}/access`;
+  const { restricted, readers, others } = props.access;
+  return (
+    <details style="margin-top:12px" id={`who-${props.itemId}`}>
+      <summary>Who can read{restricted ? ` · restricted to ${readers.length} ${readers.length === 1 ? 'person' : 'people'}` : ' · everybody its audience reaches'}</summary>
+      {restricted ? (
+        <div style="margin-top:10px">
+          <p class="help">
+            Owners of this workspace and the people below read it, older versions included. Everybody else is served nothing about it: not
+            its title, key or id, in search, context, Work or history. A person's agent still needs a connection that reaches the record's
+            audience. What somebody already read stays read.
+          </p>
+          <table class="tbl">
+            {readers.map((reader) => (
+              <tr>
+                <td class="name">{reader.label}</td>
+                <td class="muted small">{reader.origins.includes('role') ? 'workspace owner' : 'given read access'}</td>
+                <td style="text-align:right">
+                  {reader.origins.includes('direct') ? (
+                    <form class="m0" method="post" action={action}>
+                      {props.scopeField}
+                      <input type="hidden" name="op" value="revoke" />
+                      <input type="hidden" name="user_id" value={reader.userId} />
+                      <button class="linklike" type="submit">Take back</button>
+                    </form>
+                  ) : null}
+                </td>
+              </tr>
+            ))}
+          </table>
+          {others.length > 0 ? (
+            <form method="post" action={action} class="row" style="gap:8px;margin-top:10px;align-items:end">
+              {props.scopeField}
+              <input type="hidden" name="op" value="grant" />
+              <div class="field">
+                <label for={`grant-${props.itemId}`}>Give read access to</label>
+                <select class="in" name="user_id" id={`grant-${props.itemId}`} required>
+                  <option value="">Choose a member</option>
+                  {others.map((person) => (
+                    <option value={person.userId}>{person.label}</option>
+                  ))}
+                </select>
+              </div>
+              <button class="btn btn-sm" type="submit">Give read access</button>
+            </form>
+          ) : null}
+          <form method="post" action={action} style="margin-top:10px" data-confirm="Everybody this record's audience reaches will be served it again. The people you gave read access keep it if you restrict the record later." data-confirm-title="Lift the restriction?" data-confirm-action="Make readable by its audience">
+            {props.scopeField}
+            <input type="hidden" name="op" value="unrestrict" />
+            <button class="btn btn-sm" type="submit">Make readable by its audience</button>
+          </form>
+        </div>
+      ) : (
+        <div style="margin-top:10px">
+          <p class="help">
+            Every member its audience reaches reads it today. Restricting it leaves owners of this workspace, and the people you then add,
+            as its only readers, older versions included. An owner's agent can add and remove readers with preview_access_change.
+          </p>
+          <form method="post" action={action} data-confirm="Only owners of this workspace, and the people you add, will be served this record, its older versions included. Members lose it from search, context and Work at once." data-confirm-title="Restrict who can read it?" data-confirm-action="Restrict">
+            {props.scopeField}
+            <input type="hidden" name="op" value="restrict" />
+            <button class="btn btn-sm" type="submit">Restrict to owners and chosen people</button>
+          </form>
+        </div>
+      )}
+    </details>
+  );
+}

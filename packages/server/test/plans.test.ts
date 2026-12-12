@@ -121,11 +121,11 @@ afterAll(async () => {
 it('shows a free team the fleet without letting it claim ground', async () => {
   const started = await call(hostedSrv, 'start_run', { team: 'thrifty', task: 'PAY-1' }, freeToken);
   expect(started.isError).toBe(true);
-  expect(started.text).toContain('not part of the free plan');
+  expect(started.text).toContain('Starting new runs is unavailable for Cloud Free');
   // The refusal has to name a way forward and a person. An agent that reads
   // "no" with no next step either stops or invents one.
-  expect(started.text).toContain('solo');
-  expect(started.text).toContain('your human');
+  expect(started.text).toContain('Solo');
+  expect(started.text).toContain('workspace owner');
 
   // The teaser: the map still answers, which is where the reason to upgrade is
   // visible. Closing it entirely would hide the product being sold.

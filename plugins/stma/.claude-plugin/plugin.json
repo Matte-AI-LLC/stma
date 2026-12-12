@@ -1,0 +1,26 @@
+{
+  "name": "stma",
+  "displayName": "STMA",
+  "version": "0.24.1",
+  "description": "Mission control for your team's coding agents: see who holds which files, hand work over at an exact Git commit, follow the team's rules and keep evidence of what each run reported.",
+  "author": {
+    "name": "Matte AI LLC",
+    "email": "support@stma.ai",
+    "url": "https://stma.ai"
+  },
+  "homepage": "https://stma.ai",
+  "repository": "https://github.com/Matte-AI-LLC/stma",
+  "license": "Elastic-2.0",
+  "keywords": [
+    "coding-agents",
+    "coordination",
+    "handoff",
+    "agentops",
+    "mcp"
+  ],
+  "icon": "./assets/logo.png",
+  "documentationUrl": "https://stma.ai/docs",
+  "supportUrl": "https://stma.ai/help",
+  "privacyPolicyUrl": "https://stma.ai/privacy",
+  "termsOfServiceUrl": "https://stma.ai/terms"
+}

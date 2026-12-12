@@ -1,8 +1,10 @@
-import { chmodSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fsyncSync, lstatSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { parse } from 'smol-toml';
+import { windowsPrivateFile } from './windowsAcl.js';
+import { setupFile } from './terminalSetup.js';
 
 /**
  * Codex's own CLI cannot add an HTTP MCP server with a static header, so
@@ -56,23 +58,37 @@ export function appendCodexEntry(source: string, alias: string, endpoint: string
 
 /** Remove exactly the table this module appended. Anything else is left for its owner. */
 export function removeCodexEntry(source: string, alias: string): string {
+  if (!/^[a-z0-9][a-z0-9-]{0,40}$/.test(alias)) throw new Error('Invalid MCP entry name.');
   const block = new RegExp(`\\n?\\[mcp_servers\\.${alias}\\]\\nurl = "[^"\\n]*"\\nhttp_headers = \\{ Authorization = "Bearer stma_[a-f0-9]{40}" \\}\\n`);
   return source.replace(block, '');
 }
 
+export function codexEntryBearer(source: string, alias: string, endpoint: string): string | null | undefined {
+  const entries = servers(source);
+  if (!Object.hasOwn(entries, alias)) return undefined;
+  const entry = entries[alias];
+  if (!plain(entry) || entry.url !== endpoint || !plain(entry.http_headers) ||
+    Object.keys(entry).length !== 2 || Object.keys(entry.http_headers).length !== 1) return null;
+  const header = entry.http_headers.Authorization;
+  return typeof header === 'string' ? /^Bearer (stma_[a-f0-9]{40})$/.exec(header)?.[1] ?? null : null;
+}
+
+export function hasCodexEntry(source: string, alias: string): boolean { return Object.hasOwn(servers(source), alias); }
+
 export const readCodexConfig = (file: string): string => (existsSync(file) ? readFileSync(file, 'utf8') : '');
 
-/** Temp file, fsync, rename; owner-only on POSIX because the file now holds a bearer. */
-export function writeCodexConfig(file: string, content: string): void {
-  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+/** Replace the observed config while the caller holds STMA's shared Codex lock. */
+export function writeCodexConfig(file: string, content: string, previous: Buffer): void {
+  if (process.platform === 'win32') windowsPrivateFile(file);
   const temp = path.join(path.dirname(file), `.stma-${randomUUID()}.tmp`);
+  if (process.platform !== 'win32' && lstatSync(file).uid !== process.getuid?.()) throw new Error('Native configuration belongs to another account.');
   const fd = openSync(temp, 'wx', 0o600);
   try {
-    try { writeFileSync(fd, content); fsyncSync(fd); } finally { closeSync(fd); }
+    try { if (process.platform === 'win32') windowsPrivateFile(temp); writeFileSync(fd, content); fsyncSync(fd); } finally { closeSync(fd); }
+    if (!setupFile(file)?.equals(previous)) throw new Error('The Codex configuration changed.');
     renameSync(temp, file);
   } catch (error) {
     try { unlinkSync(temp); } catch { /* never leave a secret-bearing temp file behind */ }
     throw error;
   }
-  if (process.platform !== 'win32') chmodSync(file, 0o600);
 }

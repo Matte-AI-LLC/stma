@@ -1,6 +1,8 @@
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, type Dirent } from 'node:fs';
 import path from 'node:path';
+import { trustedCommand } from './trustedCommand.js';
+import { HookDeadlineExceeded, remainingHookTimeMs } from './hookRuntime.js';
 
 /**
  * What is actually installed on this machine, across ecosystems.
@@ -156,16 +158,24 @@ function safeList(dir: string): string[] {
 
 function run(dir: string, probe: Probe): string | undefined {
   try {
-    const raw = execFileSync(probe.command, probe.args, {
+    const command = trustedCommand(probe.command, probe.args, dir);
+    const result = spawnSync(command.file, command.args, {
       cwd: dir,
       encoding: 'utf8',
       // `java -version` prints to stderr; merging means one code path for both.
       stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 4000,
+      timeout: remainingHookTimeMs(4000),
+      killSignal: 'SIGKILL',
+      maxBuffer: 64_000,
+      windowsVerbatimArguments: command.windowsVerbatimArguments,
+      env: command.env,
     });
-    const text = String(raw).trim();
+    remainingHookTimeMs(1);
+    if (result.error) return undefined;
+    const text = `${result.stdout ?? ''}\n${result.stderr ?? ''}`.trim();
     return (probe.parse ? probe.parse(text) : text) || undefined;
   } catch (error) {
+    if (error instanceof HookDeadlineExceeded) throw error;
     // A tool that writes its version to stderr and exits non-zero is still telling
     // us the version — java did exactly this for years.
     const stderr = (error as { stderr?: Buffer | string }).stderr;

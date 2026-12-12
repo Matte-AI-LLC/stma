@@ -170,11 +170,16 @@ export async function guardMcpToolCall(
         if (args[field] !== undefined && !(await matchesGrantedProject(db, grant, args[field]))) {
           return scopeError(grant, `${field} "${String(args[field])}"`);
         }
-        if (args[field] === undefined) args[field] = grant.projectName;
+        // A display name can also be another project's slug. Use this project's
+        // own slug for domain lookups; snapshot readers carry its explicit id.
+        if (args[field] === undefined) args[field] = field === 'repo' ? grant.projectName : grant.projectSlug ?? grant.projectId;
       }
       // Membership is a team administration act, not a project act. Owners can
       // still use a team-scoped or deliberately personal credential for it.
       if (tool === 'create_invite') return scopeError(grant, 'team invitations');
+      if (tool === 'create_project' || tool === 'publish_knowledge') {
+        return scopeError(grant, 'workspace project planning; use an owner’s workspace-scoped connection');
+      }
     }
   }
 

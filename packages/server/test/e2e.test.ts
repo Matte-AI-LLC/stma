@@ -113,7 +113,7 @@ it('runs the full flow: login → team → invite → join → token → MCP', a
   expect(docsSignedInHtml).toContain('class="rail"');
   // The guide is an account page. Alice has no workspace yet, so its rail offers
   // the way to make one and her own pages: there is no fleet to map.
-  expect(docsSignedInHtml).toContain('class="scopebar"');
+  expect(docsSignedInHtml).toContain('<details class="rail-me');
   expect(docsSignedInHtml).toContain('class="rail-link" href="/app"');
   expect(docsSignedInHtml).toContain('href="/app/tokens"');
   expect(docsSignedInHtml).toContain('no workspace yet');
@@ -722,7 +722,7 @@ it('runs the full flow: login → team → invite → join → token → MCP', a
     headers: {
       'content-type': 'application/json',
       'x-github-event': 'push',
-      'x-hub-signature-256': `sha256=${createHmac('sha256', hookTok!).update(ghBody).digest('hex')}`,
+      'x-hub-signature-256': `sha256=${createHmac('sha256', /data-github-hook-secret[^>]*>([^<]+)/.exec(teamHtml4)![1]!).update(ghBody).digest('hex')}`,
     },
     body: ghBody,
   });

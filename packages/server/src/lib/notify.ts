@@ -1,5 +1,6 @@
 import { lookup } from 'node:dns/promises';
 import type { Env } from '../env';
+import { redactSecrets } from './redact';
 
 /**
  * Whether an address is one this server must never be made to talk to.
@@ -97,8 +98,14 @@ async function resolvesOutside(hostname: string): Promise<boolean> {
 }
 
 /** Slack takes `text`, Discord takes `content`; both ignore the other key. */
-const chatPayload = (url: string, message: string) =>
-  /discord\.com\/api\/webhooks/.test(url) ? { content: message } : { text: message };
+const chatPayload = (url: string, message: string) => {
+  message = redactSecrets(message);
+  // Metadata is still peer text: disable mentions and Slack link/control syntax.
+  const safe = message.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+  return /discord\.com\/api\/webhooks/.test(url)
+    ? { content: message, allowed_mentions: { parse: [] } }
+    : { text: safe, mrkdwn: false, link_names: false, unfurl_links: false, unfurl_media: false };
+};
 
 /**
  * Post to one Slack/Discord incoming webhook and say whether it worked.

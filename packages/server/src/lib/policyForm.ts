@@ -1,5 +1,7 @@
 import {
+  looksLikeCommandRule,
   looksLikeContentRule,
+  parseCommandRule,
   parseContentRule,
   policyDocumentSchema,
   type PolicyDocument,
@@ -76,18 +78,32 @@ export function policyFromForm(
     const where = issue?.path.join('.') || 'the document';
     return { error: `${where}: ${issue?.message ?? 'is not valid'}` };
   }
-  // A line that is trying to be a machine-checked rule and is not one would be
-  // published as prose and guard nothing — the owner would believe the font was
-  // blocked and it would not be. Refuse the typo rather than the rule.
-  const malformed = parsed.data.permissions.deny.find(
+  const typo = machineRuleTypo(parsed.data);
+  if (typo) return { error: typo };
+  return { document: parsed.data };
+}
+
+/**
+ * A line that is trying to be a machine-checked rule and is not one would be
+ * published as prose and guard nothing: the owner would believe the font was
+ * blocked and it would not be. The typo is refused rather than the rule, by
+ * the form and by `publish_policy` alike, in the same words.
+ */
+export function machineRuleTypo(document: PolicyDocument): string | null {
+  const malformed = document.permissions.deny.find(
     (line) => looksLikeContentRule(line) && !parseContentRule(line),
   );
   if (malformed) {
-    return {
-      error: `permissions.deny: "${malformed.slice(0, 80)}" starts with content: but is not a valid content rule. Use: content: "text to forbid" in path/** — reason (the quotes are required; "in path" and the reason are optional).`,
-    };
+    return `permissions.deny: "${malformed.slice(0, 80)}" starts with content: but is not a valid content rule. Use: content: "text to forbid" in path/** — reason (the quotes are required; "in path" and the reason are optional).`;
   }
-  return { document: parsed.data };
+  // The shell twin (`shared/commandRules.ts`), refused for the same reason: a
+  // typo published as prose stops no command while the owner believes it does.
+  const command = document.permissions.deny.find(
+    (line) => looksLikeCommandRule(line) && !parseCommandRule(line),
+  );
+  return command
+    ? `permissions.deny: "${command.slice(0, 80)}" starts with command: but is not a valid command rule. Use: command: "git push --force" # reason (the quotes are required; the reason is optional).`
+    : null;
 }
 
 /** True when the owner cleared every box — publishing that is almost never meant. */

@@ -90,11 +90,11 @@ export function dueAt(value: string): string | null {
 // Criteria rows.
 // ---------------------------------------------------------------------------
 
-/** Rows the New work form offers. Editing offers every existing criterion and two empty rows. */
+/** New work offers up to eight rows. Editing also reserves space to replace existing criteria. */
 export const NEW_CRITERIA_ROWS = 8;
 export const EDIT_SPARE_ROWS = 2;
-/** The most rows a post is scanned for: the schema's own ceiling plus the spare rows. */
-const SCAN_ROWS = WORK_LIMITS.criteria + EDIT_SPARE_ROWS;
+/** A stale form may keep every row it offered alongside a newly filled contract. */
+export const MAX_CRITERIA_FORM_ROWS = WORK_LIMITS.criteria + Math.max(NEW_CRITERIA_ROWS, EDIT_SPARE_ROWS);
 
 /** The four things a criterion can ask for, as the form words them. */
 export const CRITERION_KINDS = [
@@ -183,7 +183,7 @@ export const rowField = field;
 export function parseCriteriaRows(form: Form): { criteria: WorkCriterionInput[]; wireToRow: number[] } {
   const criteria: WorkCriterionInput[] = [];
   const wireToRow: number[] = [];
-  for (let index = 0; index < SCAN_ROWS; index++) {
+  for (let index = 0; index < MAX_CRITERIA_FORM_ROWS; index++) {
     const text = form.text(field(index, 'text'));
     const id = form.text(field(index, 'id'));
     if (!text && !id) continue;
@@ -291,6 +291,7 @@ export function createInput(form: Form, project: string): { input: Record<string
 export const CONSOLE_OPERATIONS = [
   'patch',
   'transition',
+  'link',
   'reopen',
   'archive',
   'add_dependency',
@@ -349,6 +350,31 @@ export function commandPayload(
     }
     case 'transition':
       return done({ to: form.text('to'), ...(reason ? { reason } : {}) });
+    case 'link': {
+      const replaces = form.text('replaces_link_id');
+      // The page lists records as `kind:id` under `record`; "a record not
+      // listed" (or a page with nothing to list, or an older page) sends the
+      // pasted `kind` and `target_id` instead.
+      const record = form.text('record');
+      const pasted = form.text('target_id');
+      let kind = form.text('kind');
+      let target = pasted;
+      if (record && record !== 'paste') {
+        if (pasted) {
+          throw new FormError(
+            'Choose a record from the list or choose "A record not listed" and paste its ID, not both: the pasted ID would be ignored.',
+          );
+        }
+        const at = record.indexOf(':');
+        kind = at > 0 ? record.slice(0, at) : '';
+        target = at > 0 ? record.slice(at + 1) : '';
+      }
+      if (!target) {
+        throw new FormError(record === 'paste' ? 'Paste the ID of the record to link.' : 'Choose a record to link, or paste its ID.');
+      }
+      return done({ kind, target_id: target,
+        ...(replaces ? { replaces_link_id: replaces } : {}), ...(reason ? { reason } : {}) });
+    }
     case 'reopen':
       return done({ reason });
     case 'archive':

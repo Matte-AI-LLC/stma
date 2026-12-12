@@ -50,6 +50,8 @@ export const CHECK_NAMES: Record<string, string> = {
   checkpoint: 'Delivered commit',
   knowledge: 'Knowledge',
   outcome: 'Outcome',
+  branch_guard: 'Branch guard',
+  tests_claim: 'Tests claim',
 };
 
 export const STATE_WORDS: Record<EvidenceState, string> = {

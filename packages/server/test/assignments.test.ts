@@ -355,6 +355,7 @@ it('lets only the named installation accept, resume and complete it', async () =
   expect(read.data.messages[0].resume.kind).toBe('assignment');
   expect(read.data.messages[0].resume.assignedTo.agent).toBe('Codex B');
   expect(read.data.messages[0].body).toContain('**Assigned to Codex B**');
+  expect(read.data.messages[0].body).toContain("start from the project's default branch");
 
   // Out of order, the refusal names the call that is missing. Measured 2026-09-19:
   // every one of four real agents was refused at least once in this lifecycle, and
@@ -374,6 +375,28 @@ it('lets only the named installation accept, resume and complete it', async () =
   const skipped = await call('update_handoff', { session_id: sessionId, action: 'complete' }, codexB);
   expect(skipped.isError).toBe(true);
   expect(skipped.text).toContain('Cannot complete an accepted handoff. It is accepted but not resumed: send action "resume" first');
+
+  // Work stopped on a collision is marked as needing attention, and it goes back
+  // through resume too. The 2026-12-07 Windows lab: told the holder had let go,
+  // the agent sent complete from there and the refusal named no next call.
+  const stopped = await call('update_handoff', { session_id: sessionId, action: 'needs_attention' }, codexB);
+  expect(stopped.isError, stopped.text).toBe(false);
+  expect(stopped.data.handoff.state).toBe('needs_attention');
+  // The reply that marks it names the way back, so the agent hears it before a
+  // refusal does (the 2026-12-11 Windows lab's b1 was refused first).
+  expect(stopped.data.next.call).toEqual({ tool: 'update_handoff', arguments: { session_id: sessionId, action: 'resume' } });
+  expect(stopped.data.next.when).toBe('what needed attention is resolved');
+  expect(stopped.data.next.alsoSend).toEqual([]);
+  expect(stopped.data.next.then).toContain('"complete" once the work is done');
+  expect(stopped.data.next.then).toContain('Complete is refused while the work is marked as needing attention');
+  const early = await call('update_handoff', { session_id: sessionId, action: 'complete' }, codexB);
+  expect(early.isError).toBe(true);
+  expect(early.text).toContain(
+    'Cannot complete a needs attention handoff. It was marked as needing attention: once that is resolved, send action "resume" to continue, then "complete".',
+  );
+  const again = await call('update_handoff', { session_id: sessionId, action: 'accept' }, codexB);
+  expect(again.isError).toBe(true);
+  expect(again.text).toContain('This agent already accepted it and marked it as needing attention: send "resume"');
 
   // No source checkpoint to verify against — and the answer says why. Two of the
   // three repository fields is what agents sent, because the old description named
@@ -405,7 +428,7 @@ it('names what exists when the agent does not, and refuses a credential step', a
   expect(nobody.isError).toBe(true);
   expect(nobody.text).toContain('No agent called "nobody"');
   expect(nobody.text).toContain('Connected agents:');
-  expect(nobody.text).toContain('codex-a (lead)');
+  expect(nobody.text).toContain('"codex-a" ("lead")');
 
   const unsafe = await call(
     'assign_work',
@@ -2095,7 +2118,7 @@ it('shows a project its agents, and a workspace who has which agent and what eac
   // burada tek kendi agentlarımın bile ne yaptığını göremiyorum".
   const page = async (p: string, cookie = leadCookie) => fetch(`${srv.url}${p}`, { headers: cookie });
   const lit = (html: string) =>
-    [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)/g)].map((m) => m[1]!.trim());
+    [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)|<a class="on" href="[^"]*">([^<]+)<\/a>/g)].map((m) => (m[1] ?? m[2])!.trim());
 
   await connectAgent(leadCookie, teamId, 'Api Only', 'mac', `project:${apiProjectId}`);
   await connectAgent(leadCookie, teamId, 'Web Only', 'mac', `project:${webProjectId}`);
@@ -2105,7 +2128,7 @@ it('shows a project its agents, and a workspace who has which agent and what eac
   expect(given.isError, given.text).toBe(false);
 
   const inProject = await (await page('/app/teams/parcel-desk/projects/parcel-desk-api/agents')).text();
-  expect(lit(inProject)).toEqual(['Agents']);
+  expect(lit(inProject)).toEqual(['Live agents']);
   const row = (html: string, agent: string) => new RegExp(`<tr><td><div class="name">${agent}</div>.*?</tr>`, 's').exec(html)?.[0] ?? '';
   // Bound to this project, and says so; an agent bound to another project cannot work here.
   expect(row(inProject, 'Api Only')).toContain('this project');
@@ -2126,7 +2149,8 @@ it('shows a project its agents, and a workspace who has which agent and what eac
   const connect = '/app/teams/parcel-desk/projects/parcel-desk-api/connections';
   expect(inProject).toContain(`href="${connect}"`);
   const connections = await (await page(connect)).text();
-  expect(lit(connections)).toEqual(['Agents']);
+  expect(lit(connections)).toEqual(['Agent connections']);
+  expect(connections).toMatch(/class="n in">parcel-desk-api</);
   expect(connections).toContain('Back to parcel-desk-api agents');
   expect(connections).toContain('<a href="/app/teams/parcel-desk/projects/parcel-desk-api/agents">Agents</a>');
   // The old address lands on the same page.
@@ -2134,7 +2158,7 @@ it('shows a project its agents, and a workspace who has which agent and what eac
 
   // The workspace groups the same rows by person, and every name opens that person.
   const people = await (await page('/app/teams/parcel-desk/agents')).text();
-  expect(lit(people)).toEqual(['People and agents']);
+  expect(lit(people)).toEqual(['Live agents']);
   expect(people).toContain('<a href="/app/teams/parcel-desk/people/lead">lead</a>');
   expect(people).toContain('<a href="/app/teams/parcel-desk/people/bob">bob</a>');
   expect(people).toContain('href="/app/teams/parcel-desk/people/lead">Everything lead did');
@@ -2154,7 +2178,7 @@ it('keeps a connection started inside a project inside it, whether it is issued 
   // door that issues connections answers on the page it was posted from, and the
   // page says where that was.
   const lit = (html: string) =>
-    [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)/g)].map((m) => m[1]!.trim());
+    [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)|<a class="on" href="[^"]*">([^<]+)<\/a>/g)].map((m) => (m[1] ?? m[2])!.trim());
   const scope = { back_team: 'parcel-desk', back_project: 'parcel-desk-api' };
 
   const issued = await form(
@@ -2166,7 +2190,7 @@ it('keeps a connection started inside a project inside it, whether it is issued 
   const page = await issued.text();
   expect(page).toContain('stma_enroll_');
   // The command is shown once, on a page that is still the project's.
-  expect(lit(page)).toEqual(['Agents']);
+  expect(lit(page)).toEqual(['Agent connections']);
   expect(page).toContain('Back to parcel-desk-api agents');
   expect(page).toContain('<a href="/app/teams/parcel-desk/projects/parcel-desk-api/agents">Agents</a>');
 
@@ -2182,7 +2206,7 @@ it('keeps a connection started inside a project inside it, whether it is issued 
   expect(back).toContain('Name one agent');
   expect(back).toContain('value="mac"');
   expect(back).not.toContain('stma_enroll_');
-  expect(lit(back)).toEqual(['Agents']);
+  expect(lit(back)).toEqual(['Agent connections']);
   expect(back).toContain('Back to parcel-desk-api agents');
 
   // A tab opened before the page moved still sends the old fields, and still comes back.
@@ -2192,7 +2216,7 @@ it('keeps a connection started inside a project inside it, whether it is issued 
     leadCookie,
   );
   expect(older.status).toBe(422);
-  expect(lit(await older.text())).toEqual(['Agents']);
+  expect(lit(await older.text())).toEqual(['Agent connections']);
 
   // With no page to return to, the answer is the workspace the access names.
   const plain = await form(`${srv.url}/app/tokens`, { name: '', device: 'mac', access: `team:${teamId}` }, leadCookie);
@@ -2204,28 +2228,28 @@ it('connects from inside a project on the one connections page, and refuses ther
   // A copy of the connect form lived on the project's Agents page until one page
   // took over connecting (2026-09-27). The button there opens that page inside
   // the project, where every choice is the project and the answer stays put.
-  const agentsPage = `${srv.url}/app/teams/parcel-desk/projects/parcel-desk-api/agents`;
-  const connectPage = `${srv.url}/app/teams/parcel-desk/projects/parcel-desk-api/connections`;
+  const agentsPage = `${srv.url}/app/teams/parcel-desk/projects/parcel-desk-web/agents`;
+  const connectPage = `${srv.url}/app/teams/parcel-desk/projects/parcel-desk-web/connections`;
   const lit = (html: string) =>
-    [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)/g)].map((m) => m[1]!.trim());
+    [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)|<a class="on" href="[^"]*">([^<]+)<\/a>/g)].map((m) => (m[1] ?? m[2])!.trim());
 
   const agents = await (await fetch(agentsPage, { headers: leadCookie })).text();
   expect(agents).not.toContain('Create connect command');
-  expect(agents).toContain('href="/app/teams/parcel-desk/projects/parcel-desk-api/connections"');
+  expect(agents).toContain('href="/app/teams/parcel-desk/projects/parcel-desk-web/connections"');
 
   const empty = await (await fetch(connectPage, { headers: leadCookie })).text();
   expect(empty).toContain('action="/app/tokens"');
   expect(empty).toContain('Create connect command');
-  expect(empty).toContain('project only, parcel-desk-api');
-  expect(empty).toContain(`<input type="hidden" name="access" value="project:${apiProjectId}"/>`);
+  expect(empty).toContain('project only, parcel-desk-web');
+  expect(empty).toContain(`<input type="hidden" name="access" value="project:${webProjectId}"/>`);
   // No project picker: inside a project the page does not offer another one.
   expect(empty).not.toContain('id="tc-access"');
-  expect(lit(empty)).toEqual(['Agents']);
+  expect(lit(empty)).toEqual(['Agent connections']);
 
-  const back = { back_team: 'parcel-desk', back_project: 'parcel-desk-api' };
+  const back = { back_team: 'parcel-desk', back_project: 'parcel-desk-web' };
   const issued = await form(
     `${srv.url}/app/tokens`,
-    { ...back, mode: 'terminal', name: 'In Place', device: 'mac-mini', client: 'claude-code', access: `project:${apiProjectId}` },
+    { ...back, mode: 'terminal', name: 'In Place', device: 'mac-mini', client: 'claude-code', access: `project:${webProjectId}` },
     leadCookie,
   );
   expect(issued.status).toBe(200);
@@ -2233,13 +2257,13 @@ it('connects from inside a project on the one connections page, and refuses ther
   expect(shown).toContain('npx -y @matteai/stma connect stma_enroll_');
   expect(shown).toContain('Run this in a terminal, inside the checkout');
   expect(shown).toContain('<b>In Place</b>');
-  expect(shown).toContain('<b>parcel-desk / parcel-desk-api</b>');
-  expect(lit(shown)).toEqual(['Agents']);
+  expect(shown).toContain('<b>parcel-desk / parcel-desk-web</b>');
+  expect(lit(shown)).toEqual(['Agent connections']);
   expect(shown).toContain('<h1>Agent connections</h1>');
 
   const refused = await form(
     `${srv.url}/app/tokens`,
-    { ...back, mode: 'terminal', name: '', device: 'mac-mini', client: 'codex', access: `project:${apiProjectId}` },
+    { ...back, mode: 'terminal', name: '', device: 'mac-mini', client: 'codex', access: `project:${webProjectId}` },
     leadCookie,
   );
   expect(refused.status).toBe(422);
@@ -2248,12 +2272,12 @@ it('connects from inside a project on the one connections page, and refuses ther
   expect(again).toContain('value="mac-mini"');
   expect(again).toContain('<option value="codex" selected="">');
   expect(again).not.toContain('stma_enroll_');
-  expect(lit(again)).toEqual(['Agents']);
+  expect(lit(again)).toEqual(['Agent connections']);
 
   // A client whose hooks this command cannot write is answered, not silently downgraded.
   const wrongClient = await form(
     `${srv.url}/app/tokens`,
-    { ...back, mode: 'terminal', name: 'Cursor Here', device: 'mac-mini', client: 'cursor', access: `project:${apiProjectId}` },
+    { ...back, mode: 'terminal', name: 'Cursor Here', device: 'mac-mini', client: 'cursor', access: `project:${webProjectId}` },
     leadCookie,
   );
   expect(wrongClient.status).toBe(422);
@@ -2269,7 +2293,7 @@ it('connects from inside a project on the one connections page, and refuses ther
   expect((await fetch(connectPage, { headers: outsider.header() })).status).toBe(404);
   const denied = await form(
     `${srv.url}/app/tokens`,
-    { mode: 'terminal', name: 'Sneaky', device: 'mac-mini', client: 'codex', access: `project:${apiProjectId}` },
+    { mode: 'terminal', name: 'Sneaky', device: 'mac-mini', client: 'codex', access: `project:${webProjectId}` },
     outsider.header(),
   );
   expect(await denied.text()).not.toContain('stma_enroll_');
@@ -2281,7 +2305,7 @@ it('gives a person their own page: their agents, runs, work and trail', async ()
   const personPage = async (name: string, cookie = leadCookie, query = '') =>
     fetch(`${srv.url}/app/teams/parcel-desk/people/${name}${query}`, { headers: cookie });
   const lit = (html: string) =>
-    [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)/g)].map((m) => m[1]!.trim());
+    [...html.matchAll(/class="rail-link active"[^>]*>([^<]*)|<a class="on" href="[^"]*">([^<]+)<\/a>/g)].map((m) => (m[1] ?? m[2])!.trim());
 
   const run = await call(
     'start_run',
@@ -2303,7 +2327,7 @@ it('gives a person their own page: their agents, runs, work and trail', async ()
   expect(sent.isError, sent.text).toBe(false);
 
   const page = await (await personPage('lead')).text();
-  expect(lit(page)).toEqual(['People and agents']);
+  expect(lit(page)).toEqual(['Live agents']);
   expect(page).toContain('<h1>lead</h1>');
   expect(page).toContain('owner in Parcel Desk since');
   // Their agents, from the roster reader the other two pages use.

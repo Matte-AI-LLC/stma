@@ -6,9 +6,11 @@ import { agentRuns, policyBundles, projects } from '../db/schema';
 import { projectForTeam, teamForUser } from '../domain/access';
 import { effectivePolicy } from '../domain/policies';
 import { effectiveLimits } from '../lib/entitlements';
+import { POLICY_PACKS } from '../lib/policyPacks';
 import { listToLines, runtimesToLines } from '../lib/policyForm';
 import { sectionHref } from '../lib/scope';
 import type { AppEnv } from '../types';
+import { AgentAssist, policyAssist } from '../ui/AgentAssist';
 import { PageHead, teamTrail } from '../ui/Console';
 import { ensureRail } from '../lib/rail';
 import { AppLayout } from '../ui/Layout';
@@ -94,7 +96,7 @@ export async function renderPolicyEditor(
           <span class="tile tile-44 tile-gray">·</span>
           <h2 class="title m0">Owners publish policy</h2>
           <p class="m0 sub">
-            You can read every rule in force on the governance page — publishing a new version is
+            You can read every rule in force on the Policy page — publishing a new version is
             an owner action, because it changes what every agent on the team is told.
           </p>
           <a class="btn" href={`/app/teams/${team.slug}/governance`} style="align-self:flex-start">
@@ -174,10 +176,10 @@ export async function renderPolicyEditor(
                   team,
                   { label: 'Projects', href: `/app/teams/${team.slug}/projects` },
                   { label: scopeProject.name, href: `/app/teams/${team.slug}/projects/${encodeURIComponent(scopeProject.slug)}` },
-                  { label: 'Governance', href: governance },
-                  { label: 'Policy' },
+                  { label: 'Policy', href: governance },
+                  { label: 'Edit' },
                 )
-              : teamTrail(team, { label: 'Governance', href: governance }, { label: 'Policy' })
+              : teamTrail(team, { label: 'Policy', href: governance }, { label: 'Edit' })
           }
           title={`Edit policy — ${scopeLabel}`}
           sub="A document, not a dialog: write on the left, read what every agent will receive on the right."
@@ -240,7 +242,7 @@ export async function renderPolicyEditor(
               id="pf-guidance"
               name="guidance"
               rows={3}
-              placeholder="Keep migrations backwards compatible.&#10;Never touch another agent's branch — open a debug session instead."
+              placeholder="Keep migrations backwards compatible.&#10;Never touch another agent's branch — open a conversation instead."
             >
               {typed('guidance', draft ? listToLines(draft.guidance) : '')}
             </textarea>
@@ -263,9 +265,38 @@ export async function renderPolicyEditor(
               Sentences the agent must not do. A line shaped{' '}
               <code>content: "text" in path/** — reason</code> is also checked by the local file
               guard: an edit that would add that text there is stopped on the agent's machine and
-              shows up under Governance → Policy violations with the agent's name. The text is a
-              plain, case-insensitive match; the content itself never leaves the machine.
+              shows up under Policy violations on the Policy page with the agent's name. The text is a
+              plain, case-insensitive match; the content itself never leaves the machine. A line
+              shaped <code>command: "git push --force" # reason</code> is checked by the same hook
+              before a shell command runs: a command that contains those words, as written and in
+              order, is stopped. The command itself never leaves the machine either.
             </span>
+            <details class="policy-packs">
+              <summary>Starter rules for shell commands</summary>
+              <p class="help">
+                Each pack adds its lines to Denied. Nothing is published until you press Publish,
+                and every line stays editable. A command spelled another way is not stopped, so a
+                pack lists the common spellings separately.
+              </p>
+              {POLICY_PACKS.map((pack) => (
+                <div class="policy-pack">
+                  <div class="row">
+                    <b>{pack.title}</b>
+                    <button
+                      class="btn btn-sm"
+                      type="button"
+                      hidden
+                      data-append-lines={JSON.stringify(pack.lines)}
+                      data-append-to="pf-deny"
+                    >
+                      Add to Denied
+                    </button>
+                  </div>
+                  <p class="help m0">{pack.why}</p>
+                  <pre class="policy-pack-lines">{pack.lines.join('\n')}</pre>
+                </div>
+              ))}
+            </details>
           </div>
 
           <div class="field">
@@ -383,6 +414,7 @@ export async function renderPolicyEditor(
         </form>
 
         <div class="col">
+          <AgentAssist {...policyAssist(scopeProject)} />
           <div class="darkcard">
             <span class="overline">What get_policy will serve</span>
             <div class="cmd inner">

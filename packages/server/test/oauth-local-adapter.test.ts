@@ -67,7 +67,7 @@ it.skipIf(process.platform === 'win32')('rejects a group-writable parent directo
   await expect(localOAuthConnection('test-profile', server, home)).rejects.toThrow('not private');
 });
 
-it('spawns PowerShell without a policy bypass and without cmdlets, so it does not read as malware', () => {
+it('uses system PowerShell without a policy bypass or cmdlets', () => {
   // Measured in the first two-device round, 2026-09-20: Kaspersky System Watcher
   // killed `adapter disconnect` on Windows as PDM:Trojan.Win32.Generic before it had
   // revoked anything. Node spawning a hidden PowerShell with -ExecutionPolicy Bypass
@@ -78,7 +78,8 @@ it('spawns PowerShell without a policy bypass and without cmdlets, so it does no
   const cli = path.join(__dirname, '..', '..', 'cli', 'src');
   for (const file of ['oauthLocal.ts', 'windowsAcl.ts']) {
     const source = readFileSync(path.join(cli, file), 'utf8');
-    const spawns = source.match(/spawnSync\('powershell\.exe', \[[^\]]*\]/g) ?? [];
+    expect(source, file).toContain("const executable = windowsSystemExecutable('powershell.exe');");
+    const spawns = source.match(/spawnSync\(executable, \[[^\]]*\]/g) ?? [];
     expect(spawns.length, `${file} spawns PowerShell`).toBeGreaterThan(0);
     for (const call of spawns) {
       expect(call, file).not.toMatch(/ExecutionPolicy|Bypass|EncodedCommand|WindowStyle/i);

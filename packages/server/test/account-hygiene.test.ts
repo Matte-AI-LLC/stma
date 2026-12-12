@@ -1,7 +1,9 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { users } from '../src/db/schema';
 import { loadEnv } from '../src/env';
 import { startServer, type StartedServer } from '../src/server';
 
@@ -405,6 +407,9 @@ it('blocks account deletion for a sole owner, then deletes (scrubs) after the bl
   const hostTeamPath = await createTeam(hostOwner, 'Host Co');
 
   const doomed = await signup('doomed-user@example.com', 'doomedpass1');
+  const [before] = await srv.db.select({ id: users.id, lastSignedInAt: users.lastSignedInAt })
+    .from(users).where(eq(users.email, 'doomed-user@example.com'));
+  expect(before!.lastSignedInAt).toBeInstanceOf(Date);
   await joinTeam(hostOwner, doomed, hostTeamPath); // plain member elsewhere
   const soloTeamPath = await createTeam(doomed, 'Solo Co'); // sole owner here
   const doomedToken = await createToken(doomed, 'doomed-cli');
@@ -457,6 +462,9 @@ it('blocks account deletion for a sole owner, then deletes (scrubs) after the bl
   });
   expect(del.status).toBe(302);
   expect(del.headers.get('location')).toBe('/');
+  const [scrubbed] = await srv.db.select({ lastSignedInAt: users.lastSignedInAt })
+    .from(users).where(eq(users.id, before!.id));
+  expect(scrubbed!.lastSignedInAt).toBeNull();
 
   // Signed out everywhere; password sign-in is gone.
   const appAfter = await fetch(`${srv.url}/app`, { headers: doomed.header(), redirect: 'manual' });

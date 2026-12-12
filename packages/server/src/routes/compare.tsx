@@ -410,11 +410,11 @@ const environmentsPage = async (c: Context<AppEnv>) => {
           </h2>
           <p class="m0 sub" style="max-width:46ch">
             All {result.comparedKeys} compared keys match across both machines. If the bug still
-            only happens on one side, the cause is outside the captured environment — open a debug
-            session.
+            only happens on one side, the cause is outside the captured environment, so open a
+            conversation.
           </p>
           <a class="btn" href="/app/sessions">
-            Start a debug session
+            Start a conversation
           </a>
         </div>
       ) : null}

@@ -50,6 +50,11 @@ export const CRITICAL_AUDIT_ACTIONS = [
   'execution_dispatchers_changed',
   'execution_capacity_changed',
   'execution_capacity_reconciled',
+  // One applied access change (`domain/accessManagement.ts`): a Knowledge read
+  // grant or restriction, a role change, a removal or a revoked connection.
+  // The subject is the `access_changes` row, which holds the commands and the
+  // result; never a record's title or content.
+  'access_changed',
 ] as const;
 export type CriticalAuditAction = (typeof CRITICAL_AUDIT_ACTIONS)[number];
 
@@ -80,6 +85,8 @@ export interface SecurityHooks {
   /** Must write on the supplied transaction. Throwing rolls back the mutation. */
   audit?: (db: Db, event: CriticalAuditEvent) => Promise<void>;
   membershipFilter?: (userId: string, principal?: SecurityPrincipal) => SQL | undefined;
+  /** Durable decision capability for a named person, independent of the viewer's login proof. */
+  projectDecisionCapability?: (input: { userId: SQL; teamId: SQL; projectId: SQL }) => SQL;
   authorize?: (
     db: Db,
     principal: SecurityPrincipal,
@@ -104,6 +111,10 @@ export interface SecurityHooks {
     input: { userId: string; teamId: string; projectId: string | null },
   ) => Promise<boolean>;
   accountDeleted?: (db: Db, userId: string) => Promise<void>;
+  /** Composition lock order before core account/workspace deletion locks. */
+  beforeAccountDeletion?: (db: Db, userId: string) => Promise<void>;
+  /** Cleanup of derived access, on the same transaction as membership removal. */
+  workspaceMemberRemoved?: (db: Db, input: { teamId: string; userId: string }) => Promise<void>;
   /**
    * A sign-in that stopped for an authenticator code has just finished: the
    * browser session `sessionId` now exists for `userId`. A composition that
@@ -138,6 +149,8 @@ export const membershipUser = (userId: string) =>
     eq(memberships.userId, userId),
     context.getStore()?.hooks.membershipFilter?.(userId, context.getStore()?.principal),
   )!;
+export const projectDecisionCapability = (input: { userId: SQL; teamId: SQL; projectId: SQL }): SQL | undefined =>
+  context.getStore()?.hooks.projectDecisionCapability?.(input);
 export const authorizeSecurity = async (
   db: Db,
   operation: string,
@@ -147,6 +160,12 @@ export const authorizeSecurity = async (
   return state?.principal
     ? ((await state.hooks.authorize?.(db, state.principal, operation, args)) ?? null)
     : null;
+};
+export const workspaceMemberRemoved = async (db: Db, input: { teamId: string; userId: string }) => {
+  await context.getStore()?.hooks.workspaceMemberRemoved?.(db, input);
+};
+export const beforeAccountDeletion = async (db: Db, userId: string) => {
+  await context.getStore()?.hooks.beforeAccountDeletion?.(db, userId);
 };
 export class SecurityRefusal extends Error {}
 export const analystCredentialIssued = async (db: Db, input: { userId: string; teamId: string; projectId: string; tokenId: string }) =>

@@ -314,7 +314,7 @@ export async function seedDemoWorkspace(input: DemoInput): Promise<DemoWorkspace
     const created = (
       await tx
         .insert(teams)
-        .values({ name: DEMO_WORKSPACE, slug, createdBy: account.id, inboundToken: randomCode(16) })
+        .values({ name: DEMO_WORKSPACE, slug, createdBy: account.id, inboundToken: randomCode(16), githubHookSecret: randomCode(32) })
         .returning()
     )[0]!;
     await tx.insert(memberships).values({ teamId: created.id, userId: account.id, role: 'owner' });

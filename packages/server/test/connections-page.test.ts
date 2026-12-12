@@ -37,7 +37,11 @@ const form = (pathname: string, body: Record<string, string>, jar = cookie) =>
   });
 const get = (pathname: string, jar = cookie) => fetch(srv.url + pathname, { headers: { cookie: jar }, redirect: 'manual' });
 const html = async (pathname: string, jar = cookie) => (await fetch(srv.url + pathname, { headers: { cookie: jar } })).text();
-const lit = (page: string) => [...page.matchAll(/class="rail-link active"[^>]*>([^<]*)/g)].map((m) => m[1]!.trim());
+const lit = (page: string) =>
+  [...page.matchAll(/class="rail-link active"[^>]*>([^<]*)|<a class="on" href="[^"]*">([^<]+)<\/a>/g)].map((m) => (m[1] ?? m[2])!.trim());
+// The person's menu at the foot of the rail, which holds settings since 2026-12-05.
+const menuLinks = (page: string) =>
+  [...(/<div class="rail-me-menu">(.*?)<\/details>/s.exec(page)?.[1] ?? '').matchAll(/<a[^>]*>([^<]+)<\/a>/g)].map((m) => m[1]!.trim());
 const railLinks = (page: string) => [...page.matchAll(/class="rail-link[^"]*" href="([^"]*)">([^<]*)/g)].map((m) => m[2]!.trim());
 
 async function signIn(username: string) {
@@ -86,7 +90,8 @@ it('puts one Agent connections page in the workspace, and none in the account', 
   const page = await html('/app/teams/alpha-works/connections');
   expect(lit(page)).toEqual(['Agent connections']);
   const links = railLinks(page);
-  expect(links.filter((label) => label === 'Agent connections')).toHaveLength(1);
+  expect(links).not.toContain('Agent connections');
+  expect(menuLinks(page).filter((label) => label === 'Agent connections')).toHaveLength(1);
   expect(links).not.toContain('Connect & test');
   expect(links).not.toContain('Connect &amp; test');
   // Setup, test, explicit execution opt-in, then connection management.
@@ -142,7 +147,8 @@ it('keeps every choice on the project when the page is opened inside it', async 
   expect((await get('/app/tokens?team=alpha-works&project=alpha-api')).headers.get('location')).toBe(inside);
 
   const page = await html(inside);
-  expect(lit(page)).toEqual(['Agents']);
+  expect(lit(page)).toEqual(['Agent connections']);
+  expect(page).toMatch(/class="n in">alpha-api</);
   expect(page).toContain('Back to alpha-api agents');
   expect(page).toContain(`<input type="hidden" name="access" value="project:${alphaProject}"/>`);
   expect(page).toContain('stma adapter activate --target codex');

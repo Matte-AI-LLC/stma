@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { VERSION } from './version.js';
+import { trustedCommand } from './trustedCommand.js';
 
 /**
  * One command, no infrastructure.
@@ -115,16 +116,18 @@ export async function serve(options: ServeOptions): Promise<void> {
   const base = `http://${options.host === '0.0.0.0' ? 'localhost' : options.host}:${options.port}`;
   const entry = resolveServerEntry();
   const env = serveEnv(options);
+  const download = entry ? null : trustedCommand('npx', ['-y', serverSpec()], process.cwd(), env);
 
   const child = entry
     ? spawn(process.execPath, [entry], { env, stdio: ['ignore', 'inherit', 'inherit'] })
     : // No local copy: fetch it once, exactly as npx would. Said out loud, because
       // a command that silently downloads a server is not a command anyone should trust.
       (console.log(`Fetching ${serverSpec()} (first run only)…`),
-      spawn('npx', ['-y', serverSpec()], {
-        env,
+      spawn(download!.file, download!.args, {
+        env: download!.env ?? env,
         stdio: ['ignore', 'inherit', 'inherit'],
-        shell: process.platform === 'win32',
+        shell: false,
+        windowsVerbatimArguments: download!.windowsVerbatimArguments,
       }));
 
   const stop = () => {

@@ -9,9 +9,10 @@ import {
 } from '../lib/clickup';
 import { getIssue, listOpenIssues, parseIssueRef, searchIssues } from '../lib/github';
 import { getJiraIssue } from '../lib/jira';
-import { clickupForTeam, githubForTeam, jiraForTeam } from './integrations';
+import { getLinearIssue, isLinearReference, listLinearIssues, parseLinearIssueRef, type LinearConfig, type LinearIssue } from '../lib/linear';
+import { clickupForTeam, githubForTeam, jiraForTeam, linearForTeam } from './integrations';
 
-export const TRACKERS = ['jira', 'github', 'clickup'] as const;
+export const TRACKERS = ['jira', 'github', 'clickup', 'linear'] as const;
 export type Tracker = (typeof TRACKERS)[number];
 
 export interface NamedTicket {
@@ -41,6 +42,7 @@ export const TRACKER_NAMES: Record<Tracker, string> = {
   jira: 'Jira',
   github: 'GitHub',
   clickup: 'ClickUp',
+  linear: 'Linear',
 };
 
 /**
@@ -57,14 +59,15 @@ export const TRACKER_NAMES: Record<Tracker, string> = {
  * One reader, so the form cannot offer a tracker the handler will not use.
  */
 async function trackerConnections(db: Db, teamId: string, projectId: string | null) {
-  const [jira, github, githubTeamWide, clickup, clickupTeamWide] = await Promise.all([
+  const [jira, github, githubTeamWide, clickup, clickupTeamWide, linear] = await Promise.all([
     jiraForTeam(db, teamId),
     githubForTeam(db, teamId, projectId),
     githubForTeam(db, teamId),
     clickupForTeam(db, teamId, projectId),
     clickupForTeam(db, teamId),
+    linearForTeam(db, teamId),
   ]);
-  return { jira, github: github ?? githubTeamWide, clickup: clickup ?? clickupTeamWide };
+  return { jira, github: github ?? githubTeamWide, clickup: clickup ?? clickupTeamWide, linear };
 }
 
 /**
@@ -99,7 +102,13 @@ export function guessTracker(typed: string, connected: readonly Tracker[]): Trac
   const value = typed.trim();
   if (!value) return null;
   if (parseIssueRef(value, 'owner/repo')) return 'github';
-  if (/^[A-Za-z][A-Za-z0-9]+-\d+$/.test(value)) return 'jira';
+  // A Linear link or `linear:` prefix is unmistakable. A bare `ENG-123` has
+  // Jira's shape too: it is Linear's only where Linear is connected and Jira
+  // is not, and a picked Linear issue always carries the prefix.
+  if (isLinearReference(value)) return 'linear';
+  if (/^[A-Za-z][A-Za-z0-9]+-\d+$/.test(value)) {
+    return connected.includes('linear') && !connected.includes('jira') ? 'linear' : 'jira';
+  }
   if (/app\.clickup\.com\/t\//i.test(value) || /^clickup:/i.test(value)) return 'clickup';
   if (connected.includes('clickup') && parseClickupTaskRef(value)) return 'clickup';
   return null;
@@ -111,6 +120,7 @@ export function ticketExamples(connected: readonly Tracker[]): string {
   if (connected.includes('jira')) shapes.push('PROJ-42');
   if (connected.includes('github')) shapes.push('#42 or owner/repo#42');
   if (connected.includes('clickup')) shapes.push('a ClickUp task link');
+  if (connected.includes('linear')) shapes.push(connected.includes('jira') ? 'a Linear issue link or linear:ENG-42' : 'ENG-42 or a Linear issue link');
   return shapes.join(', ');
 }
 
@@ -118,6 +128,7 @@ export function ticketExamples(connected: readonly Tracker[]): string {
 export function ticketPlaceholder(connected: readonly Tracker[]): string {
   if (connected.includes('jira')) return 'PROJ-42';
   if (connected.includes('github')) return '#42';
+  if (connected.includes('linear')) return 'ENG-42';
   return 'https://app.clickup.com/t/…';
 }
 
@@ -160,7 +171,7 @@ export const TICKET_SEARCH_MAX = 80;
  * let a tracker be searchable but not browsable, which is a distinction nobody
  * reading the dialog could explain.
  */
-export const PICKABLE_TRACKERS: readonly Tracker[] = ['github', 'clickup'];
+export const PICKABLE_TRACKERS: readonly Tracker[] = ['github', 'clickup', 'linear'];
 
 /**
  * Said on the page, so a missing button is an answer rather than a gap.
@@ -208,6 +219,41 @@ export interface TicketList {
 }
 
 type TicketListResult = { ok: true; value: TicketList } | { ok: false; error: string };
+
+/**
+ * `linear:ENG-42`: the prefix keeps a Linear identifier from being read as a
+ * Jira key (same shape) by `start_run`'s Jira lookup or by a pasted reference
+ * in a workspace that has both, so a pick always lands on the tracker it came from.
+ */
+const linearOption = (issue: LinearIssue): TicketOption => ({
+  ref: `linear:${issue.identifier}`,
+  key: issue.identifier,
+  summary: issue.title,
+  status: issue.state,
+  updatedAt: issue.updatedAt ? new Date(issue.updatedAt) : null,
+});
+
+const linearScope = (linear: LinearConfig) => (linear.teamKey ? `the ${linear.teamKey} team in Linear` : `the ${linear.urlKey} Linear workspace`);
+
+async function linearTickets(env: Env, linear: LinearConfig | undefined, text?: string): Promise<TicketListResult> {
+  if (!linear) return { ok: false, error: 'No Linear connection reaches this workspace any more.' };
+  const issues = await listLinearIssues(env, linear, TICKET_PICKER_LIMIT, text);
+  if (!issues.ok) {
+    return {
+      ok: false,
+      error: `Could not ${text ? 'search' : 'read'} open issues in ${linearScope(linear)} (${issues.error}). Check that the connected key still works, or paste the issue link instead.`,
+    };
+  }
+  return {
+    ok: true,
+    value: {
+      options: issues.value.map(linearOption),
+      bound: text
+        ? `Linear searched the titles of every open issue in ${linearScope(linear)}; the ${TICKET_PICKER_LIMIT} most recently updated matches are shown.`
+        : `The ${TICKET_PICKER_LIMIT} most recently updated open issues in ${linearScope(linear)}. Search above, or paste an issue link, to reach an older one.`,
+    },
+  };
+}
 
 /** `owner/repo#42`, the same key `readNamedTicket` builds: a number on its own
  *  says nothing on a ledger line read next to another project's work. */
@@ -261,6 +307,7 @@ export async function listTicketsFor(
   if (tracker === 'jira') return { ok: false, error: JIRA_PICK_NOTE };
 
   const found = await trackerConnections(db, teamId, projectId);
+  if (tracker === 'linear') return linearTickets(env, found.linear);
   if (tracker === 'github') {
     const github = found.github;
     if (!github) {
@@ -335,6 +382,7 @@ export async function searchTicketsFor(
   if (!typed) return listTicketsFor(db, env, teamId, projectId, tracker);
 
   const found = await trackerConnections(db, teamId, projectId);
+  if (tracker === 'linear') return linearTickets(env, found.linear, typed);
   if (tracker === 'github') {
     const github = found.github;
     if (!github) {
@@ -426,11 +474,37 @@ export async function readNamedTicket(
     return { ok: true, value: { tracker, key: issue.value.key, reference: issue.value.key, summary: issue.value.summary, status: issue.value.status, url: issue.value.url } };
   }
 
+  if (tracker === 'linear') {
+    const linear = found.linear!;
+    const ref = parseLinearIssueRef(value);
+    if (!ref) return { ok: false, error: `"${value}" is not a Linear issue. Try ENG-42, linear:ENG-42 or the issue's link.` };
+    if (ref.urlKey && ref.urlKey !== linear.urlKey) {
+      return { ok: false, error: `That link is to the ${ref.urlKey} Linear workspace; this workspace is connected to ${linear.urlKey}. Nothing was read.` };
+    }
+    const issue = await getLinearIssue(env, linear, ref.identifier);
+    if (!issue.ok) {
+      return {
+        ok: false,
+        error:
+          issue.error === 'issue_outside_team'
+            ? `${ref.identifier} is not in the ${linear.teamKey} team, the one this connection reads. Change the connection's team, or write the task yourself.`
+            : `Could not read ${ref.identifier} from Linear (${issue.error}). Check the identifier, or that the connected key can see it.`,
+      };
+    }
+    return {
+      ok: true,
+      value: { tracker, key: issue.value.identifier, reference: `linear:${issue.value.identifier}`, summary: issue.value.title, status: issue.value.state, url: issue.value.url },
+    };
+  }
+
   if (tracker === 'github') {
     const github = found.github!;
     // Re-parsed against the connected repository, so a bare `#42` resolves
     // there rather than against the placeholder used to recognise the shape.
     const ref = parseIssueRef(value, github.repo)!;
+    if (ref.repo.toLowerCase() !== github.repo.toLowerCase()) {
+      return { ok: false, error: 'That issue is outside this project’s connected GitHub repository. Nothing was read.' };
+    }
     const issue = await getIssue(env, github, ref.number, ref.repo);
     if (!issue.ok) {
       return {

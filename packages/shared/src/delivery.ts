@@ -30,6 +30,8 @@ export type MergeStrategy = (typeof MERGE_STRATEGIES)[number];
 export const FLOW_PROVIDERS = ['azure-devops', 'github-actions'] as const;
 export type FlowProvider = (typeof FLOW_PROVIDERS)[number];
 
+// The `.describe()` texts are what an agent reads in `publish_workflow`'s input
+// schema, the one place this document is written from outside the designer.
 export const flowEnvironmentSchema = z.object({
   /** "stage", "uat", "prod" — also the CI environment name. */
   name: z
@@ -37,49 +39,99 @@ export const flowEnvironmentSchema = z.object({
     .trim()
     .min(1)
     .max(40)
-    .regex(/^[a-zA-Z0-9._-]+$/, 'letters, digits, dots, dashes'),
+    .regex(/^[a-zA-Z0-9._-]+$/, 'letters, digits, dots, dashes')
+    .describe('The environment, such as stage, uat or prod; also its name in CI.'),
   /** What sends a build here: a pull request, every merge, a version tag, or a person. */
-  deployOn: z.enum(DEPLOY_TRIGGERS).default('manual'),
+  deployOn: z
+    .enum(DEPLOY_TRIGGERS)
+    .default('manual')
+    .describe('What deploys here: each pull request, every merge to the base branch, a version tag, or a person.'),
   /** Somebody signs off before the deploy runs (approval gate on the CI environment). */
-  approval: z.boolean().default(false),
+  approval: z.boolean().default(false).describe('Somebody signs off before the deploy runs.'),
   /** Real command CI runs; empty keeps this environment an explicit scaffold. */
-  command: z.string().trim().max(300).default(''),
+  command: z
+    .string()
+    .trim()
+    .max(300)
+    .default('')
+    .describe('The deploy command CI runs here. Empty keeps the rendered pipeline a scaffold. Secrets by name only, never their values.'),
 });
 export type FlowEnvironment = z.infer<typeof flowEnvironmentSchema>;
 
 export const deliveryFlowSchema = z.object({
   /** One sentence a newcomer reads first. */
-  intro: z.string().trim().max(300).default(''),
+  intro: z.string().trim().max(300).default('').describe('One sentence a newcomer reads first.'),
   ticket: z
     .object({
-      system: z.enum(TICKET_SYSTEMS).default('none'),
+      system: z
+        .enum(TICKET_SYSTEMS)
+        .default('none')
+        .describe('The tracker a change starts from: jira, github (issues), azure-boards, or none.'),
       /** Example key, e.g. "PROJ-123" — the shape, not a real ticket. */
-      keyPattern: z.string().trim().max(60).default(''),
+      keyPattern: z
+        .string()
+        .trim()
+        .max(60)
+        .default('')
+        .describe('An example key such as PROJ-123: the shape, not a real ticket.'),
       /** Work must not start without a ticket. */
-      required: z.boolean().default(false),
+      required: z.boolean().default(false).describe('Work does not start without a ticket.'),
     })
-    .default({}),
+    .default({})
+    .describe('Where a change starts.'),
   branch: z
     .object({
       /** Naming rule with placeholders: {ticket}, {slug}, {type}. */
-      pattern: z.string().trim().min(1).max(120).default('feature/{ticket}-{slug}'),
+      pattern: z
+        .string()
+        .trim()
+        .min(1)
+        .max(120)
+        .default('feature/{ticket}-{slug}')
+        .describe('Branch naming rule with the placeholders {ticket}, {slug} and {type}, such as feature/{ticket}-{slug}.'),
       /** The branch work forks from and merges back to. */
-      from: z.string().trim().min(1).max(60).default('main'),
+      from: z
+        .string()
+        .trim()
+        .min(1)
+        .max(60)
+        .default('main')
+        .describe('The branch work forks from and merges back to.'),
     })
-    .default({}),
+    .default({})
+    .describe('How a working branch is named and where it starts.'),
   /** Commands that must pass before a PR is opened; also the CI check stage. */
-  checks: z.array(z.string().trim().min(1).max(200)).max(20).default([]),
+  checks: z
+    .array(z.string().trim().min(1).max(200))
+    .max(20)
+    .default([])
+    .describe('Commands that pass before a pull request is opened, such as npm test; they become the CI check stage.'),
   review: z
     .object({
       /** Approvals a PR needs before merge. 0 means none required. */
-      approvals: z.number().int().min(0).max(10).default(1),
+      approvals: z
+        .number()
+        .int()
+        .min(0)
+        .max(10)
+        .default(1)
+        .describe('Approvals a pull request needs before merge; 0 for none.'),
     })
-    .default({}),
-  mergeStrategy: z.enum(MERGE_STRATEGIES).default('squash'),
+    .default({})
+    .describe('What a pull request needs before merge.'),
+  mergeStrategy: z.enum(MERGE_STRATEGIES).default('squash').describe('How a pull request is merged.'),
   /** The road to production, in order. Empty means CI-only, no deploys. */
-  environments: z.array(flowEnvironmentSchema).max(8).default([]),
+  environments: z
+    .array(flowEnvironmentSchema)
+    .max(8)
+    .default([])
+    .describe('The road to production, in order; empty for a flow that only runs checks.'),
   /** Extra house rules that fit no field above. */
-  notes: z.array(z.string().trim().min(1).max(300)).max(20).default([]),
+  notes: z
+    .array(z.string().trim().min(1).max(300))
+    .max(20)
+    .default([])
+    .describe('House rules that fit no field above; each becomes a line of the brief.'),
 });
 export type DeliveryFlow = z.infer<typeof deliveryFlowSchema>;
 

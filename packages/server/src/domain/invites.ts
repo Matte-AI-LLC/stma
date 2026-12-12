@@ -32,6 +32,12 @@ const INVITE_CODE_RE = /^[A-Za-z0-9_-]{8,64}$/;
 
 type TeamRow = typeof teams.$inferSelect;
 
+// Invitations cannot retain authority their issuer no longer holds. Member
+// links issued over MCP stay valid while that issuer remains a member.
+const activeIssuer = sql`exists (select 1 from ${memberships} issuer
+  where issuer.team_id = ${invites.teamId} and issuer.user_id = ${invites.createdBy}
+  and (${invites.role} = 'member' or issuer.role = 'owner'))`;
+
 type InviteClaimFailure =
   | { ok: false; reason: 'invalid' }
   | { ok: false; reason: 'member_limit'; maxMembers: number; plan: string; team: TeamRow }
@@ -47,7 +53,7 @@ export async function liveInvite(db: Db, code: string) {
     .select({ invite: invites, team: teams })
     .from(invites)
     .innerJoin(teams, eq(invites.teamId, teams.id))
-    .where(eq(invites.code, code))
+    .where(and(eq(invites.code, code), activeIssuer))
     .limit(1);
   const row = rows[0];
   if (!row) return undefined;
@@ -222,7 +228,7 @@ export async function claimInviteMembership(
         .select({ invite: invites, team: teams })
         .from(invites)
         .innerJoin(teams, eq(invites.teamId, teams.id))
-        .where(eq(invites.code, input.code))
+        .where(and(eq(invites.code, input.code), activeIssuer))
         .limit(1);
       const row = rows[0];
       const now = new Date();

@@ -67,8 +67,27 @@ function jar() {
   };
 }
 
+/**
+ * fetch, retried once on a connection-level failure. The server and this file
+ * share one event loop, and a long stretch of direct database work can leave
+ * fetch holding a keep-alive socket the server has just closed, surfaced as
+ * ECONNRESET: a property of the runner, not of the route (`work-core.test.ts`
+ * and `governance.test.ts` retry the same way). Measured on the Windows lane
+ * on 2026-12-09, on the first sign-in after the sixty-workspace scan.
+ */
+async function fetchRetrying(url: string, init?: RequestInit): Promise<Response> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await fetch(url, init);
+    } catch (error) {
+      if (attempt > 0) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+}
+
 const form = (url: string, body: Record<string, string>, headers: Record<string, string> = {}) =>
-  fetch(url, {
+  fetchRetrying(url, {
     method: 'POST',
     headers: { 'content-type': 'application/x-www-form-urlencoded', ...headers },
     body: new URLSearchParams(body),
@@ -84,7 +103,7 @@ async function login(username: string) {
 }
 
 const get = (who: string, pathname: string) =>
-  fetch(`${srv.url}${pathname}`, { headers: cookies[who], redirect: 'manual' });
+  fetchRetrying(`${srv.url}${pathname}`, { headers: cookies[who], redirect: 'manual' });
 
 let seq = 0;
 const uniq = (prefix: string) => `${prefix}-${++seq}`;

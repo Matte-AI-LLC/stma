@@ -1,4 +1,14 @@
-import { AGENT_CLIENT_TYPES, AGENT_ROLES, CLAUDE_APP_CLIENT, type AgentClientType, type ExecutionJobDto, type ExecutionTargetDto } from '@bridge/shared';
+import {
+  AGENT_CLIENT_TYPES,
+  AGENT_ROLES,
+  CHATGPT_APP_CLIENT,
+  CLAUDE_APP_CLIENT,
+  GROK_BOT_CLIENT,
+  isHostedChatClient,
+  type AgentClientType,
+  type ExecutionJobDto,
+  type ExecutionTargetDto,
+} from '@bridge/shared';
 import { and, count, desc, eq, gt, inArray, isNull, max, or } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import type { Db } from '../db';
@@ -32,6 +42,8 @@ import {
 } from '../domain/execution';
 import { humanPrincipal } from '../domain/workTypes';
 import { revokeAgentInstallation } from '../domain/agents';
+import { setManagesAccess } from '../domain/accessManagement';
+import { accessHygiene, USE_WINDOW_DAYS, type HygieneSuggestion } from '../domain/accessHygiene';
 import { launchForViewer } from '../domain/collaboration';
 import { connectionPairings, setCompanion, type ConnectionPairing } from '../domain/companions';
 import {
@@ -51,10 +63,15 @@ import {
 } from '../domain/enrollments';
 import { agentConnectPrompt } from '../lib/agentConnect';
 import {
+  CHATGPT_SUMMARY,
+  CHATGPT_TERM,
+  GROK_BOT_SUMMARY,
+  GROK_BOT_TERM,
   CLAUDE_APP_BOUNDARY,
   CLAUDE_APP_SUMMARY,
   CLAUDE_APP_TERM,
   claudeConnectorLink,
+  consoleTerm,
   entryAnchor,
   parseEntry,
   type Entry,
@@ -117,7 +134,7 @@ const PENDING_ROWS = 50;
 const ADAPTER_PROJECT_LINKS = 12;
 
 type Workspace = { id: string; slug: string; name: string; role: string };
-type ProjectRef = { id: string; slug: string; name: string };
+type ProjectRef = { id: string; slug: string; name: string; repositoryIdentity: string | null };
 type Launch = typeof launchAttempts.$inferSelect;
 type TokenRow = typeof tokens.$inferSelect;
 
@@ -149,7 +166,7 @@ const typedString = (typed: Record<string, unknown> | undefined, key: string) =>
 
 async function workspaceProjects(db: Db, teamId: string): Promise<ProjectRef[]> {
   return db
-    .select({ id: projects.id, slug: projects.slug, name: projects.name })
+    .select({ id: projects.id, slug: projects.slug, name: projects.name, repositoryIdentity: projects.repositoryIdentity })
     .from(projects)
     .where(eq(projects.teamId, teamId))
     .orderBy(projects.name);
@@ -303,9 +320,13 @@ function launchState(launch: Launch | undefined, consoleIncluded = false) {
   return 'waiting for sender';
 }
 
-/** Is one of the test's two identities the Claude app console, which is not a coding agent? */
+/** Is one of the test's two identities a chat console (the Claude app, ChatGPT), which is not a coding agent? */
 const includesConsole = (identities: Awaited<ReturnType<typeof launchIdentities>>) =>
-  identities.some(({ installation }) => installation.clientType === CLAUDE_APP_CLIENT);
+  identities.some(({ installation }) => isHostedChatClient(installation.clientType));
+
+/** That console's name, for the sentence that qualifies the exchange. */
+const consoleTermIn = (identities: Awaited<ReturnType<typeof launchIdentities>>) =>
+  consoleTerm(identities.find(({ installation }) => isHostedChatClient(installation.clientType))?.installation.clientType);
 
 /**
  * The handoff whose completion the test recorded. `transitionHandoff` sets
@@ -467,7 +488,7 @@ const LaunchCard = ({
             ? 'Your first tracked handoff completed'
             : connected
               ? consoleIn
-                ? 'The exchange included the Claude app console'
+                ? `The exchange included the ${consoleTermIn(identities)}`
                 : 'Your agents exchanged a message'
               : launch.firstConnectedAt
                 ? 'Waiting for the reply'
@@ -495,8 +516,8 @@ const LaunchCard = ({
           <div class="banner banner-warn">
             <span class="ic">!</span>
             <span>
-              This exchange included the Claude app console. It proves STMA reached it, not that a
-              coding agent works in a checkout. Run the test with two coding agents.
+              This exchange included the {consoleTermIn(identities)}. It proves STMA reached it, not
+              that a coding agent works in a checkout. Run the test with two coding agents.
             </span>
           </div>
         ) : null}
@@ -582,7 +603,7 @@ const LaunchCard = ({
               <div class="flow-record">
                 <span class="small muted">
                   {role(installation.id)} ·{' '}
-                  {connectionKind(installation) === 'console' ? CLAUDE_APP_TERM : 'coding agent'}:{' '}
+                  {connectionKind(installation) === 'console' ? consoleTerm(installation.clientType) : 'coding agent'}:{' '}
                 </span>
                 <Identity
                   human={installation.userId === user.id ? user.username : 'Teammate'}
@@ -684,13 +705,68 @@ const LaunchCard = ({
   );
 };
 
+/**
+ * Connections that reach more than they are used for (`domain/accessHygiene.ts`).
+ * Suggestions only: nothing here changes a connection until its owner presses
+ * Revoke, and a narrower reach is a new connection, because a connection's
+ * reach is fixed when it is approved.
+ */
+const AccessHygiene = ({ suggestions, filters }: { suggestions: HygieneSuggestion[]; filters: unknown }) => (
+  <div class="card" id="access-hygiene">
+    <div class="card-head">
+      <div>
+        <div class="card-title">Worth a look</div>
+        <div class="card-note">
+          Connections of yours that are quiet, or reach further than STMA has seen them used. Read
+          from what STMA records: a call that writes no activity line leaves no trace here, so
+          "only used in one project" means only recorded there. Nothing changes until you act.
+        </div>
+      </div>
+    </div>
+    <table class="tbl">
+      <tr>
+        <th>Connection</th>
+        <th>Why</th>
+        <th></th>
+      </tr>
+      {suggestions.map((suggestion) => (
+        <tr>
+          <td class="name">{suggestion.token.name}</td>
+          <td>
+            {suggestion.kind === 'idle'
+              ? `No contact for ${suggestion.days} days. If the machine or client is gone, revoke it.`
+              : suggestion.kind === 'never_used'
+                ? `Approved ${suggestion.days} days ago and never used. A setup that was abandoned is still a working credential.`
+                : `${suggestion.token.scope === 'personal' ? 'Reaches every workspace you are in' : 'Reaches every project of this workspace'}, and everything it did in the last ${USE_WINDOW_DAYS} days was in ${suggestion.project ? `${suggestion.project.name} (${suggestion.workspace.name})` : suggestion.workspace.name}. Connect one for ${suggestion.project ? 'that project' : 'that workspace'}, then revoke this one.`}
+          </td>
+          <td style="text-align:right;white-space:nowrap">
+            {suggestion.kind === 'narrower' ? (
+              <a
+                class="linklike"
+                href={
+                  suggestion.project
+                    ? `/app/teams/${suggestion.workspace.slug}/projects/${suggestion.project.slug}/connections#connect`
+                    : `/app/teams/${suggestion.workspace.slug}/connections#connect`
+                }
+              >
+                Connect narrower
+              </a>
+            ) : null}{' '}
+            <RevokeConnection token={suggestion.token} filters={filters} />
+          </td>
+        </tr>
+      ))}
+    </table>
+  </div>
+);
+
 /** Revoking is the same act wherever a connection is listed, so the confirmation says the same thing. */
 const RevokeConnection = ({ token, filters }: { token: TokenRow; filters: unknown }) => (
   <form
     class="m0"
     method="post"
     action={`/app/tokens/${token.id}/revoke`}
-    data-confirm={`The agent using "${token.name}" loses server access immediately; active runs become stale and their claims are released. Existing snapshots, runs and sessions are kept. This does not remove the local MCP entry or stop the client: remove it there and reload separately.${token.scope === 'personal' ? ' This connection reaches every workspace you are in, so it stops everywhere.' : ''}`}
+    data-confirm={`The agent using "${token.name}" loses server access immediately; active runs become stale and their claims are released. Existing snapshots, runs and conversations are kept. This does not remove the local MCP entry or stop the client: remove it there and reload separately.${token.scope === 'personal' ? ' This connection reaches every workspace you are in, so it stops everywhere.' : ''}`}
     data-confirm-title={`Revoke "${token.name}"?`}
     data-confirm-action="Revoke connection"
   >
@@ -701,11 +777,44 @@ const RevokeConnection = ({ token, filters }: { token: TokenRow; filters: unknow
   </form>
 );
 
+/**
+ * Whether this connection may manage access (2026-12-05): off for every
+ * connection until its owner turns it on here. A tool cannot turn it on, and it
+ * gives nothing by itself: the person must also own the workspace a change is
+ * about. A project or analyst connection never can, so it gets no control.
+ */
+const ManageAccessSwitch = ({ token, filters }: { token: TokenRow; filters: unknown }) => {
+  if (token.revokedAt || token.scope === 'project' || token.accessMode !== 'standard') return null;
+  const on = Boolean(token.managesAccessAt);
+  return (
+    <form
+      class="m0"
+      method="post"
+      action={`/app/tokens/${token.id}/manage-access`}
+      {...(on
+        ? {}
+        : {
+            'data-confirm': `"${token.name}" will be able to read who has access and, in workspaces you own, give and take back read access to restricted Knowledge, change roles, remove people and revoke their workspace connections, each previewed first. ${token.scope === 'personal' ? 'This connection reaches every workspace you are in.' : 'It reaches this workspace only.'} Turn it off here at any time.`,
+            'data-confirm-title': `Let "${token.name}" manage access?`,
+            'data-confirm-action': 'Allow',
+          })}
+    >
+      {filters}
+      <input type="hidden" name="on" value={on ? '0' : '1'} />
+      <span class="small muted">{on ? 'Manages access. ' : ''}</span>
+      <button class="linklike small" type="submit">
+        {on ? 'Stop managing access' : 'Allow to manage access'}
+      </button>
+    </form>
+  );
+};
+
 interface PageProps {
   user: User;
   scope: Scope;
   baseUrl: string;
   list: TokenRow[];
+  hygiene: HygieneSuggestion[];
   devices: Map<string, string>;
   pairings: Map<string, ConnectionPairing>;
   states: Map<string, ConnectionState>;
@@ -794,7 +903,40 @@ const ConnectionsPage = (props: PageProps) => {
     return true;
   });
   const live = list.filter((token) => !token.revokedAt).length;
-  const consoleRows = list.filter((token) => !token.revokedAt && states.get(token.id)?.kind === 'console');
+  // Each console lists its own connections under its own card: a ChatGPT
+  // connection drawn under "Use STMA from the Claude app" would say it is one.
+  const consoleRows = list.filter((token) => !token.revokedAt && states.get(token.id)?.console === CLAUDE_APP_CLIENT);
+  const chatgptRows = list.filter((token) => !token.revokedAt && states.get(token.id)?.console === CHATGPT_APP_CLIENT);
+  const grokRows = list.filter((token) => !token.revokedAt && states.get(token.id)?.console === GROK_BOT_CLIENT);
+  // The rows under the ChatGPT and Grok Bot cards: one table, so the two
+  // consoles cannot start describing their connections differently.
+  const consoleTable = (rows: typeof list) => (
+    <table class="tbl">
+      <tr>
+        <th>Connection</th>
+        <th>Access</th>
+        <th>Last contact</th>
+        <th></th>
+      </tr>
+      {rows.map((t) => {
+        const state = states.get(t.id)!;
+        return (
+          <tr>
+            <td class="name">{t.name}</td>
+            <td>{accessLabel(t, projectsById)}</td>
+            <td class="muted">
+              {state.lastContact.at
+                ? `${timeAgo(state.lastContact.at)} · ${CONTACT_SOURCE_LABEL[state.lastContact.source]}`
+                : 'never recorded'}
+            </td>
+            <td style="text-align:right">
+              <RevokeConnection token={t} filters={filters} />
+            </td>
+          </tr>
+        );
+      })}
+    </table>
+  );
   const legacyAccess =
     typedString(refusedLegacy, 'access') ?? (project ? `project:${project.id}` : `team:${team.id}`);
   const legacyCount = list.length + pending.length + 1;
@@ -845,6 +987,8 @@ const ConnectionsPage = (props: PageProps) => {
     >
       <nav class="section-jump" aria-label="Agent connections sections">
         <a href="#claude-app">Claude app</a>
+        <a href="#chatgpt">ChatGPT</a>
+        <a href="#grok-bot">Grok Bot</a>
         <a href="#connect">Connect an agent</a>
         <a href="#test">
           Test <span>{launchState(launch, includesConsole(props.identities))}</span>
@@ -1020,6 +1164,72 @@ const ConnectionsPage = (props: PageProps) => {
         </p>
       </section>
 
+      <section class="card card-pad" id="chatgpt" style="display:flex;flex-direction:column;gap:12px">
+        <div>
+          <span class="overline">{CHATGPT_TERM}</span>
+          <div class="card-title" style="margin-top:4px">
+            Use STMA from ChatGPT
+          </div>
+          <div class="card-note">
+            {CHATGPT_SUMMARY} {CLAUDE_APP_BOUNDARY}
+          </div>
+        </div>
+        <div class="cmd">
+          <code>{baseUrl}/mcp</code>
+          <button class="copybtn solid" type="button" data-copy={`${baseUrl}/mcp`}>
+            Copy MCP address
+          </button>
+        </div>
+        <p class="small m0">
+          In ChatGPT, add STMA as a connector with this address and OAuth sign-in; ChatGPT's own
+          settings say where custom connectors are added on your plan. ChatGPT then asks you to
+          sign in to STMA once. The consent page asks for no machine and proposes Personal access;
+          choose this workspace or one project instead to keep it there.
+        </p>
+        {chatgptRows.length === 0 ? (
+          <p class="small muted m0">No ChatGPT connection of yours can work here yet.</p>
+        ) : (
+          consoleTable(chatgptRows)
+        )}
+        <p class="small muted m0">
+          Revoking stops its server access at once. The connector stays in ChatGPT until you
+          remove it there.
+        </p>
+      </section>
+
+      <section class="card card-pad" id="grok-bot" style="display:flex;flex-direction:column;gap:12px">
+        <div>
+          <span class="overline">{GROK_BOT_TERM}</span>
+          <div class="card-title" style="margin-top:4px">
+            Use STMA from Grok Bot
+          </div>
+          <div class="card-note">
+            {GROK_BOT_SUMMARY} {CLAUDE_APP_BOUNDARY}
+          </div>
+        </div>
+        <div class="cmd">
+          <code>{baseUrl}/mcp</code>
+          <button class="copybtn solid" type="button" data-copy={`${baseUrl}/mcp`}>
+            Copy MCP address
+          </button>
+        </div>
+        <p class="small m0">
+          In Grok Bot, open <b>Connect apps</b> and choose <b>Add a custom connector</b>: type{' '}
+          <b>Remote HTTPS</b>, this address as the server URL, nothing else. Choose{' '}
+          <b>Authenticate</b> and sign in to STMA once. The consent page asks for no machine and
+          proposes Personal access; choose this workspace or one project instead to keep it there.
+        </p>
+        {grokRows.length === 0 ? (
+          <p class="small muted m0">No Grok Bot connection of yours can work here yet.</p>
+        ) : (
+          consoleTable(grokRows)
+        )}
+        <p class="small muted m0">
+          Revoking stops its server access at once. The connector stays in Grok Bot until you
+          remove it there.
+        </p>
+      </section>
+
       <StepHead
         id="connect"
         n={1}
@@ -1034,7 +1244,9 @@ const ConnectionsPage = (props: PageProps) => {
       <ConnectCheckoutForm
         action="/app/tokens"
         here={project ? { team: { name: team.name }, project: { id: project.id, name: project.name } } : undefined}
-        teams={project ? undefined : [{ id: team.id, name: team.name, projects: scope.projects }]}
+        teams={project ? undefined : [{ id: team.id, name: team.name, projects: scope.projects.filter((p) => p.repositoryIdentity) }]}
+        needsOrigin={project ? !project.repositoryIdentity : scope.projects.length > 0 && scope.projects.every((p) => !p.repositoryIdentity)}
+        canSetOrigin={team.role === 'owner'}
         typed={
           refusedTerminal
             ? {
@@ -1046,7 +1258,7 @@ const ConnectionsPage = (props: PageProps) => {
             : undefined
         }
         context={back}
-        projectsHref={`/app/teams/${team.slug}/projects`}
+        projectsHref={`/app/teams/${team.slug}/projects${project ? `/${encodeURIComponent(project.slug)}#git-origin` : ''}`}
       />
 
       <div class="card card-pad" style="display:flex;flex-direction:column;gap:16px">
@@ -1383,6 +1595,8 @@ const ConnectionsPage = (props: PageProps) => {
         note={`Every connection of yours that can work in ${project ? project.name : team.name}. Revoking one stops its server access at once; remove the local entry in the client too. Everybody's agents are on People and agents.`}
       />
 
+      {props.hygiene.length ? <AccessHygiene suggestions={props.hygiene} filters={filters} /> : null}
+
       {pending.length ? (
         <div class="card scroll-x">
           <div class="card-head">
@@ -1505,6 +1719,7 @@ const ConnectionsPage = (props: PageProps) => {
                 </td>
                 <td style="text-align:right">
                   {t.revokedAt ? null : <RevokeConnection token={t} filters={filters} />}
+                  <ManageAccessSwitch token={t} filters={filters} />
                 </td>
               </tr>
             ))}
@@ -1736,6 +1951,7 @@ async function renderConnections(
       scope={scope}
       baseUrl={c.get('env').baseUrl}
       list={list}
+      hygiene={await accessHygiene(db, list)}
       devices={await devicesFor(db, list)}
       pairings={await connectionPairings(db, user.id)}
       states={await connectionStates(db, list, {
@@ -1775,7 +1991,7 @@ async function scopeFor(db: Db, userId: string, slug: string, project?: string):
   if (project === undefined) return { team, project: null, projects: all };
   const found = await projectForTeam(db, team.id, project);
   if (!found) return undefined;
-  return { team, project: { id: found.id, slug: found.slug, name: found.name }, projects: all };
+  return { team, project: found, projects: all };
 }
 
 const pageQuery = (c: Context<AppEnv>) => ({
@@ -1971,12 +2187,12 @@ connectionsRoutes.post('/app/tokens', async (c) => {
     const projectId = access.slice('project:'.length);
     if (isCanonicalUuid(projectId)) {
       const [row] = await db
-        .select({ id: projects.id, slug: projects.slug, name: projects.name, teamId: projects.teamId })
+        .select({ id: projects.id, slug: projects.slug, name: projects.name, teamId: projects.teamId, repositoryIdentity: projects.repositoryIdentity })
         .from(projects)
         .where(eq(projects.id, projectId))
         .limit(1);
       team = row ? workspaces.find((ws) => ws.id === row.teamId) : undefined;
-      project = row && team ? { id: row.id, slug: row.slug, name: row.name } : undefined;
+      project = team ? row : undefined;
     }
   } else {
     return refuse('Choose an access boundary for this agent.');
@@ -1986,6 +2202,9 @@ connectionsRoutes.post('/app/tokens', async (c) => {
   }
   if ((scope !== 'personal' && !team) || (scope === 'project' && !project)) {
     return refuse('That workspace or project is no longer available to your account.');
+  }
+  if (terminal && project && team && !project.repositoryIdentity) {
+    return refuse('This project needs a Git origin before a terminal command can be issued. A workspace owner can set it on the project page.', { team, project });
   }
   const issued = await createAgentEnrollment(db, {
     userId: user.id,
@@ -2184,6 +2403,24 @@ connectionsRoutes.post('/app/tokens/:id/revoke', async (c) => {
     .set({ revokedAt: new Date() })
     .where(and(eq(tokens.id, c.req.param('id')), eq(tokens.userId, user.id)));
   return connectionReturn(c, 'Server access revoked. Remove the local MCP entry and reload that client to disconnect fully.');
+});
+
+/** Turn "manages access" on or off for one of your own connections. */
+connectionsRoutes.post('/app/tokens/:id/manage-access', async (c) => {
+  const user = c.get('user');
+  if (!user) return loginRedirect(c);
+  if (!isCanonicalUuid(c.req.param('id'))) return c.notFound();
+  const body = await c.req.parseBody();
+  const on = body.on === '1';
+  const result = await setManagesAccess(c.get('db'), user.id, c.req.param('id') ?? '', on);
+  if (result.error !== undefined || !result.ok) return connectionReturn(c, result.error ?? 'That connection is not one of yours.', false);
+  if (result.changed) logLine({ evt: 'agent_connection', a: on ? 'manages_access_on' : 'manages_access_off', token: c.req.param('id'), via: 'connections_page' });
+  return connectionReturn(
+    c,
+    on
+      ? `${result.name} may now manage access in workspaces you own, through get_access, preview_access_change and apply_access_change.`
+      : `${result.name} no longer manages access. Its other work is unchanged.`,
+  );
 });
 
 /**

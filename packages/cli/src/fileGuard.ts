@@ -151,7 +151,7 @@ export function checkoutAddedText(
   // One diff covering commits and the working tree: `git diff <since>` with no
   // second revision compares that commit against what is on disk now.
   let file: string | null = null;
-  for (const line of run(['diff', '--unified=0', '--no-color', '--no-ext-diff', since]).split(/\r?\n/)) {
+  for (const line of run(['diff', '--unified=0', '--no-color', '--no-ext-diff', '--no-textconv', since]).split(/\r?\n/)) {
     const header = /^\+\+\+ (?:b\/)?(.+)$/.exec(line);
     if (header) {
       file = header[1] === '/dev/null' ? null : header[1]!;
@@ -179,11 +179,16 @@ export function checkoutAddedText(
 }
 
 export function hookSessionIdentity(payload: Record<string, unknown>): string {
+  const child = payload.agent_id;
+  if (child !== undefined && child !== null &&
+    (typeof child !== 'string' || !child.trim() || child.length > 300)) {
+    throw new Error('Client reported an invalid child agent identity; tracking is unavailable.');
+  }
   for (const key of ['session_id', 'conversation_id', 'conversationId', 'thread_id', 'threadId']) {
     const id = payload[key];
     if (typeof id === 'string' && id.length > 0 && id.length <= 300) {
       // Only distinguish child agents when the client actually supplies the id.
-      return JSON.stringify([id, typeof payload.agent_id === 'string' ? payload.agent_id : null]);
+      return JSON.stringify([id, typeof child === 'string' ? child : null]);
     }
   }
   throw new Error('Client did not report a session identity; tracking is unavailable.');
@@ -199,4 +204,9 @@ export function nativeHookContext(target: string, event: string, notice: string)
   if (target === 'cursor') return { continue: true, user_message: notice };
   if (event === 'UserPromptSubmit' || event === 'PostToolUse') return { hookSpecificOutput: { hookEventName: event, additionalContext: notice } };
   return { systemMessage: notice };
+}
+
+/** Stop stays a non-continuing user channel; defer model notices to a later hook. */
+export function nativeHookCanProvideContext(target: string, event: string): boolean {
+  return target === 'cursor' || event === 'UserPromptSubmit' || event === 'PostToolUse';
 }

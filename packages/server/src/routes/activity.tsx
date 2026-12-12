@@ -5,6 +5,7 @@ import type { Db } from '../db';
 import { activity, memberships, projects, teams, tokens, users } from '../db/schema';
 import { loginRedirect } from '../auth/session';
 import { projectForTeam } from '../domain/access';
+import { activityFilterChoices } from '../domain/formOptions';
 import { historyRetentionNote } from '../lib/cleanup';
 import { grantedOrOwnPlan } from '../lib/planGrants';
 import { timeAgo } from '../lib/format';
@@ -178,6 +179,9 @@ const activityPage = async (c: Context<AppEnv>) => {
     .orderBy(projects.name)
     .limit(50);
   const fetched = await readActivity(db, team.id, scopeProject?.id, filters, win);
+  // What the filters can match, so a filter is chosen rather than spelled: the
+  // action filter is an exact match, and a typo found nothing.
+  const choices = await activityFilterChoices(db, team.id);
   const page = slicePage(fetched, win);
   const rows = page.items;
 
@@ -267,15 +271,37 @@ const activityPage = async (c: Context<AppEnv>) => {
         </label>
         <label>
           <span>Action</span>
-          <input name="action" value={filters.action} placeholder="run_started" />
+          <select name="action">
+            <option value="">Any action</option>
+            {choices.actions.map((action) => (
+              <option value={action} selected={action === filters.action}>
+                {action}
+              </option>
+            ))}
+            {filters.action && !choices.actions.includes(filters.action) ? (
+              <option value={filters.action} selected>
+                {filters.action}
+              </option>
+            ) : null}
+          </select>
         </label>
         <label>
           <span>Person</span>
-          <input name="actor" value={filters.actor} placeholder="username" />
+          <input name="actor" value={filters.actor} placeholder="username" autocomplete="off" list="activity-people" />
+          <datalist id="activity-people">
+            {choices.people.map((name) => (
+              <option value={name}></option>
+            ))}
+          </datalist>
         </label>
         <label>
           <span>Agent</span>
-          <input name="agent" value={filters.agent} placeholder="agent name" />
+          <input name="agent" value={filters.agent} placeholder="agent name" autocomplete="off" list="activity-agents" />
+          <datalist id="activity-agents">
+            {choices.agents.map((name) => (
+              <option value={name}></option>
+            ))}
+          </datalist>
         </label>
         <label class="activity-search">
           <span>Search log</span>

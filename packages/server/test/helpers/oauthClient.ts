@@ -13,7 +13,8 @@ import { expect } from 'vitest';
 export const CLAUDE_CALLBACK = 'https://claude.ai/api/mcp/auth_callback';
 export const LOOPBACK_CALLBACK = 'http://127.0.0.1:43311/callback';
 
-const verifier = 'connection-state-verifier-with-enough-entropy-2026-10';
+/** The PKCE verifier every request built here was challenged with. */
+export const verifier = 'connection-state-verifier-with-enough-entropy-2026-10';
 const challenge = createHash('sha256').update(verifier).digest('base64url');
 
 export type Jar = { header(): Record<string, string>; store(response: Response): void };

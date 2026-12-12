@@ -54,7 +54,7 @@ export async function receiveSetupReceipt(
     return {
       error:
         'No delivery setup with this setupId is available to this connection. A setup pack is ' +
-        "issued from a project's Delivery page (Agent setup), and the receipt repeats the setupId, " +
+        "issued from a project's Delivery flow page (Agent setup), and the receipt repeats the setupId, " +
         'flowHash and policyHash printed in it.',
     };
   const manifest = setup.manifest as ReturnType<typeof agentSetupManifest>;

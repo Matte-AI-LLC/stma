@@ -19,7 +19,7 @@
 /** The fleet half: runs, claims and the conflict radar. */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { Db } from '../db';
-import { activePlanGrant, grantLastDay } from './planGrants';
+import { activePlanGrant, grantAppliesToPlan, grantLastDay } from './planGrants';
 export type FleetAccess = 'full' | 'readonly';
 
 export type EntitlementResolver = (
@@ -55,7 +55,7 @@ export async function effectiveLimits(
   // remembered.
   if (hosted && !isUnmetered()) {
     const grant = await activePlanGrant(db, team.id);
-    if (grant) {
+    if (grant && grantAppliesToPlan(grant.plan, team.plan)) {
       // The resolver is skipped on purpose. Its job is to narrow toward what a
       // workspace is charged for — an evaluation's clock, licensed seats — and
       // nothing is charged for a grant. What the operator gave is not taken back
@@ -77,6 +77,8 @@ export async function effectiveLimits(
 }
 
 export interface PlanLimits {
+  /** Next step offered by the distribution when a workspace cannot start runs. */
+  fleetUpgradeHint?: string;
   /** Composition-specific expiry: read/export/finish/revoke remain available. */
   readOnly?: boolean;
   /**
@@ -360,6 +362,16 @@ export function effectivePlanLabel(
  */
 export const EVIDENCE_NOT_INCLUDED =
   'Reading run evidence is not included in the plan this workspace is on right now. Nothing recorded for this run is deleted; it reads again as soon as the plan includes evidence.';
+
+export async function runStartRefusal(db: Db, team: { id: string; plan: string | null }, hosted = isHosted()) {
+  const limits = await effectiveLimits(db, team, hosted);
+  if (limits.fleet === 'full') return null;
+  const plan = effectivePlanLabel(team.plan, limits);
+  const next = limits.fleetUpgradeHint ?? (plan === 'free'
+    ? 'A workspace owner can choose Solo or Team to start runs.'
+    : 'Ask a workspace owner about a plan with active runs.');
+  return { error: `Starting new runs is unavailable for ${plan === 'free' ? 'Cloud Free' : plan}. ${next} Existing work can still be finished or handed off.` };
+}
 
 /**
  * May this workspace read run evidence right now? The one request-local answer
