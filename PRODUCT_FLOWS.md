@@ -956,8 +956,9 @@ sections grouped by the six jobs: **Home**; See: **Live agents**, **Activity**; 
 the project's own address, and choosing another project keeps the page that was open. Workspace
 settings (members and invites, agent connections, integrations for owners, repositories, plan and
 billing where it is sold, general), the account, notifications, help and sign out are one menu
-opened from the person's name at the foot of the rail; nothing sits above the page any more. A
-page is inside a project when its address says so:
+opened from the person's name at the foot of the rail. On short desktop windows, the section
+list scrolls between the project picker and this menu. Nothing sits above the page any more.
+A page is inside a project when its address says so:
 in its path, or as the `project` filter of a workspace page or of the agent map, Work and Conversations
 lists, which take `team` and `project` and keep them on every link they draw. Rail badges count
 what their link opens. Integrations is offered in the person's menu to owners only, as on the

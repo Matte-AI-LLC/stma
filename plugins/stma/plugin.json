@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "stma",
-  "version": "0.24.2",
+  "version": "0.24.3",
   "description": "Mission control for your team's coding agents: see who holds which files, hand work over at an exact Git commit, follow the team's rules and keep evidence of what each run reported.",
   "author": {
     "name": "Matte AI LLC",

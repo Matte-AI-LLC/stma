@@ -581,6 +581,15 @@ it('switches the feature exchanges without script: one radio and one rule per ta
   expect(css).toContain('.lx-panel { display: none; }');
 });
 
+it('lets the desktop destination list scroll before its links shrink', async () => {
+  const css = await (await fetch(srv.url + '/style.css')).text();
+  const railList = /^\.rail-nav \{([^}]+)\}/m.exec(css)?.[1];
+  const railLink = /^\.rail-link \{([^}]+)\}/m.exec(css)?.[1];
+  expect(railList).toMatch(/overflow-y:\s*auto/);
+  expect(railLink).toMatch(/flex:\s*none/);
+  expect(Number(/min-height:\s*(\d+)px/.exec(railLink ?? '')?.[1])).toBeGreaterThanOrEqual(32);
+});
+
 it('serves the stylesheet from a URL that changes when the stylesheet does', async () => {
   const html = await (await fetch(`${srv.url}/`)).text();
   const cssUrl = /href="(\/style\.[0-9a-f]{10}\.css)"/.exec(html)?.[1];

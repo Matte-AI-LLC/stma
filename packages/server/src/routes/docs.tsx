@@ -2418,6 +2418,7 @@ docsRoutes.get('/docs', (c) => {
               <b>Coordinate</b>, <b>Govern</b>, <b>Dispatch</b>, <b>Reproduce</b> and{' '}
               <b>Prove</b>, and they stay the same whichever project you choose: only what each
               one shows narrows, and choosing a project keeps you on the page you were reading.
+              On a short desktop window, scroll the list of sections to reach the last one.
               Workspace settings, your account, help and sign out open from your name at the foot
               of the rail. The address carries the same hierarchy: a project's sections live under it, at{' '}
               <code>/app/teams/&lt;workspace&gt;/projects/&lt;project&gt;/governance</code> and the

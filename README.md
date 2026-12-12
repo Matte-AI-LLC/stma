@@ -264,7 +264,8 @@ different roles in several workspaces on different plans.
 **Needs attention** lists live scope overlaps, waiting handoffs and policy hash drift with the project, run, person when known and one next step, says how much it read, and never offers an approve or start control.
 The rail groups a workspace's sections by the six jobs (See, Coordinate, Govern, Dispatch,
 Reproduce, Prove) and keeps them whichever project is chosen in it; workspace settings, the
-account and help open from the person's name at the foot of the rail.
+account and help open from the person's name at the foot of the rail. On short desktop
+windows, scroll the section list to reach the remaining links.
 A handoff needs explicit `update_handoff`
 accept/resume/complete actions; a chat reply cannot silently clear it.
 
