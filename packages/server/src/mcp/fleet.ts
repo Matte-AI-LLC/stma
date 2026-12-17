@@ -459,7 +459,7 @@ export function registerFleetTools(
     {
       title: 'Start a run and claim your scope',
       description:
-        'Announce what you are about to work on and which files/migrations/contracts you expect to touch. Returns runId (pass its value as run_id in later calls), the team policy you must follow, and any collision with another agent already holding the same ground. Call this BEFORE you start editing, not after. Always report repository_identity from this checkout.',
+        'Starts a run: declares what is about to be worked on and which files, migrations and contracts the work expects to touch. Returns runId, which later calls take as run_id, the policy that applies to the run, and any collision with another agent already holding the same ground. Collisions are checked against the declared scope, so a run started before editing hears of an overlap before the edit rather than after it. repository_identity is the Git origin of the checkout the run works in; STMA resolves the project from it, not from a display name.',
       inputSchema: {
         request_id: z
           .string()
@@ -832,7 +832,7 @@ export function registerFleetTools(
     {
       title: 'Keep your run alive and restate your scope',
       description:
-        'Heartbeat. Renews the lease on the scope you claimed and re-checks for collisions. Send it whenever you finish a step, and always when your scope grows. Omitting "scope" renews what you already hold — it never releases it. Report your own remaining allowance in "usage" and STMA will tell you when to hand the work over instead of stopping inside it.',
+        'Heartbeat for a run: renews the lease on its claimed scope and re-checks for collisions. A lease runs out without heartbeats, and a scope that grows is declared here; omitting "scope" renews what the run already holds and never releases it. "usage" carries the agent\'s own remaining allowance, and the reply says when to hand the work over rather than stop in the middle of it.',
       inputSchema: {
         run_id: z.string().uuid().optional().describe('From start_run. Defaults to your newest active run.'),
         status: z
@@ -1052,7 +1052,7 @@ export function registerFleetTools(
     {
       title: 'Finish a run and release your scope',
       description:
-        'Release the files, migrations and contracts you claimed so teammates stop being warned about you. Call it when the work lands, and also when you abandon it.',
+        'Ends a run and releases the files, migrations and contracts it claimed, so teammates stop being warned about them. Work that landed and work that was abandoned both end with it.',
       inputSchema: {
         run_id: z.string().uuid().optional().describe('Defaults to your newest active run.'),
         status: z.enum(['completed', 'failed']).optional().describe('completed (default) or failed.'),
@@ -1135,7 +1135,7 @@ export function registerFleetTools(
     {
       title: 'Open ClickUp tasks you could pick up',
       description:
-        'Open tasks from the ClickUp List explicitly mapped to an STMA project. The OAuth credential remains server-side. Pick a returned id and pass it to start_run as clickup_task.',
+        'Returns open tasks from the ClickUp List explicitly mapped to an STMA project; start_run takes a returned id as clickup_task. The OAuth credential stays on the server.',
       inputSchema: {
         team: teamParam,
         project: projectParam,
@@ -1186,7 +1186,7 @@ export function registerFleetTools(
     {
       title: 'Open issues you could pick up',
       description:
-        "Open GitHub issues on the team's connected repository, newest activity first. Use it to choose work that exists rather than inventing a task key, then pass the number to start_run as \"issue\". Pull requests are excluded — they are review, not work to pick up.",
+        "Returns open GitHub issues on the team's connected repository, newest activity first, so work can be chosen from issues that exist rather than from an invented task key; start_run takes an issue's number as \"issue\". Pull requests are excluded: they are review, not work to pick up.",
       inputSchema: {
         team: teamParam,
         limit: z.number().int().min(1).max(20).optional().describe('How many to return (max 20).'),
@@ -1235,7 +1235,7 @@ export function registerFleetTools(
     {
       title: 'Who else is working right now',
       description:
-        'Every live agent run in the team: whose it is, which client, what task and branch, and the scope each one holds. Use it before you pick up work, so you choose something nobody is already inside.',
+        'Returns every live agent run in the team: whose it is, which client, what task and branch, and the scope each one holds, which shows what nobody is already working inside.',
       inputSchema: { team: teamParam, project: projectParam },
     },
     async ({ team, project }) => {
@@ -1403,7 +1403,7 @@ export function registerFleetTools(
     {
       title: 'Check this machine against the project baseline',
       description:
-        'Preflight: compare this machine to the baseline a team owner recorded for the project, before you spend an hour debugging an environment problem. Collect the snapshot exactly as get_snapshot_checklist describes, then pass it here. Answers ok, warning, critical or no_baseline.',
+        'Preflight: compares a snapshot of the calling machine with the baseline a team owner recorded for the project, which finds an environment problem before an hour goes into debugging it. The snapshot has the shape get_snapshot_checklist describes. Answers ok, warning, critical or no_baseline.',
       inputSchema: {
         team: teamParam,
         project: z
@@ -1531,7 +1531,7 @@ export function registerFleetTools(
 
   server.registerTool('record_delivery_receipt', {
     title: 'Record delivery setup receipt',
-    description: 'Record a versioned, unverified delivery setup report. Scope, mode and flow/policy hashes must match the issued pack. Never include secrets. This is not human approval or provider verification.',
+    description: 'Records a versioned, unverified delivery setup report: hashes from the issued pack, a status, a commit, a repository id and whether repository or provider writes were made, with no free text. Scope, mode and flow/policy hashes must match the issued pack. This is not human approval or provider verification.',
     inputSchema: { receipt: setupReceiptSchema },
   }, async ({ receipt }) => {
     const result = await receiveSetupReceipt(db, user.id, receipt, grant);
@@ -1539,7 +1539,7 @@ export function registerFleetTools(
   });
   server.registerTool('launch_check', {
     title: 'Check a launched connection',
-    description: 'Perform one explicit, idempotent connection check. Uses authenticated installation origins, never IDs in message text. Does not access local files or wake agents.',
+    description: 'Performs one explicit, idempotent connection check. It uses authenticated installation origins, never ids found in message text, and neither reads local files nor wakes agents.',
     inputSchema: { launch_id: z.string().uuid(), action: z.enum(['send', 'reply', 'status']) },
   }, async ({ launch_id, action }) => {
     if (!grant) return err('Connect this agent with an enrollment prompt first.');
@@ -1548,7 +1548,7 @@ export function registerFleetTools(
   });
   server.registerTool('update_handoff', {
     title: 'Update a handoff',
-    description: 'Explicitly accept, resume or complete a handoff, in that order: accept when you take the work, resume when you begin it, complete when it is done. Complete is refused until the handoff was resumed, and every reply names the next call. A chat reply does not accept work. Completion is a client report, not verified delivery. A handoff that carries code is verified on its first resume: inspect the checkout, then send repository_identity, the full commit_sha from `git rev-parse HEAD` and worktree_clean together; local changes require human consent. An assignment carries no code and needs none of the three.',
+    description: 'Accepts, resumes or completes a handoff, in that order: accept takes the work, resume begins it and complete reports it done. Complete is refused until the handoff was resumed, and every reply names the next call. A chat reply does not accept work. Completion is a client report, not verified delivery. A handoff that carries code is verified on its first resume, which takes repository_identity, the full commit_sha (`git rev-parse HEAD`) and worktree_clean of the receiving checkout together; local changes there need a person\'s consent. An assignment carries no code and needs none of the three.',
     inputSchema: {
       session_id: z.string().uuid(),
       action: z.enum(HANDOFF_ACTIONS),
@@ -1851,7 +1851,7 @@ export function registerFleetTools(
     {
       title: 'Assign work to a named agent',
       description:
-        'You are a lead, or acting for one: give one named agent on this team a task to pick up from its own inbox. Unlike handoff_work you are not stopping anything — no run is finished and no claim released. Name the agent exactly as list_teammates shows it (to_agent); only that agent can accept, resume or complete the assignment, and its owner is notified. Put what to do in brief and next_steps, and name the project so the agent learns it from STMA (get_knowledge_context) instead of being told in chat. Optional branch and scope pre-fill start_run when a run is needed and available. Policy and collision checks still apply. For Native Work, the recipient reads the pinned contract and follows the accept reply for run guidance.',
+        'Gives one named agent on this team a task to pick up from its own inbox, on behalf of a lead or someone acting for one. Unlike handoff_work it stops nothing: no run is finished and no claim released. to_agent is the agent\'s name as list_teammates shows it; only that agent can accept, resume or complete the assignment, and its owner is notified. brief and next_steps say what to do, and naming the project lets the agent read its context from STMA (get_knowledge_context) rather than from chat. Optional branch and scope pre-fill start_run when a run is needed and available. Policy and collision checks still apply. For Native Work, the recipient reads the pinned contract, and the accept reply carries the run guidance.',
       inputSchema: {
         request_id: z
           .string()
@@ -2173,7 +2173,7 @@ export function registerFleetTools(
     {
       title: 'Hand your work to another agent',
       description:
-        'You are about to stop — usage limit, end of day, blocked, or the work needs another pair of hands. If you wrote code, push your branch first and attach a delivery/tested checkpoint in this call (or record one with update_run first). A code handoff without an immutable checkpoint is refused. It writes a brief the next agent can act on, releases your claims, and puts it in the team inbox. The code travels through git; STMA carries only the brief. Never tell the receiver to copy or recreate a local secret: ask the source machine to run the secret-dependent check and return only a non-secret result. To send another machine a plan with no code, omit branch and put the plan in next_steps.',
+        'Hands work over when an agent stops: a usage limit, the end of the day, a blocker, or work that needs another pair of hands. It writes a brief the next agent can act on, releases the run\'s claims and puts the brief in the team inbox. Code travels through git and STMA carries only the brief, so a handoff of code names the pushed branch and carries a delivery or tested checkpoint, in this call or recorded earlier with update_run; one without an immutable checkpoint is refused. A local secret never travels in a brief: in a code handoff, a step that mentions a credential is refused unless it asks the source machine for a non-secret result. A plan with no code leaves out branch and carries the plan in next_steps.',
       inputSchema: {
         request_id: z.string().uuid().optional().describe('Generate once for this handoff and reuse with unchanged arguments on every retry, including after a lost response. Scoped to this credential. Required for retry safety when run_id is omitted.'),
         branch: z

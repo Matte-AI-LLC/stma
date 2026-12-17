@@ -278,12 +278,13 @@ describe('the Claude app connects as a console, not an agent', () => {
     }
 
     // The directory review asks a tool description to say what the tool returns,
-    // not to direct the assistant ("Read it BEFORE you create a branch"). It named
-    // get_workflow, get_policy and inbox; those are fixed. The tools still written
-    // as instructions are listed by name: a new tool cannot join them, and one
-    // rewritten must leave the list, so the list only shrinks. Several of them
-    // carry the call order a coding agent was measured on, so each rewrite is
-    // its own change with its own agent-lab round, not a sweep.
+    // not to direct the assistant ("Read it BEFORE you create a branch"), and the
+    // listing form has the owner confirm that no description instructs the model
+    // about its behavior or other tools. It named get_workflow, get_policy and
+    // inbox first; the last nine written as instructions were rewritten together
+    // on 2026-12-17 with an agent-lab round, and so was every description that
+    // opened a sentence with a command to the assistant. None may again: the call
+    // order a coding agent needs is in its own introduction (AGENT_INSTRUCTIONS).
     const DIRECTIVE: Array<[RegExp, string]> = [
       [/\byou must\b/i, 'you must'],
       [/\bbefore you\b/i, 'before you'],
@@ -292,25 +293,14 @@ describe('the Claude app connects as a console, not an agent', () => {
       [/\bnot you\b/i, 'not you'],
       [/\bfollow (it|directly)\b/i, 'follow it'],
       [/^You are\b/, 'You are'],
+      [
+        /(?:^|[.;:!?]\s+|\(\s*)(Call|Use|Pass|Read|Send|Report|Put|Name|Include|Never|Always|Do not|Don't|Treat|Check|Collect|Push|Write|Attach|Pick|Omit|Keep|Ask|Give|Start|Store|Close|Post|Search|Release|Announce|Broadcast|Create|Record|Resolve|Publish|Perform)\b/,
+        'a sentence that opens with a command',
+      ],
     ];
-    const STILL_DIRECTIVE = new Set([
-      'whoami',
-      'get_snapshot_checklist',
-      'search_past_issues',
-      'start_run',
-      'finish_run',
-      'list_active_agents',
-      'check_environment',
-      'assign_work',
-      'handoff_work',
-    ]);
     for (const tool of described) {
       const found = DIRECTIVE.filter(([pattern]) => pattern.test(tool.description)).map(([, name]) => name);
-      if (STILL_DIRECTIVE.has(tool.name)) {
-        expect(found.length, `${tool.name} reads as a description now; remove it from STILL_DIRECTIVE`).toBeGreaterThan(0);
-      } else {
-        expect(found, `${tool.name} directs the assistant: ${tool.description}`).toEqual([]);
-      }
+      expect(found, `${tool.name} directs the assistant: ${tool.description}`).toEqual([]);
     }
     const factual = new Map(described.map((tool) => [tool.name, tool.description]));
     expect(factual.get('get_workflow')).toMatch(/^Returns the team's published workflow for a project/);
@@ -358,6 +348,11 @@ describe('the Claude app connects as a console, not an agent', () => {
     expect(agent).toContain('never look for it on disk');
     expect(agent).not.toContain('From a chat');
     expect(chat).toContain('From a chat');
+    // The project-planning sentences reach each reader in its own voice: commands
+    // for the agent the lab measured, facts for the chat the directory reviews.
+    expect(agent).toContain('When your human asks to organize a local repository in STMA');
+    expect(chat).toContain('A local repository is organized in STMA from the client');
+    expect(chat).not.toMatch(/When your human asks|Keep request ids stable|report each result/);
     expect(chat).not.toMatch(/never look for it on disk|Do not install/);
     // A checkpoint is the sender's report; resume checks the receiver's checkout against it.
     expect(agent).toContain('resume checks your checkout against the Git checkpoint the sender reported');
