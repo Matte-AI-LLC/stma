@@ -5,14 +5,14 @@
  *
  * Two things differ from the folder in the repository, and both on purpose:
  *
- *   1. Only the portable files go in: `plugin.json`, `mcp.json`, `skills/`,
+ *   1. Only the chat-facing files go in: `plugin.json`, `mcp.json`, `skills/`,
  *      `assets/` and the README. The Claude files (`.claude-plugin/`,
  *      `.mcp.json`) stay out, so the portal reads one manifest and one MCP
- *      configuration, never a fallback.
+ *      configuration, never a fallback. Local hooks stay in the repository plugin.
  *   2. `mcp.json` gains OpenAI's authentication declaration
  *      (`extensions["com.openai"].auth`: OAuth with dynamic client
  *      registration). The portal reads authentication from that file, while the
- *      Agent Plugins schema (1.0.0) allows no extra key on a server, and Cursor
+ *      Agent Plugins schema (1.1.0) allows no extra key on a server, and Cursor
  *      loads the repository's copy against that schema. So the repository keeps
  *      the strict file and only this package carries the extension.
  *

@@ -67,7 +67,7 @@ const HandedOver = ({ handover }: { handover: Handover & { branch: string | null
                 {['failure', 'closed'].includes(row.fact.state) ? '!' : ['success', 'merged'].includes(row.fact.state) ? '✓' : '?'}
               </span>
               <span>
-                {providerName(row.provider)} {row.fact.kind === 'pull_request' ? 'pull request' : 'workflow'}{' '}
+                {providerName(row.provider)} {row.fact.kind === 'merge_group' ? 'merge queue' : row.fact.kind === 'pull_request' ? 'pull request' : 'workflow'}{' '}
                 <span class="mono">{row.fact.subjectId}</span>: {row.fact.state}
                 <small class="muted" style="display:block">observed by {providerName(row.provider)} at this commit</small>
               </span>
@@ -128,8 +128,33 @@ export const HandoffFlow = ({
       ) : offer.kind === 'handoff' ? (
         <FlowSection title="What was handed over">
           <p class="small muted m0">
-            No commit: this handoff is a brief, not code. There is nothing for the receiver's checkout to match.
+            {offer.reproducibilityPolicy
+              ? 'The original checkpoint is unavailable. Ask the sender to reissue this handoff.'
+              : 'No commit: this handoff is a brief, not code. There is nothing for the receiver\'s checkout to match.'}
           </p>
+        </FlowSection>
+      ) : null}
+      {handover ? (
+        <FlowSection title="Fixtures and environment">
+          <p class="small m0">
+            {offer.reproducibilityPolicy ? <b>Mode · {offer.reproducibilityPolicy.mode}. </b> : null}
+            {!handover.checkpoint.reproducibility
+              ? 'Unchecked. The sender supplied no manifest.'
+              : offer.reproducibilityResult?.status === 'matched'
+                ? 'Both agents reported matching inputs on first resume.'
+                : offer.reproducibilityResult?.status === 'warning'
+                  ? 'The first resume proceeded with differences.'
+                  : 'For first resume, compare your own local report with the pinned inputs.'}
+          </p>
+          {offer.reproducibilityResult?.differences.map(({ input, reason }) => (
+            <p class="small m0"><code>{input}</code> · {reason.replaceAll('_', ' ')}</p>
+          ))}
+          {handover.checkpoint.reproducibility ? (
+            <details>
+              <summary>Inputs reported by the sending agent</summary>
+              <pre style="white-space:pre-wrap;overflow-wrap:anywhere">{JSON.stringify(handover.checkpoint.reproducibility, null, 2)}</pre>
+            </details>
+          ) : null}
         </FlowSection>
       ) : null}
       <FlowSection title="Owner of the next action">

@@ -1,3 +1,7 @@
+import type { LocalObservation } from '@bridge/shared';
+import { recordObservation } from './budgets';
+import { publishProjectEvent } from './projectEvents';
+import { recordUsage, type UsageReport } from './budgets';
 import { parseCommandRules, parseContentRules } from '@bridge/shared';
 import { membershipUser } from '../lib/securityHooks';
 import { bindExecutionRun, currentExecutionBinding, currentExecutionGrant, managedResourceRefusal } from '../lib/executionSecurity';
@@ -312,6 +316,15 @@ export interface StartRunInput {
   expectedSpecRevision?: number;
 }
 
+// A generation identifies one run within a persistent installation. Sibling
+// attempts remain independent. Only an explicit transfer retires ownership.
+async function allocateGeneration(tx: Db, installationId: string) {
+  const [row] = await tx.update(agentInstallations)
+    .set({ runGeneration: sql`${agentInstallations.runGeneration} + 1` })
+    .where(eq(agentInstallations.id, installationId)).returning({ generation: agentInstallations.runGeneration });
+  return row!.generation;
+}
+
 class StartRunRefused extends Error {}
 
 function startRunRequestHash(input: StartRunInput): string {
@@ -467,6 +480,7 @@ export async function startAgentRun(
             resourceType: row.resourceType as WorkClaim['resourceType'],
             resourceKey: row.resourceKey,
             access: row.access as WorkClaim['access'],
+            operation: row.operation ?? undefined,
           }));
           const conflicts = ACTIVE.includes(previous.status as (typeof ACTIVE)[number])
             ? await conflictsForRun(tx, found, previous.id, claims)
@@ -526,6 +540,7 @@ export async function startAgentRun(
       const [run] = await tx
         .insert(agentRuns)
         .values({
+          generation: await allocateGeneration(tx, installation.id),
           installationId: installation.id,
           teamId: access.team.id,
           projectId,
@@ -697,6 +712,7 @@ async function replaceRunClaimsForFound(
         resourceType: claim.resourceType,
         resourceKey: claim.resourceKey,
         access: claim.access,
+        operation: claim.operation,
         source,
         leaseExpiresAt,
         firstDeclaredAt: firstBy.get(claimDeclarationKey(claim)) ?? now,
@@ -715,6 +731,7 @@ async function replaceRunClaimsForFound(
           resourceType: claim.resourceType as WorkClaim['resourceType'],
           resourceKey: claim.resourceKey,
           access: claim.access as WorkClaim['access'],
+          operation: claim.operation ?? undefined,
         },
       ]),
     ).values(),
@@ -745,7 +762,7 @@ async function replaceRunClaimsForFound(
 export type RunConflict = ClaimConflict & { rightOfWay: 'yours' | 'theirs' };
 
 /** Overlap between this run's scope and every other live claim in the same project. */
-async function conflictsForRun(db: Db, found: RunOwner, runId: string, claims: WorkClaim[]): Promise<RunConflict[]> {
+async function conflictsForRun(db: Db, found: RunOwner, runId: string, claims: WorkClaim[], observeOnly = false): Promise<RunConflict[]> {
   const existingRows = await db
     .select({
       claim: workClaims,
@@ -805,6 +822,7 @@ async function conflictsForRun(db: Db, found: RunOwner, runId: string, claims: W
             resourceType: row.claim.resourceType as WorkClaim['resourceType'],
             resourceKey: row.claim.resourceKey,
             access: row.claim.access as WorkClaim['access'],
+            operation: row.claim.operation ?? undefined,
             // What the holder is doing and until when. A run parked on `waiting`
             // holds its ground for the waiting lease, and without these two the
             // stopped agent can only guess from its own.
@@ -837,6 +855,11 @@ async function conflictsForRun(db: Db, found: RunOwner, runId: string, claims: W
     const theirs = theirFirst.get(`${conflict.existing.runId}\0${claimDeclarationKey(conflict.existing)}`);
     return { ...conflict, rightOfWay: mine && theirs && mine < theirs ? 'yours' : 'theirs' };
   });
+  if (observeOnly) return conflicts;
+  if (found.run.projectId && conflicts.some((c) => c.rightOfWay === 'theirs' && !isReadOverlap(c))) {
+    await db.update(agentRuns).set({ waitingForGround: true })
+      .where(and(eq(agentRuns.id, runId), eq(agentRuns.waitingForGround, false)));
+  }
   if (conflicts.length > 0) {
     // Only when the collision is new or has changed. This function runs on every
     // heartbeat that restates scope, and one unchanged overlap held for half an
@@ -872,6 +895,34 @@ async function conflictsForRun(db: Db, found: RunOwner, runId: string, claims: W
 }
 
 /**
+ * Re-evaluate an actual waiting run on the reader's poll. This works for an
+ * explicit release, a scope change and a lease expiring while no process was
+ * listening. Another writer on the same ground keeps the wait in place.
+ */
+export async function checkWaitingRuns(db: Db, userId: string, teamIds: string[], installationIds: string[], projectId?: string | null) {
+  if (!teamIds.length || !installationIds.length) return;
+  const waiting = await db.select({ id: agentRuns.id, teamId: agentRuns.teamId }).from(agentRuns)
+    .where(and(inArray(agentRuns.teamId, teamIds), inArray(agentRuns.installationId, installationIds),
+      projectId ? eq(agentRuns.projectId, projectId) : undefined, eq(agentRuns.waitingForGround, true),
+      inArray(agentRuns.status, ACTIVE))).orderBy(agentRuns.lastHeartbeatAt).limit(20);
+  for (const item of waiting) await db.transaction(async (transaction) => {
+    const tx = transaction as unknown as Db;
+    await lockClaimWorkspace(tx, item.teamId);
+    const found = await runForOwnerLocked(tx, item.id, userId);
+    if (!found?.run.waitingForGround || !found.run.projectId || found.installation.revokedAt ||
+        !ACTIVE.includes(found.run.status as (typeof ACTIVE)[number])) return;
+    const held = await tx.select().from(workClaims).where(and(eq(workClaims.runId, item.id), stillHeld));
+    const claims = held.map((row) => ({ resourceType: row.resourceType as WorkClaim['resourceType'],
+      resourceKey: row.resourceKey, access: row.access as WorkClaim['access'], operation: row.operation ?? undefined }));
+    const current = await conflictsForRun(tx, found, item.id, claims, true);
+    if (current.some((c) => !isReadOverlap(c))) return;
+    await tx.update(agentRuns).set({ waitingForGround: false }).where(eq(agentRuns.id, item.id));
+    if (claims.length) await publishProjectEvent(tx, found.run.projectId, 'claim.released', item.id,
+      { userId, installationId: found.run.installationId });
+  });
+}
+
+/**
  * Extend the leases this run already holds. Called by a heartbeat that does not
  * restate its scope: the run is alive, so the claims it declared are alive.
  */
@@ -887,6 +938,7 @@ export async function renewRunClaims(db: Db, found: RunOwner, claimLeaseMinutes:
           resourceType: row.resourceType as WorkClaim['resourceType'],
           resourceKey: row.resourceKey,
           access: row.access as WorkClaim['access'],
+          operation: row.operation ?? undefined,
         };
         return [`${claim.resourceType}\0${claim.resourceKey}\0${claim.access}`, claim] as const;
       }),
@@ -1093,25 +1145,6 @@ export async function recordRunOutcome(
   return { linked: true, runId: run.id };
 }
 
-/**
- * What this run says it has spent so far. Bookkeeping, not an escalation —
- * there is no threshold to cross and no advice to give, so unlike quota it
- * writes no event; the number simply becomes part of the run's record, with
- * its source, and only measured figures are ever summed anywhere.
- */
-export async function recordRunCost(
-  db: Db,
-  found: RunOwner,
-  cost: { usd: number; source: 'measured' | 'estimate' },
-): Promise<void> {
-  const cents = Math.round(cost.usd * 100);
-  if (!Number.isFinite(cents) || cents < 0) return;
-  await db
-    .update(agentRuns)
-    .set({ costCents: cents, costSource: cost.source })
-    .where(eq(agentRuns.id, found.run.id));
-}
-
 export async function heartbeatAgentRun(
   db: Db,
   runId: string,
@@ -1129,6 +1162,9 @@ export async function heartbeatAgentRun(
    * ground: see `ground_acknowledged` below.
    */
   explicit = false,
+  report?: UsageReport,
+  generation?: number,
+  observation?: LocalObservation,
 ) {
   return db.transaction(async (transaction) => {
     const tx = transaction as unknown as Db;
@@ -1138,6 +1174,9 @@ export async function heartbeatAgentRun(
     // state here and cannot renew either the run or its leases.
     const found = await runForOwnerLocked(tx, runId, userId);
     if (!found) return undefined;
+    if (found.run.handedOffAt || (generation !== undefined && generation !== found.run.generation)) {
+      return { error: 'stale_generation' };
+    }
     if (!ACTIVE.includes(found.run.status as (typeof ACTIVE)[number])) {
       return found.run.rotatedToRunId ? rotatedAnswer(tx, runId, found.run.rotatedToRunId) : undefined;
     }
@@ -1195,11 +1234,16 @@ export async function heartbeatAgentRun(
           )
         : await renewRunClaims(tx, found, effectiveLeaseMinutes);
     const quota = usage ? await recordRunQuota(tx, found, usage) : undefined;
+    const measured = observation ? await recordObservation(tx, found.run, found.installation.companionOf ?? found.installation.id, observation, now) : undefined;
+    const consumption = report && (report.cost_usd !== undefined || report.total_tokens !== undefined)
+      ? await recordUsage(tx, found.run, found.installation.companionOf ?? found.installation.id, report, now)
+      : undefined;
     const heldRows = await tx.select().from(workClaims).where(and(eq(workClaims.runId, runId), stillHeld));
     const held: WorkClaim[] = heldRows.map((claim) => ({
       resourceType: claim.resourceType as WorkClaim['resourceType'],
       resourceKey: claim.resourceKey,
       access: claim.access as WorkClaim['access'],
+      operation: claim.operation ?? undefined,
     }));
     const stale = await staleGroundFor(tx, found.run, held);
     // The agent restated ground this very reply tells it moved: that is the
@@ -1217,7 +1261,7 @@ export async function heartbeatAgentRun(
         stale.some(
           (entry) =>
             entry.resourceType === claim.resourceType &&
-            entry.resourceKey.toLowerCase() === claim.resourceKey.toLowerCase(),
+            groundKey(entry.resourceType, entry.resourceKey) === groundKey(claim.resourceType, claim.resourceKey),
         ),
       );
       if (moved.length > 0) {
@@ -1226,6 +1270,7 @@ export async function heartbeatAgentRun(
             resourceType: claim.resourceType,
             resourceKey: claim.resourceKey,
             access: claim.access,
+            operation: claim.operation,
           })),
           source: claimSource,
         });
@@ -1233,10 +1278,13 @@ export async function heartbeatAgentRun(
     }
     return {
       runId,
+      generation: found.run.generation,
       status: nextStatus,
       leaseMinutes: effectiveLeaseMinutes,
       conflicts,
       quota,
+      consumption,
+      ...(measured ? { local_observation: measured } : {}),
       checkpoint,
       stale,
       // Attribution for the activity feed, same shape finishAgentRun returns.
@@ -1277,7 +1325,7 @@ export async function guardRunWrite(
     const policy = await effectivePolicy(tx, userId, { team: team.slug, project: found.project?.name, projectId: found.run.projectId });
     if ('error' in policy || policy.projectId !== found.run.projectId) reason = 'policy_unavailable';
     const held = await tx.select().from(workClaims).where(and(eq(workClaims.runId, runId), eq(workClaims.source, 'planned')));
-    const claims: WorkClaim[] = [...new Map([...held.map((c) => ({ resourceType: c.resourceType as WorkClaim['resourceType'], resourceKey: c.resourceKey, access: c.access as WorkClaim['access'] })), ...input.claims]
+    const claims: WorkClaim[] = [...new Map([...held.map((c) => ({ resourceType: c.resourceType as WorkClaim['resourceType'], resourceKey: c.resourceKey, operation: c.operation ?? undefined, access: c.access as WorkClaim['access'] })), ...input.claims]
       .map((c) => [`${c.resourceType}\0${c.resourceKey}\0${c.access}`, c] as const)).values()];
     if (claims.length > 200) reason = 'scope_capacity';
     if (!('error' in policy)) {
@@ -1512,6 +1560,7 @@ export async function finishAgentRun(
    * chose over MCP (`finish_run`, `handoff_work`), after which nothing does.
    */
   source?: 'rest',
+  observation?: LocalObservation,
 ) {
   return db.transaction(async (transaction) => {
     const tx = transaction as unknown as Db;
@@ -1521,6 +1570,7 @@ export async function finishAgentRun(
     // answering its finish as a replay would tell the caller its work ended
     // when it goes on in the successor.
     if (found.run.rotatedToRunId) return rotatedAnswer(tx, runId, found.run.rotatedToRunId);
+    if (found.run.handedOffAt && checkpointInput) return { error: 'stale_generation' };
     const checkpoint = checkpointInput
       ? await writeRunCheckpoint(
           tx,
@@ -1546,6 +1596,7 @@ export async function finishAgentRun(
     }
     if (!ACTIVE.includes(found.run.status as (typeof ACTIVE)[number])) return undefined;
     const now = new Date();
+    if (observation) await recordObservation(tx, found.run, found.installation.companionOf ?? found.installation.id, observation, now);
     const [updated] = await tx
       .update(agentRuns)
       .set({ status, endedAt: now, lastHeartbeatAt: now })
@@ -1876,6 +1927,7 @@ export async function rotateRunForWork(
       const [successor] = await tx
         .insert(agentRuns)
         .values({
+          generation: await allocateGeneration(tx, found.run.installationId),
           installationId: found.run.installationId,
           teamId: found.run.teamId,
           projectId: found.run.projectId,
@@ -2125,8 +2177,9 @@ export async function sessionLineage(db: Db, run: { id: string; startedAt: Date 
     runIds: [...new Set([...earlier, run.id])],
   };
 }
+const groundKey = (type: string, key: string) => type === 'symbol' ? key : key.toLowerCase();
 export const claimDeclarationKey = (claim: { resourceType: string; resourceKey: string; access?: string }) =>
-  `${claim.resourceType}|${claim.resourceKey.toLowerCase()}|${claim.access ?? 'write'}`;
+  `${claim.resourceType}|${groundKey(claim.resourceType, claim.resourceKey)}|${claim.access ?? 'write'}`;
 
 /**
  * Ground that moved under a run after it started.
@@ -2209,9 +2262,10 @@ export async function staleGroundFor(
     resourceKey: row.claim.resourceKey,
     // A finished run's read is not a change; only writes move the ground.
     access: row.claim.access as WorkClaim['access'],
+    operation: row.claim.operation ?? undefined,
   }));
   // When each piece of ground moved: at release for completed work, else when the run ended.
-  const movedKey = (runId: string, type: string, key: string) => `${runId}|${type}|${key.toLowerCase()}`;
+  const movedKey = (runId: string, type: string, key: string) => `${runId}|${type}|${groundKey(type, key)}`;
   const movedAt = new Map(
     rows.map((row) => [
       movedKey(row.claim.runId, row.claim.resourceType, row.claim.resourceKey),
@@ -2224,7 +2278,7 @@ export async function staleGroundFor(
   const seen = new Set<string>();
   const out: StaleGround[] = [];
   for (const overlap of detectClaimConflicts(mine, theirs.filter((c) => c.access === 'write'))) {
-    const key = `${overlap.current.resourceType}|${overlap.current.resourceKey.toLowerCase()}|${overlap.existing.runId}`;
+    const key = `${overlap.current.resourceType}|${groundKey(overlap.current.resourceType, overlap.current.resourceKey)}|${overlap.existing.runId}`;
     if (seen.has(key)) continue;
     seen.add(key);
     const ended = movedAt.get(movedKey(overlap.existing.runId, overlap.existing.resourceType, overlap.existing.resourceKey));

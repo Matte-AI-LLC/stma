@@ -1,4 +1,5 @@
 import { and, desc, eq, gte, inArray, isNotNull, isNull, lte, ne } from 'drizzle-orm';
+import { recentTelemetry } from './telemetry';
 import { branchGuardForRun } from './branchGuard';
 import { latestTestsClaim } from './testsClaim';
 import { alias } from 'drizzle-orm/pg-core';
@@ -103,7 +104,7 @@ export async function providerFactsForCheckpoint(
  * provider's word on that exact commit through the same rule the evidence pack
  * uses — so a receiver and a reviewer read one answer.
  */
-export async function handoverFor(db: Db, checkpointId: string) {
+export async function handoverFor(db: Db, checkpointId: string, runId?: string) {
   const [row] = await db
     .select({
       checkpoint: runCheckpoints,
@@ -115,7 +116,7 @@ export async function handoverFor(db: Db, checkpointId: string) {
     .innerJoin(agentRuns, eq(agentRuns.id, runCheckpoints.runId))
     .innerJoin(agentInstallations, eq(agentInstallations.id, runCheckpoints.installationId))
     .leftJoin(projects, eq(projects.id, agentRuns.projectId))
-    .where(eq(runCheckpoints.id, checkpointId))
+    .where(and(eq(runCheckpoints.id, checkpointId), runId ? eq(runCheckpoints.runId, runId) : undefined))
     .limit(1);
   if (!row) return null;
   const provider = await providerFactsForCheckpoint(db, row.run, row.projectRepositoryIdentity, row.checkpoint);
@@ -348,6 +349,7 @@ async function handoversForRun(db: Db, runId: string) {
       state: handoffs.state,
       checkpointId: runCheckpoints.id,
       checkpointKind: runCheckpoints.kind,
+      reproducibilityResult: handoffs.reproducibilityResult,
       repositoryIdentity: runCheckpoints.repositoryIdentity,
       commitSha: runCheckpoints.commitSha,
       receiver: receivingInstallations.name,
@@ -372,6 +374,7 @@ async function handoversForRun(db: Db, runId: string) {
     state: row.state,
     checkpointId: row.checkpointId,
     checkpointKind: row.checkpointKind,
+    ...(row.reproducibilityResult ? { reproducibility: row.reproducibilityResult } : {}),
     repositoryIdentity: row.repositoryIdentity,
     commitSha: row.commitSha,
     receiver: row.receiver ?? null,
@@ -928,6 +931,9 @@ export async function evidenceForRun(db: Db, runId: string, viewerId: string) {
       ci: found.run.ciState ?? null,
       // Cost rides with its source — a reviewer reading "$4.20 (estimate)"
       // knows exactly how much weight that number can carry.
+      ...(found.run.usageTokens !== null ? { tokenUsage: { total: found.run.usageTokens, source: found.run.usageTokenSource,
+        input: found.run.usageInput, cacheRead: found.run.cacheRead } } : {}),
+      ...(found.run.loopAlert ? { retryWarning: found.run.loopAlert } : {}),
       cost:
         found.run.costCents !== null
           ? { usd: found.run.costCents / 100, source: found.run.costSource ?? 'estimate' }
@@ -948,6 +954,7 @@ export async function evidenceForRun(db: Db, runId: string, viewerId: string) {
         return {
           type: claim.resourceType,
           key: claim.resourceKey,
+          ...(claim.operation && { operation: claim.operation }),
           access: claim.access,
           ...(from ? { carriedFrom: from } : {}),
         };
@@ -955,6 +962,7 @@ export async function evidenceForRun(db: Db, runId: string, viewerId: string) {
       ...rotation.movedOut,
     ],
     checks,
+    telemetry: (await recentTelemetry(db, runId)).map(t => ({ ...t, reportedAt: t.reportedAt.toISOString() })),
     trail: trail.map((event) => ({ type: event.type, at: event.at.toISOString() })),
     /** What a reviewer should look at first — nothing more, and never a verdict. */
     blocking: checks.filter((c) => c.state === 'attention').map((c) => c.key),

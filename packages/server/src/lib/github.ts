@@ -117,7 +117,9 @@ const CALL_CAP = 200;
  * What the memory transport did and what it will answer. The delivery record
  * for tests, same role `mailOutbox` plays for email.
  */
+let pullHeads = new Map<number, { sha: string; repositoryId: string }>();
 export const githubOutbox = {
+  seedPullRequest(number: number, sha: string, repositoryId: string) { pullHeads.set(number, { sha, repositoryId }); },
   all(): readonly RecordedCall[] {
     return calls;
   },
@@ -132,6 +134,7 @@ export const githubOutbox = {
     authFails = fail;
   },
   clear(): void {
+    pullHeads.clear();
     calls.length = 0;
     seeded = [];
     authFails = false;
@@ -184,6 +187,12 @@ async function request<T>(
     if (method === 'GET' && path.includes('/issues?')) {
       return { ok: true, value: seeded.map(toRaw) as unknown as T };
     }
+    const pull = /\/pulls\/(\d+)$/.exec(path);
+    if (method === 'GET' && pull) {
+      const seeded = pullHeads.get(Number(pull[1]));
+      return seeded ? { ok: true, value: { head: { sha: seeded.sha }, base: { repo: { id: seeded.repositoryId } } } as T }
+        : { ok: false, error: 'http_404' };
+    }
     const single = /\/issues\/(\d+)$/.exec(path);
     if (method === 'GET' && single) {
       const found = seeded.find((i) => i.number === Number(single[1]));
@@ -196,7 +205,7 @@ async function request<T>(
 
   try {
     const res = await fetch(`${API_ROOT}${path}`, {
-      method,
+      redirect: 'error', method,
       headers: {
         accept: 'application/vnd.github+json',
         authorization: `Bearer ${config.token}`,
@@ -357,6 +366,11 @@ export async function getIssue(
 ): Promise<GithubResult<GithubIssue>> {
   const res = await request<RawIssue>(env, config, 'GET', `/repos/${repo ?? config.repo}/issues/${number}`);
   return res.ok ? { ok: true, value: toIssue(res.value) } : res;
+}
+
+export async function matchesGithubPull(env: Env, config: GithubConfig, id: string, number: number, sha: string) {
+  const pull = await request<{ head: { sha: string }; base: { repo: { id: number } } }>(env, config, 'GET', `/repos/${config.repo}/pulls/${number}`);
+  return pull.ok && String(pull.value.base?.repo?.id) === id && pull.value.head?.sha === sha;
 }
 
 export async function commentOnIssue(

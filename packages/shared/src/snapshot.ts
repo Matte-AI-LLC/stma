@@ -1,5 +1,17 @@
 import { z } from 'zod/v3';
 
+export const agentSurfaceSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  coverage: z.enum(['complete', 'partial']),
+  items: z.array(z.strictObject({
+    kind: z.enum(['config', 'hook', 'mcp', 'tools']),
+    key: z.string().regex(/^(?:stma|claude|cursor|codex|project|plugin|[a-f0-9]{16})$/),
+    hash: z.string().regex(/^[a-f0-9]{64}$/),
+    version: z.string().regex(/^[0-9]+(?:\.[0-9]+){1,3}(?:-[A-Za-z0-9.-]+)?$/).max(50).optional(),
+  })).max(120).refine((rows) => new Set(rows.map((row) => row.kind + ':' + row.key)).size === rows.length, 'Duplicate surface entry'),
+});
+export type AgentSurface = z.infer<typeof agentSurfaceSchema>;
+
 /**
  * Environment snapshot, v1. Collected by the agent on the developer's machine
  * and pushed to the bridge. Values of environment variables are NEVER part of
@@ -33,6 +45,7 @@ export const snapshotSchema = z.strictObject({
    * that from "this machine has nothing" reports every required variable as
    * missing on a snapshot nobody actually inspected.
    */
+  agentSurface: agentSurfaceSchema.optional(),
   envVarNames: z.array(z.string().max(200)).max(1000).optional(),
   git: z
     .object({

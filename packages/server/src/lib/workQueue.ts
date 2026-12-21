@@ -1,10 +1,11 @@
-import { and, count, desc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, count, desc, eq, gt, inArray, isNull, notExists, sql, type SQL } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import type { Db } from '../db';
-import { executionJobs, executionTargets, handoffs, projects, users, workBlockers, workItems, workLinks, workRevisions } from '../db/schema';
+import { executionJobs, executionTargets, handoffs, projects, projectWorkLog as log, users, workBlockers, workItems, workLinks, workRevisions } from '../db/schema';
 import { OPEN_HANDOFF_STATES } from '../domain/workAccess';
 import { blockedWorkSql } from '../domain/workGraph';
 import { needsDecisionSql } from '../domain/workRead';
+import { slicePage, type PageWindow } from './pagination';
 
 /**
  * What the Work pages count and list across a workspace, from one predicate
@@ -88,6 +89,26 @@ export interface WorkQueue {
 
 /** Rows shown per section; the page says how many more there are. */
 export const QUEUE_ROWS = 25;
+
+/** The signed-in member's workspace. Page reports across projects without changing any queue totals. */
+export async function workspaceWorkLog(db: Db, teamId: string, w: PageWindow) {
+  const newer = alias(log, 'newer_report');
+  const rows = await db.select({
+    project: { slug: projects.slug, name: projects.name },
+    logId: log.logId, revision: log.revision, summary: log.summary, status: log.status, category: log.category,
+    agent: log.agent, username: log.username, installationId: log.installationId, userId: log.userId,
+    createdAt: log.createdAt, link: log.link, runId: log.runId, decisions: log.decisions, outputs: log.outputs,
+  }).from(log)
+    .innerJoin(projects, and(eq(projects.id, log.projectId), eq(projects.teamId, teamId)))
+    .where(and(
+      eq(log.teamId, teamId),
+      notExists(db.select({ id: newer.id }).from(newer).where(and(
+        eq(newer.logId, log.logId), gt(newer.revision, log.revision),
+      ))),
+    ))
+    .orderBy(desc(log.createdAt), desc(log.revision), desc(log.id)).limit(w.limit).offset(w.offset);
+  return slicePage(rows, w);
+}
 
 const owners = alias(users, 'work_queue_owner');
 const acceptors = alias(users, 'work_queue_acceptor');

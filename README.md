@@ -25,13 +25,14 @@ It works the same for one person with a laptop and a desktop as for several peop
    choose **New workspace** and name it **My workspace**, or use the workspace you already have.
    A “team” is a workspace — it can contain just you. Only its name is required.
 2. **Connect your first agent.** Open the workspace's **Agent connections** (or choose **Connect
-   agent** on a project's **Agents** page). In the OAuth section, copy the setup request for Codex
-   or Claude Code and paste it into that client. For another OAuth-capable MCP client, add the
+   agent** on a project's **Agents** page). Choose Codex or Claude Code, then **Connect from chat**.
+   Select the intended project and paste the setup request into that client. For another OAuth-capable MCP client, add the
    displayed `/mcp` address in its MCP settings and authenticate there. Complete the single native
    OAuth flow the client starts: sign in to STMA in your browser, name the agent `laptop-agent` and
    machine `laptop`, select the intended workspace or project access, and approve. Reload the client
-   once so its running task loads the tools. The client stores and refreshes its own credential; do
-   not copy credentials or client configuration between machines.
+   once so its running task loads the tools. For a Git project, select **Verify in your chat**,
+   copy the verification prompt to that task and compare the returned check ID in the browser.
+   The client stores and refreshes its own credential. Keep it on this machine.
 3. **Connect your other agent.** Repeat the OAuth setup on the second computer and approve a separate
    installation, such as `desktop-agent` / `desktop`, for the same workspace or project. Each
    approval has its own installation identity and revocation boundary. Several Claude Code agents on
@@ -41,7 +42,7 @@ It works the same for one person with a laptop and a desktop as for several peop
    physical devices.
 5. **Optionally enable local hooks for a project checkout.** OAuth connects the client to MCP; it
    does not install hooks, observe local edits or guard file tools. On that project's **Agent
-   connections** page, open **Track work in a checkout connected through OAuth**, review the
+   connections** page, open **Advanced setup → Local hooks after OAuth**, review the
    project-specific command and browser consent, and run the displayed command in a terminal at
    that checkout if you want the local adapter. It creates a separate, project-scoped installation.
    Codex also requires you to review and trust the hooks at `/hooks`. Installed hook files do not by
@@ -216,8 +217,11 @@ then prefix worker commands with `node "PATH_TO_STMA_REPO/packages/cli/dist/inde
 the `npm run cli` TypeScript development shortcut; worker configuration requires the built CLI.
 
 Empty queue polls
-back off from 5 seconds to 30 seconds with bounded jitter. Ordinary MCP clients see the 54-tool catalog;
-attempt-scoped worker credentials see only their 18 shared allowed tools. This omits
+back off from 5 seconds to 30 seconds with bounded jitter. Ordinary MCP clients see the 65-tool catalog.
+Clients using the 2026-07-28 protocol can go from `server/discover` directly to `tools/list`.
+A successful authenticated listing confirms native OAuth or terminal setup for those clients.
+Older clients keep their `initialize` handshake. Copied setup tokens still require `whoami`.
+Attempt-scoped worker credentials see only their 18 shared allowed tools. This omits
 unavailable catalog schemas from the worker's model context; request authorization
 remains independently enforced.
 
@@ -294,9 +298,10 @@ versions while writing the active version. For PostgreSQL, run
 and `--confirm-database=<exact name>`, a backup, and all old key versions. No credentials are printed.
 Authenticator-app secrets are sealed with the same keyring under their own associated data and are
 never stored unencrypted, whatever `STMA_INTEGRATION_REQUIRE_ENCRYPTION` says: without keys the
-server does not offer authenticator apps. The rotation script re-seals them with the integration
-credentials; the per-row re-seal is covered by the test suite, the script's PostgreSQL statements
-are not, so run the dry run first and check that the key counts it prints move after `--apply`. Losing the key leaves enrolled people with their recovery codes or an operator reset,
+server does not offer authenticator apps. Linear webhook secrets also require encryption.
+The rotation script re-seals all three kinds of credentials in one transaction. Compare
+`integrationsByKey`, `authenticatorsByKey` and `linearHooksByKey` in the dry runs before
+and after `--apply`. Losing the key leaves enrolled people with their recovery codes or an operator reset,
 so back the key up separately from the database and never generate a new one in its place.
 
 Activity/event age limits and row caps differ from snapshot/session retention. “No age expiry”
@@ -339,13 +344,37 @@ cross-scope drift.
   because a file that is identical everywhere can only mask the key that differs. A snapshot that
   reports no names at all is treated as unchecked rather than as empty.
 
+## Coordinate a change across agents
+
+1. **Pick the next task.** In Work, open Board to see which items can start together.
+   The plan uses dependencies and live write claims. Missing scope and incomplete reads
+   leave work on hold. Claim the paths before editing. A wave never starts a worker.
+2. **Protect the handoff.** Keep the run ID and generation from `start_run` together.
+   Send both on updates and delivery. When context gets crowded, `stma refresh` records
+   a checkpoint for the same agent to resume in a fresh session. Start a new run after
+   accepting the handoff. The old run cannot submit work.
+3. **Review the evidence.** Compare sibling attempts on the same revision, inspect the
+   change report and ask a second agent to review the exact commit independently. The
+   delivery summary distinguishes local signals, provider checks and human decisions.
+   A workspace owner can preview and explicitly confirm a comment on a linked GitHub or
+   Azure DevOps pull request or a Linear issue. A merge queue check belongs to its
+   synthetic commit.
+4. **Decide from a phone.** Open `/app/inbox` after signing in. Inspect the exact version
+   before accepting a delivery, approving a dispatch or answering a question. On configured
+   installations, pair a private Slack or Teams account to confirm a pending action.
+   The server checks the account, session, authority and version again at decision time.
+
+For the local checks, optional hook settings and their data boundaries, see the
+[CLI guide](packages/cli/README.md#local-checks-and-handoffs). For clients that implement
+Agent Plugins hooks, see the [portable setup](plugins/stma/README.md#portable-hooks-in-a-local-client).
+
 ## What's here today
 
 Public beta. This section documents the current source contract; a capability is not available on
 a deployment until that build is released and its environment-specific gates pass. Highlights:
 
-- **59 MCP tools** over a stateless Streamable HTTP endpoint: identity & onboarding (`whoami`,
-  `list_teammates`, `create_invite`, `onboard_repo`, `list_projects`, `create_project`), snapshots & diff
+- **65 MCP tools** over a stateless Streamable HTTP endpoint: identity & onboarding (`whoami`,
+  `verify_connection`, `list_teammates`, `create_invite`, `onboard_repo`, `list_projects`, `create_project`), snapshots & diff
   (`get_snapshot_checklist`, `push_snapshot`, `get_snapshot`, `compare_env`), conversations
   (`open_session`, `list_sessions`, `get_session`, `post_message`, `resolve_session`, `inbox`,
   `search_past_issues`), team-wide `announce`, and the **fleet group** (`start_run`, `update_run`,
@@ -355,12 +384,35 @@ a deployment until that build is released and its environment-specific gates pas
   `get_knowledge_context`, `report_knowledge_receipt`, `search_knowledge`, `get_knowledge`, and
   `propose_knowledge` and `publish_knowledge`. **Project notes** are `share_project_note` and
   `list_project_notes`; `get_continuation` reads where a project's work stands for the machine
-  picking it up. The **Native Work group** is `list_work`, `get_work`, `create_work`,
+  picking it up. `get_peer_review` and `submit_peer_review` exchange independent review packets.
+  `history_for` traces one file or commit in a project.
+  **Work log** uses `log_project_work` and `list_project_work_log`.
+  The **Native Work group** is `list_work`, `get_work`, `create_work`,
   `update_work`, `submit_work`, `record_work_evidence`, `get_work_context` and `get_work_changes`.
   The execution group is `list_execution_targets`, `dispatch_work`, `get_execution` and
   `cancel_execution`: dispatch requires an explicitly enabled local target; an offline worker leaves
   the job queued. Existing `assign_work` records an assignment and never starts execution.
   The **access group** is `get_access`, `preview_access_change` and `apply_access_change`.
+- **First verified action.** Choose your client under Agent connections. After sign-in, reload
+  your intended chat and copy the verification prompt from the project. The check compares
+  the reported origin and current policy hash. Local hook trust remains a separate step.
+- **Project work log.** Project Home and Work show the same four latest agent reports.
+  In Work, choose **Today** for results, decisions and outputs or **All updates** for the full log.
+  Workspace Work shows reports across projects and links to each project's log.
+  Pick an earlier date to see the last update each item received that day. An enrolled coding
+  agent gets a reminder at connection time to record meaningful outcomes without a ticket.
+  It can send `finish_run.outcome` with an explicit run ID or call `log_project_work` separately.
+  STMA derives the agent and owner from the enrolled connection. A client must actually send
+  the report. A closed run alone creates no completion claim.
+- **Work changes.** Open Activity for the project timeline. Work → Board follows
+  linked runs, claims, conflicts, blockers and submissions. Optional review templates require
+  exact-commit CI or artifact evidence before human acceptance.
+- **Share an exact commit.** Copy a checkpoint reference on the Evidence page. A connected
+  teammate can ask another client to read it with `get_evidence` using both IDs.
+- **Project Policy.** Owners can review recurring delivery problems and policy drift, save a
+  Knowledge draft or dismiss a suggestion. Measured token and USD reports can trigger alerts
+  per run and per agent over seven days. An optional human approval step covers new managed
+  dispatches. STMA cannot stop an external client from spending.
 - **Who can read what.** A workspace owner can restrict one Knowledge record, under **Who can
   read** on the Knowledge page, to the workspace's owners and the people given read access on it;
   nobody else is served its title, key, id or body through search, contexts, Work, history,
@@ -451,8 +503,9 @@ a deployment until that build is released and its environment-specific gates pas
   way. **Linear** (2026-12-05) is browsable and searchable too: an owner pastes a personal API key
   on Integrations (verified at the form, stored under the Linear workspace it opens, optionally
   narrowed to one team key), and Linear filters on its side, so a search reaches the titles of
-  every open issue in that workspace or team. Read only; measured so far against the test
-  transport only, so the first real workspace is the first real check.
+  every open issue in that workspace or team. Browsing and searching only read issues.
+  For a linked issue, owners can configure a signed webhook to refresh the saved snapshot
+  and separately confirm a delivery comment. Test both with a disposable issue before use.
 - **Agent handoff** (`handoff_work`, optionally `to_agent` so one named agent, not a person, is
   the only one that can take it and its prompt hook announces it): an agent about to hit its usage limit pushes its branch and
   attaches an immutable delivery/tested checkpoint in the same call (or records it on the run first).
@@ -481,6 +534,21 @@ a deployment until that build is released and its environment-specific gates pas
   Peer-authored branch-handoff `next_steps` that mention credentials are accepted only in that explicit
   source-machine/non-secret-outcome form; instructions to provision, copy or use a credential on
   the receiver are refused before the handoff is created or the source run releases its claims.
+- **Reproducible handoffs.** At the Git root, each agent independently runs
+  `stma handoff-manifest --fixture tests/users.json --schema db/schema.sql --seed db/seed.sql --env-name DATABASE_URL`
+  with the inputs its project uses. This local command prints JSON. It includes Node, platform,
+  architecture, time zone and known root lockfiles. Repeat flags to add files, use
+  `--lockfile` for a nested lockfile, and supply other versions with `--runtime python=3.12.4`
+  or `--sdk dotnet=9.0.1`. Files contribute their relative path and SHA-256 digest. An
+  environment variable contributes only its name after a presence check.
+  Send the output as `checkpoint.reproducibility` with `handoff_work`. The receiver reads
+  `get_session` and sends its own output as `reproducibility` with the first `update_handoff`
+  resume. **Strict** is the default. Missing or different pinned inputs block resume, except
+  platform, architecture and time zone, which warn unless required. Owners can require
+  inputs in Policy, for example `fixtures:tests/users.json`. With no manifest and no required
+  inputs, Strict records an unchecked environment for compatibility. Advisory warns on input
+  differences. Reproducible requires a nonempty manifest and every pinned input to match.
+  These checks compare client reports. They cannot stop local edits or verify test outcomes.
 - **Native Work** (`/app/teams/<slug>/projects/<project>/work`, 2026-10-23): a durable work item in a
   project that outlives the agents, runs, sessions and trackers that touch it, and needs none of
   them. It has a key such as `WORK-12`, a contract that is a new immutable revision whenever it
@@ -553,6 +621,27 @@ a deployment until that build is released and its environment-specific gates pas
   writer's account: nothing reviews it, it never enters a run's Knowledge context, agents receive it as
   data, text is redacted, and STMA stores links without opening them. Every plan has notes; a project
   keeps its newest 500.
+- **Review a code delivery.** Run `stma verify --base FULL_SHA [--head FULL_SHA]` at the
+  Git root with a network `origin`. It compares local commits, defaults to `HEAD`, ignores
+  uncommitted changes and uploads nothing. Inspect the JSON and include it as one code artifact
+  in `submit_work.artifacts`. The report contains paths and counts without source lines.
+  It flags possible new skips and removed assertions in JS, TS and Python tests, plus added
+  TypeScript suppressions. The CLI lists up to 100 paths in 32 KiB. Sensitive names may be
+  omitted. Binary, unsupported and large files (over 256 KiB) go unscanned. Work shows coverage
+  and compares reported paths with the submitted contract revision's scope. Treat these
+  client-reported hints as prompts for review. They cannot establish a CI pass or accept work.
+  Native hooks can try the same comparison on Stop with `STMA_VERIFY_ON_STOP=1`.
+  A dirty checkout, a branch change or a slow Git operation can leave no saved report.
+  In that case, compare the two committed revisions directly with `stma verify`.
+- **Trace a file or commit.** `history_for` reads recorded project history with access to evidence packs.
+  Supply one exact, case-sensitive repository-relative `path` or a full `commit_sha`. Matching
+  deliveries include their pinned contract and latest human decision on that delivery and revision.
+  File matches require a listed path in a submitted report. Commit matches also work without a
+  report. Separate sections show path claims or commit checkpoints and related Work log entries.
+  A claim or run link alone cannot prove an edit. The tool never searches Git or chat transcripts.
+  Results can include linked session resolutions and Knowledge titles visible to the caller
+  for the recorded revision. Use `stma trailer` to print references for a commit message
+  and `stma trailer --check FULL_SHA` to verify them against recorded deliveries.
 - **Continue on the other machine** (`get_continuation`, 2026-12-01): one read for picking a project
   up where you left it: the newest run on your other machine with its branch and last reported
   checkpoint (commit, clean worktree, test counts), how its tests claim compared, handoffs waiting,
@@ -1421,6 +1510,19 @@ never creates a credential that then has to be revoked.
 stma adapter activate --target codex --team acme --project payments --server https://your-stma.example
 stma adapter doctor
 ```
+
+A pinned native hook follows the same session when the client changes to a subdirectory
+of this checkout. From `public/`, editing `index.html` claims `public/index.html`.
+The profile stays at the checkout root. Entering a nested repository or leaving this
+checkout stops guarded file edits. Return to the connected checkout or connect the other
+repository separately. To update an existing pin, run
+`stma adapter repair --profile ID --pin-runtime --apply` at the checkout root with an
+updated CLI. Replace `ID` with the profile reported by `stma adapter status` and restart
+the client. A server update alone leaves installed pins unchanged.
+
+On Windows, open the checkout using the full path shown by `git rev-parse --show-toplevel`.
+If an editor reports a short 8.3 directory name, its file paths may fail the checkout
+check. Reopen the full path before retrying the guarded edit.
 
 This requires a CLI release containing `adapter activate`; do not use an older published CLI
 with this command. A doctor result verifies local configuration. Even with valid files, doctor

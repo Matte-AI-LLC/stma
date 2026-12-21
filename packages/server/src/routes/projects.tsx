@@ -69,6 +69,7 @@ import { ProjectCreateBar } from '../ui/ProjectCreate';
 import { WorkSteps } from '../ui/ConnectionStatus';
 import { countProjectNotes, recentProjectNotes } from '../domain/projectNotes';
 import { NotesCard } from './projectNotes';
+import { projectWorkPreview } from './projectWorkLog';
 import { continuationFor } from '../domain/continuation';
 import { ContinuationCard } from '../ui/ContinuationCard';
 
@@ -595,6 +596,7 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
   const criticalChecks = checks.filter((row) => row.check.status === 'critical').length;
   const trail = await recentAgentEvents(db, team.id, TRAIL_SHOWN, project.id);
   const notes = await recentProjectNotes(db, project.id, 3);
+  const workLog = await projectWorkPreview(db, team.slug, project, true);
   const notesTotal = notes.length ? await countProjectNotes(db, project.id) : 0;
   // The browser is no machine: the card shows the newest run and what it last
   // reported, and leaves the environment comparison to get_continuation.
@@ -882,6 +884,7 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
 
       <div class="edgrid" style="margin-top:16px">
         <div class="col">
+          {workLog}
           <div class="card">
             <div class="card-head">
               <div>
@@ -1036,6 +1039,7 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
               <a class="btn btn-sm" href={section('activity')}>
                 Activity
               </a>
+              <a class="btn btn-sm" href={section('activity') + '?view=changes'}>Work changes</a>
             </div>
             {trail.length === 0 ? (
               <div class="card-pad muted small">Nothing recorded for this project yet.</div>

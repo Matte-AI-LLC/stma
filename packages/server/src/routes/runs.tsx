@@ -1,9 +1,9 @@
 import { uuidParams } from '../lib/uuidParams';
-import { and, eq } from 'drizzle-orm';
+import { and, desc, eq } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import { loginRedirect } from '../auth/session';
 import type { Db } from '../db';
-import { agentRuns, projects } from '../db/schema';
+import { agentRuns, projects, runCheckpoints } from '../db/schema';
 import { projectForTeam, teamForUser } from '../domain/access';
 import { evidenceForRun } from '../domain/evidence';
 import { evidenceMarkdown, evidencePullRequestBlock, membersOnly } from '../domain/evidenceSummary';
@@ -98,6 +98,10 @@ runsRoutes.get('/app/teams/:slug/runs/:id', uuidParams('id'), async (c) => {
   const pack = await evidenceForRun(db, run.id, user.id);
   if ('error' in pack) return c.notFound();
   const trail = await eventsForRun(db, run.id, 20);
+  const references = await db.select({
+    id: runCheckpoints.id, kind: runCheckpoints.kind, sha: runCheckpoints.commitSha, at: runCheckpoints.createdAt,
+  }).from(runCheckpoints).where(eq(runCheckpoints.runId, run.id))
+    .orderBy(desc(runCheckpoints.createdAt), desc(runCheckpoints.id)).limit(10);
   const self = `${c.get('env').baseUrl}${runHref(access.team.slug, run.id)}`;
   const markdown = evidenceMarkdown(pack, { url: self });
   const pullRequest = evidencePullRequestBlock(pack, { url: self });
@@ -160,6 +164,19 @@ runsRoutes.get('/app/teams/:slug/runs/:id', uuidParams('id'), async (c) => {
           <div class="card card-pad" style="display:flex;flex-direction:column;gap:10px">
             <div class="card-title">Delivered commit</div>
             <DeliveredCommit pack={pack} />
+            {references.length ? <details>
+              <summary>Share a checkpoint with another agent</summary>
+              <p class="small muted">Paste a reference in a connected agent's chat. It needs its own access. Showing up to ten recent checkpoints.</p>
+              {references.map((cp) => (
+                <div class="introw">
+                  <div class="who">
+                    <div class="t">{cp.kind} · <code>{cp.sha.slice(0, 12)}</code></div>
+                    <div class="s">{cp.at.toISOString()}</div>
+                  </div>
+                  <button class="btn btn-sm" type="button" data-copy={`Use STMA get_evidence with ${JSON.stringify({ run_id: run.id, checkpoint_id: cp.id })}. Summarize this exact report and distinguish provider results from agent claims. Do not change files or start work.`}>Copy reference</button>
+                </div>
+              ))}
+            </details> : null}
           </div>
           <div class="card card-pad" style="display:flex;flex-direction:column;gap:10px">
             <div class="card-title">Reported by the agent</div>

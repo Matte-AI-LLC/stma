@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { workDecisionSchema, type WorkArtifact, type WorkDecisionInput } from '@bridge/shared';
+import { humanCheckCanPass, workDecisionSchema, type WorkArtifact, type WorkDecisionInput } from '@bridge/shared';
 import { and, desc, eq } from 'drizzle-orm';
 import type { Db } from '../db';
 import {
@@ -16,7 +16,7 @@ import { redactSecrets } from '../lib/redact';
 import { runWorkCommand } from './work';
 import { artifactVersionLabel, buildEvidenceManifest, resolveArtifact } from './workEvidence';
 import { blockingState } from './workGraph';
-import { loadRevision } from './workRevisions';
+import { loadRevision, templateCheck } from './workRevisions';
 import {
   parseOrRefuse,
   refusalOf,
@@ -219,6 +219,26 @@ async function applyDecision(tx: Db, ctx: WorkOpContext, input: WorkDecisionInpu
   }
   const revision = await loadRevision(tx, work.id, work.specRevision);
   if (!revision) throw new Error(`Work ${work.id} has no revision ${work.specRevision}.`);
+  // A template lets the agent submit while evidence is pending. Human sign-off
+  // comes after the required checks, even for a workspace owner. Sending
+  // work back without sign-off is always possible.
+  const template = revision.acceptancePolicy.check_template;
+  if (template && (input.decision === 'accept' || input.human_checks.length)) {
+    const gate = templateCheck(template);
+    if (!before.readiness.criteria.some((row) => row.id === gate.id && row.required && row.result === 'pass')) {
+      throw refuse('INVALID_TRANSITION', 'The review template requires its first check to pass before human checks or acceptance.', {
+        fields: [`criteria.${gate.id}`],
+        next_action: 'Wait for evidence on this delivery or request changes without recording human checks.',
+      });
+    }
+    const pending = before.readiness.criteria.filter((row) => row.required && row.result !== 'pass' && !humanCheckCanPass(row));
+    if (pending.length) {
+      throw refuse('INVALID_TRANSITION', 'Required evidence must pass before recording human checks or accepting.', {
+        fields: pending.map((row) => `criteria.${row.id}`),
+        next_action: 'Wait for evidence on this delivery or request changes without recording human checks.',
+      });
+    }
+  }
   const criteria = new Map(revision.criteria.map((criterion) => [criterion.id, criterion]));
   const artifacts = delivery.artifacts as WorkArtifact[];
 

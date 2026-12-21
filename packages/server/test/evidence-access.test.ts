@@ -336,6 +336,28 @@ describe('the boundary in front of evidence does not move', () => {
     const elsewhere = await call(metered, 'get_evidence', { run_id: otherRun }, scoped);
     expect(elsewhere.isError).toBe(true);
     expect(elsewhere.text).not.toContain('github.com/ev-team/web');
+
+    const [first] = await metered.db.select().from(runCheckpoints).where(eq(runCheckpoints.runId, ws.runId));
+    const [outside] = await metered.db.select().from(runCheckpoints).where(eq(runCheckpoints.runId, otherRun));
+    await metered.db.insert(runCheckpoints).values({
+      ...first!, id: randomUUID(), requestId: randomUUID(), commitSha: 'a'.repeat(40), createdAt: new Date(Date.now() + 1000),
+    });
+    const pin = (checkpoint_id: string, run_id = ws.runId) => call(metered, 'get_evidence', { run_id, checkpoint_id }, scoped);
+    const earlier = await pin(first!.id);
+    expect(earlier.isError, earlier.text).toBe(false);
+    expect(JSON.parse(earlier.text)).toMatchObject({
+      checkpoint: { id: first!.id, commitSha: first!.commitSha, provenance: 'client_report' }, providerFacts: [],
+    });
+    expect(earlier.text).not.toContain('a'.repeat(40));
+    expect(JSON.parse((await call(metered, 'get_evidence', { run_id: ws.runId }, scoped)).text).checkpoint.commitSha).toBe('a'.repeat(40));
+    expect((await call(metered, 'get_evidence', { checkpoint_id: first!.id }, scoped)).isError).toBe(true);
+    expect((await pin(outside!.id, otherRun)).isError).toBe(true);
+    const missing = await pin(randomUUID());
+    expect(missing.isError).toBe(true);
+    expect(await pin(outside!.id)).toEqual(missing);
+    const html = await (await page(metered, owner, `/app/teams/${ws.slug}/runs/${ws.runId}`)).text();
+    expect(html).toContain('Copy reference');
+    expect(html).toContain(first!.id);
   });
 });
 

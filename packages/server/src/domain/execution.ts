@@ -26,6 +26,7 @@ import {
   withSecurityPrincipal,
 } from '../lib/securityHooks';
 import { collaborationAccess } from './collaboration';
+import { projectBudget, describeThresholds } from './budgets';
 import { OPEN_HANDOFF_STATES, workAccess } from './workAccess';
 import { principalId, type WorkPrincipal } from './workTypes';
 
@@ -39,7 +40,7 @@ export type ExecutionConsoleDetail = ExecutionDetailDto & {
 export const EXECUTION_ACTIVE = ['leased', 'starting', 'running', 'cancel_requested'] as const;
 const UNCERTAIN = ['dispatch_unknown', 'lost'];
 const OCCUPIED = [...EXECUTION_ACTIVE, ...UNCERTAIN];
-const RESERVED = ['queued', ...OCCUPIED];
+export const RESERVED = ['queued', ...OCCUPIED];
 const END = ['succeeded', 'failed', 'cancelled', 'needs_input'];
 export const EXECUTION_POLICY_LIMIT = 1000;
 export const EXECUTION_RECONCILIATION_REASON_LIMIT = 500;
@@ -57,6 +58,7 @@ const iso = (date: Date) => date.toISOString();
 export function executionJobDto(job: ExecutionJobRow): ExecutionJobDto {
   return { id: job.id, target_id: job.targetId, session_id: job.sessionId, state: job.state as ExecutionState,
     work_id: job.workId, spec_revision: job.specRevision, max_runtime_seconds: job.maxRuntimeSeconds,
+    ...(job.maxCostCents != null ? { max_usd: job.maxCostCents / 100 } : {}),
     max_turns: job.maxTurns, created_at: iso(job.createdAt), assignment: job.assignment };
 }
 export function executionAttemptDto(attempt: ExecutionAttemptRow): ExecutionAttemptDto {
@@ -179,7 +181,8 @@ async function targetDto(db: Db, target: ExecutionTargetRow): Promise<ExecutionT
   return { id: target.id, installation_id: target.installationId, installation_name: installation?.name ?? 'Unavailable installation', owner_id: target.ownerId,
     team_id: target.teamId, project_id: target.projectId, project_name: project?.name ?? 'Unavailable project', checkout_path: target.checkoutPath,
     checkout_fingerprint: target.checkoutFingerprint, runtime: target.runtime === CODEX_EXECUTION_RUNTIME ? CODEX_EXECUTION_RUNTIME : EXECUTION_RUNTIME, runtime_version: target.runtimeVersion,
-    permission_profile: target.permissionProfile === CODEX_PERMISSION_PROFILE ? CODEX_PERMISSION_PROFILE : EXECUTION_PERMISSION_PROFILE, max_runtime_seconds: target.maxRuntimeSeconds, max_turns: target.maxTurns,
+    permission_profile: target.permissionProfile === CODEX_PERMISSION_PROFILE ? CODEX_PERMISSION_PROFILE : EXECUTION_PERMISSION_PROFILE, max_runtime_seconds: target.maxRuntimeSeconds,
+    ...(target.maxCostCents != null ? { max_usd: target.maxCostCents / 100 } : {}), max_turns: target.maxTurns,
     grant_version: target.grantVersion, enabled: target.enabled, quarantined: target.quarantined, last_seen: target.lastSeenAt ? iso(target.lastSeenAt) : null,
     readiness, reason: reasons[readiness] };
 }
@@ -225,7 +228,8 @@ export async function configureExecutionTarget(db: Db, userId: string, grant: Ag
       if (paired || run) executionRefuse('BUSY', 'This installation already has a paired adapter or live run. Use a dedicated installation.');
       const [previous] = await tx.select().from(executionTargets).where(eq(executionTargets.installationId, installation.id));
       const config = { checkoutPath: input.checkout_path, checkoutFingerprint: input.checkout_fingerprint, runtime: input.runtime, runtimeVersion: input.runtime_version,
-        permissionProfile: input.permission_profile, maxRuntimeSeconds: input.max_runtime_seconds, maxTurns: input.max_turns };
+        permissionProfile: input.permission_profile, maxRuntimeSeconds: Math.min(input.max_runtime_seconds, (input.max_minutes ?? 60) * 60),
+        maxCostCents: input.max_usd === undefined ? null : Math.round(input.max_usd * 100), maxTurns: input.max_turns };
       if (previous) {
         if (previous.quarantined) executionRefuse('QUARANTINED', 'An unresolved process still owns this checkout; reconfiguration cannot clear it.');
         const unchanged = Object.entries(config).every(([key, value]) => previous[key as keyof ExecutionTargetRow] === value);
@@ -411,7 +415,7 @@ async function requireDispatchTarget(db: Db, principal: WorkPrincipal, target: E
   return limits;
 }
 
-async function readExecutionAssignment(db: Db, sessionId: string, title: string): Promise<ExecutionJobRow['assignment']> {
+export async function readExecutionAssignment(db: Db, sessionId: string, title: string): Promise<ExecutionJobRow['assignment']> {
   const [message] = await db.select().from(messages).where(and(eq(messages.sessionId, sessionId), eq(messages.kind, 'handoff')))
     .orderBy(asc(messages.createdAt)).limit(1);
   const resume = message?.payload as { reclaim?: { arguments?: Record<string, unknown> }; task?: string; branch?: string; repo?: string } | null;
@@ -453,8 +457,21 @@ async function lockAssignmentWorkProject(db: Db, projectId: string) {
     .where(eq(workProjectCounters.projectId, projectId)).for('key share');
 }
 
+export type DispatchBudget = { review: string; thresholds: string[] };
+
+/** Worker spend is unknown before dispatch. An opted-in project therefore
+ * requires confirmation of every assignment, even on an unused target. */
+async function dispatchBudget(db: Db, target: ExecutionTargetRow, sessionId: string, userId: string): Promise<DispatchBudget | undefined> {
+  const budget = await projectBudget(db, target.projectId);
+  if (!budget?.approveDispatch) return undefined;
+  return {
+    review: fingerprintJson([target.id, target.grantVersion, sessionId, userId, budget.revision]),
+    thresholds: describeThresholds(budget),
+  };
+}
+
 /** Browser review is an advisory read. Dispatch repeats every check under the workspace lock. */
-export async function reviewExecutionDispatch(db: Db, principal: WorkPrincipal, sessionId: string): Promise<ExecutionResult<{ target: ExecutionTargetDto }>> {
+export async function reviewExecutionDispatch(db: Db, principal: WorkPrincipal, sessionId: string): Promise<ExecutionResult<{ target: ExecutionTargetDto; budget?: DispatchBudget }>> {
   return result(async () => {
     if (principal.kind !== 'human' || !isCanonicalUuid(sessionId)) return executionRefuse('NOT_FOUND', 'No open assignment is visible.');
     const [row] = await db.select({ target: executionTargets, handoffId: handoffs.id, title: debugSessions.title }).from(handoffs)
@@ -467,11 +484,11 @@ export async function reviewExecutionDispatch(db: Db, principal: WorkPrincipal, 
     await requireDispatchTarget(db, principal, row.target);
     const assignment = await readExecutionAssignment(db, sessionId, row.title);
     await currentAssignmentWork(db, row.target, row.handoffId, assignment.start_call);
-    return { target: await targetDto(db, row.target) };
+    return { target: await targetDto(db, row.target), budget: await dispatchBudget(db, row.target, sessionId, principal.userId) };
   });
 }
 
-export async function dispatchExecution(db: Db, principal: WorkPrincipal, input: ExecutionDispatchInput, reviewedGrantVersion?: number): Promise<ExecutionResult<{ job: ExecutionJobDto; replayed: boolean }>> {
+export async function dispatchExecution(db: Db, principal: WorkPrincipal, input: ExecutionDispatchInput, reviewedGrantVersion?: number, budgetApproval?: string, expectedBrief?: string): Promise<ExecutionResult<{ job: ExecutionJobDto; replayed: boolean }>> {
   return result(() => db.transaction(async (transaction) => {
     const tx = transaction as unknown as Db;
     if (!executionDispatchSchema.safeParse(input).success) executionRefuse('INVALID_INPUT', 'Dispatch needs an exact target, assignment session and UUID request id.');
@@ -491,24 +508,36 @@ export async function dispatchExecution(db: Db, principal: WorkPrincipal, input:
     const [offer] = await tx.select({ handoff: handoffs, session: debugSessions }).from(handoffs).innerJoin(debugSessions, eq(debugSessions.id, handoffs.sessionId))
       .where(eq(handoffs.sessionId, input.session_id)).for('no key update', { of: handoffs });
     if (!offer || offer.handoff.kind !== 'assignment' || offer.handoff.targetInstallationId !== target.installationId || offer.session.projectId !== target.projectId || offer.session.teamId !== target.teamId || !(OPEN_HANDOFF_STATES as readonly string[]).includes(offer.handoff.state)) executionRefuse('NOT_FOUND', 'No open assignment to this target is visible.');
+    const budget = await dispatchBudget(tx, target, input.session_id, principal.userId);
+    if (budget && (principal.kind !== 'human' || reviewedGrantVersion === undefined || budgetApproval !== budget.review)) {
+      executionRefuse('FORBIDDEN', 'This project requires a person to review the current usage thresholds and approve this assignment in the console before dispatch.');
+    }
     const [duplicate] = await tx.select().from(executionJobs).where(and(eq(executionJobs.handoffId, offer.handoff.id), inArray(executionJobs.state, RESERVED))).limit(1);
     if (duplicate) executionRefuse('ALREADY_DISPATCHED', 'This assignment already has a queued, active or unresolved execution.');
     const queued = await tx.select({ id: executionJobs.id }).from(executionJobs).where(and(eq(executionJobs.targetId, target.id), eq(executionJobs.state, 'queued'))).limit(20);
     if (queued.length >= 20) executionRefuse('LIMIT_EXCEEDED', 'This target already has twenty queued jobs.');
     const assignment = await readExecutionAssignment(tx, input.session_id, offer.session.title);
+    if (expectedBrief && (offer.session.status !== 'open' ||
+        fingerprintJson([assignment, offer.handoff.id, offer.handoff.state, budget?.review ?? null]) !== expectedBrief))
+      executionRefuse('TARGET_CHANGED', 'The reviewed assignment or budget changed. Review it again.');
     if (hasWorkPin(assignment.start_call)) await lockAssignmentWorkProject(tx, target.projectId);
     const { workId, specRevision } = await currentAssignmentWork(tx, target, offer.handoff.id, assignment.start_call);
     if (principal.kind === 'agent') {
       const charged = await hitCounter(tx, 'team-day', target.teamId, DAY_MS, limits.maxToolCallsPerDay);
       if (charged.exceeded) executionRefuse('LIMIT_EXCEEDED', 'This workspace has used its daily tool allowance. Nothing was dispatched.');
     }
-    const requestHash = fingerprintJson({ target: target.id, session: input.session_id, workId, specRevision, maxRuntimeSeconds: target.maxRuntimeSeconds, maxTurns: target.maxTurns, grantVersion: target.grantVersion });
+    const requestHash = fingerprintJson({ target: target.id, session: input.session_id, workId, specRevision, maxRuntimeSeconds: target.maxRuntimeSeconds, maxCostCents: target.maxCostCents, maxTurns: target.maxTurns, grantVersion: target.grantVersion });
     const { sessionId, ...security } = currentSecurityPrincipal() ?? { userId: principal.userId, ...(principal.kind === 'agent' ? { tokenId: principal.grant.tokenId, teamId: principal.grant.teamId, projectId: principal.grant.projectId } : {}), path: principal.kind === 'agent' ? '/mcp' : '/app', method: 'POST' };
     const [job] = await tx.insert(executionJobs).values({ targetId: target.id, sessionId: input.session_id, handoffId: offer.handoff.id, workId, specRevision,
       principalKind: principal.kind, principalId: principalId(principal), actorUserId: principal.userId, actorTokenId: principal.kind === 'agent' ? principal.grant.tokenId : null,
       actorSecurityPrincipal: security, actorSessionProof: sessionId ? sha256hex(sessionId) : null,
-      requestId: input.request_id, requestHash, grantVersion: target.grantVersion, maxRuntimeSeconds: target.maxRuntimeSeconds, maxTurns: target.maxTurns, assignment }).returning();
+      requestId: input.request_id, requestHash, grantVersion: target.grantVersion, maxRuntimeSeconds: target.maxRuntimeSeconds, maxCostCents: target.maxCostCents, maxTurns: target.maxTurns, assignment }).returning();
     await event(tx, job!, 'queued', 'explicit_dispatch');
+    if (budget) {
+      await tx.insert(executionEvents).values({ jobId: job!.id, state: 'queued', reason: 'budget_approved',
+        requestHash: budget.review, detail: budget.thresholds.join(' · ') || 'No thresholds configured' });
+      await criticalAudit(tx, { teamId: target.teamId, actorId: principal.userId, action: 'execution_budget_approved', subjectId: job!.id });
+    }
     await criticalAudit(tx, { teamId: target.teamId, actorId: principal.userId, action: 'execution_dispatched', subjectId: job!.id });
     return { job: executionJobDto(job!), replayed: false };
   }));
@@ -553,10 +582,11 @@ async function workerTarget(tx: Db, userId: string, grant: AgentGrant, targetId:
   if (grant.execution || grant.installationId !== target.installationId || userId !== target.ownerId || !(await collaborationAccess(tx, userId, target.teamId, target.projectId, grant))) executionRefuse('FORBIDDEN', 'Only this dedicated installation may operate its worker.');
   return target;
 }
-export async function claimExecution(db: Db, userId: string, grant: AgentGrant, input: { target_id: string; worker_id: string }): Promise<ExecutionResult<ExecutionClaimDto | { job: null }>> {
+export async function claimExecution(db: Db, userId: string, grant: AgentGrant, input: { target_id: string; worker_id: string; supports_usd_limit?: true }): Promise<ExecutionResult<ExecutionClaimDto | { job: null }>> {
   return result(() => db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     const target = await workerTarget(tx, userId, grant, input.target_id);
+    if (target.maxCostCents != null && !input.supports_usd_limit) executionRefuse('FORBIDDEN', 'Upgrade this worker to enforce the configured spend cap.');
     const [oldWorker] = await tx.select().from(workerInstances).where(eq(workerInstances.id, input.worker_id));
     if (oldWorker && oldWorker.targetId !== target.id) executionRefuse('FORBIDDEN', 'This process identity belongs to another target.');
     await tx.insert(workerInstances).values({ id: input.worker_id, targetId: target.id }).onConflictDoUpdate({ target: workerInstances.id, set: { lastSeenAt: new Date() } });

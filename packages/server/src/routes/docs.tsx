@@ -336,24 +336,26 @@ docsRoutes.get('/docs', (c) => {
                 <div>
                   <b>Connect the first computer.</b>
                   <p>
-                    Use the OAuth section on your workspace's <a href="/app/tokens">Agent connections</a>.
+                    Open <a href="/app/tokens">Agent connections</a>, choose your application and select
+                    <b> Connect from chat</b> for OAuth.
                     For Codex or Claude Code, copy that client's setup request and paste it into the
                     client. For another OAuth-capable MCP client, add the displayed <code>/mcp</code>
                     address in its MCP settings and authenticate there. Sign in to STMA in the
                     browser, name the agent <code>laptop-agent</code> and machine <code>laptop</code>,
                     choose the intended workspace or project access, and approve. The client stores
-                    and refreshes its own credential. Reload it once, then ask the connected agent
-                    to call <code>whoami</code>.
+                    and refreshes its own credential. Reload it once. For a Git project, open
+                    <b> Verify in your chat</b>, paste the verification prompt into the intended task
+                    and compare the returned check ID. For identity alone, ask for <code>whoami</code>.
                   </p>
                   <p>
-                    <b>Terminal alternative:</b> Agent connections also offers a one-command setup
+                    <b>Track work and guard edits</b> offers a one-command terminal setup
                     for supported Claude Code and Codex checkouts. It adds that checkout's MCP entry
                     and local hooks under one installation identity. The command uses a one-use code;
                     run it in the checkout's terminal and never paste the code into an agent.
                   </p>
                   <p>
                     OAuth alone installs no hooks or file guard. To enable local hooks after OAuth,
-                    open <b>Track work in a checkout connected through OAuth</b> on that project's
+                    open <b>Advanced setup → Local hooks after OAuth</b> on that project's
                     Agent connections page. Review the displayed project-specific command, run it
                     in the checkout and approve the separate project-scoped adapter connection in
                     the browser. Codex also needs an explicit <code>/hooks</code> trust review.
@@ -512,7 +514,9 @@ docsRoutes.get('/docs', (c) => {
                 The client stores one-hour access and rotating refresh credentials. No bearer value,
                 setup code, downloaded installer or hand-edited config passes through the agent
                 conversation. Reload the client once after login. Its first authenticated MCP
-                initialize confirms the real client within 15 minutes; then call <code>whoami</code>
+                handshake confirms it within 15 minutes. Older clients send <code>initialize</code>.
+                With the July 2026 protocol, a successful <code>tools/list</code> confirms the connection.
+                Discovery alone leaves setup pending. Then call <code>whoami</code>
                 to verify the visible identity and scope.
                 A second client or machine repeats the same MCP address and receives its own unique
                 installation. Revoke disables that credential family and releases active claims.
@@ -816,6 +820,16 @@ docsRoutes.get('/docs', (c) => {
               reminder after resume or compaction without creating a run. Existing checkouts
               need a deliberate repair with a compatible CLI and pinned runtime to load the
               changed hooks; local files still do not prove native execution.
+            </p>
+            <p class="m0">
+              Pinned hooks keep the same run when your agent changes folders in the connected
+              checkout. Editing <code>index.html</code> from <code>public/</code> claims
+              {' '}<code>public/index.html</code>. A nested Git repository needs its own connection.
+              On Windows, open the full path shown by <code>git rev-parse --show-toplevel</code>.
+              A shortened folder name can prevent an edit from matching its checkout.
+              For an existing pin, use the updated CLI at the checkout root. Find your profile
+              with <code>stma adapter status</code>, replace <code>ID</code> in
+              {' '}<code>stma adapter repair --profile ID --pin-runtime --apply</code> and restart the client.
             </p>
             <p class="m0">
               Lifecycle work shares one bounded time budget, including credential access,
@@ -1231,6 +1245,31 @@ docsRoutes.get('/docs', (c) => {
                 delivery for an older contract revision is flagged as stale evidence. Submitting moves the
                 work to in review.
               </p>
+              <p class="m0 small" id="verify-delivery">
+                To review a code change, run <code>stma verify --base FULL_SHA [--head FULL_SHA]</code>
+                {' '}at the Git root with a network <code>origin</code>. This optional local check compares
+                two commits. It defaults to <code>HEAD</code>, ignores uncommitted changes and uploads
+                nothing. Inspect the JSON and include it as one code artifact in <code>submit_work.artifacts</code>.
+                It contains paths and counts without patch text. Look for added skips or removed assertions
+                in JavaScript, TypeScript and Python tests, and added TypeScript suppressions.
+              </p>
+              <p class="m0 small">
+                The CLI lists up to 100 paths in 32 KiB. It can omit sensitive names and skips scanning
+                binaries, unsupported formats and files over 256 KiB. Work shows how many paths were scanned
+                or omitted and compares listed paths with the scope of the submitted contract revision.
+                Missing or ambiguous scope leaves coverage unknown. These client-reported hints can miss changes
+                or raise false alarms. They never satisfy a CI requirement or decide acceptance.
+              </p>
+              <p class="m0 small">
+                For a local comparison on Stop, set <code>STMA_VERIFY_ON_STOP=1</code> in the
+                native client and keep the checkout clean on the same branch. Use{' '}
+                <code>stma verify --run ID --profile ID</code> to inspect a saved report.
+                With the Claude Code write guard, Stop waits for you and SessionEnd closes the run.
+                Without the guard, Stop closes the run. If the comparison runs out of time,
+                use <code>stma verify --base FULL_SHA --head FULL_SHA</code> to compare the commits directly.
+                Before merging two attempts, <code>stma check-semantic --left SHA --right SHA</code>
+                {' '}checks committed changes with Git and local parsers. Review incomplete coverage.
+              </p>
               <p class="m0 small">
                 Evidence is labelled with whose word it is, decided by the server and never by the
                 caller. What an agent sends is <b>agent reported</b>, and an agent can write nothing
@@ -1274,6 +1313,41 @@ docsRoutes.get('/docs', (c) => {
                 something other than a pass and other than what it read when accepted, leaves the
                 decision as it was and marks it stale until a person looks again; a rerun of the
                 accepted check passing again changes nothing.
+              </p>
+            </div>
+
+            <div class="card card-pad" style="display:flex;flex-direction:column;gap:12px">
+              <span class="card-title">Plan parallel changes and review a delivery</span>
+              <p class="m0 small">
+                In <b>Work → Board</b>, review the proposed waves and held items. Missing scope,
+                unfinished dependencies or active writes can hold an item. Claim paths before editing.
+                On an item with sibling attempts, compare criteria, change reports and measured cost.
+                Unknown cost means no reading was available.
+              </p>
+              <p class="m0 small">
+                Ask a Codex or Claude Code installation on a different account and client to check a
+                delivered commit. Choose one delivery or route future deliveries on this revision to
+                a named eligible agent. The reviewer receives the contract and commit without earlier
+                opinions. The agent needs a trusted checkout. A human still decides.
+              </p>
+              <p class="m0 small">
+                Review the delivery summary before sharing it. Local test signals come from the client.
+                A merge queue result applies to the synthetic commit. An owner can confirm a comment on
+                a GitHub or Azure DevOps PR or a linked Linear issue. If status is unconfirmed, check the
+                destination. A signed Linear webhook can refresh the issue snapshot. It leaves the STMA
+                contract and acceptance unchanged.
+              </p>
+              <span class="card-title">Decide from a phone</span>
+              <p class="m0 small">
+                Open the <a href="/app/inbox">approval inbox</a> to review a ready delivery, queue an
+                execution or answer a question. Use the full Work page if criteria need a human check or
+                a review is unresolved. Changed evidence requires a fresh review.
+              </p>
+              <p class="m0 small">
+                For configured private chats, use <code>/stma inbox</code> in Slack or the Teams inbox
+                action, then pair the code in your signed-in inbox. Select a specific action on the web,
+                reopen the chat command and confirm its reference within five minutes. Pairing lasts up
+                to 30 minutes and depends on the current browser session.
               </p>
             </div>
 
@@ -1517,7 +1591,17 @@ docsRoutes.get('/docs', (c) => {
                   repository and commit in a clean checkout, or, when the receiver already committed on top, from a
                   run that began clean at that commit. In a wrong repository, a dirty checkout or on another commit
                   with no such run, it is refused and the handoff stays accepted. The card predicts which from the
-                  receiver's newest checkout report, by the same comparison.
+                  receiver's newest checkout report. When the sender pins inputs the card shows
+                  that the input check is still pending.
+                </li>
+                <li>
+                  <b>Check the inputs.</b> From the checkout root each agent runs{' '}
+                  <code>stma handoff-manifest --fixture tests/users.json --env-name DATABASE_URL</code>{' '}
+                  with its project's approved inputs. Files contribute SHA-256 digests and variables
+                  contribute names only. The sender includes the JSON as <code>checkpoint.reproducibility</code>.
+                  The receiver reads <code>get_session</code> and supplies its own{' '}
+                  <code>reproducibility</code> on first resume. If a fixture differs, correct the local
+                  setup, collect again and retry the same handoff. Keep credentials on their own machine.
                 </li>
                 <li>
                   <b>The decision.</b> Codex delivers commit D. Once GitHub reports <code>carrier-tests</code> on D
@@ -1526,6 +1610,15 @@ docsRoutes.get('/docs', (c) => {
                   one.
                 </li>
               </ol>
+              <p class="m0 small">
+                In Policy, <b>Strict</b> is the default. It blocks missing or changed fixture, lockfile,
+                schema, seed, runtime, SDK and environment name inputs pinned by the sender. Platform,
+                architecture and time zone differences warn unless required. To prevent an omitted
+                fixture, add <code>fixtures:tests/users.json</code> to Required handoff inputs. Strict
+                marks a missing manifest unchecked when there are no required inputs. <b>Advisory</b>{' '}
+                warns on differences. <b>Reproducible</b> requires a manifest and a match for all
+                pinned inputs. The comparison uses agent reports.
+              </p>
               <p class="m0 small">
                 What an agent can be held to depends on how it is connected. An agent connected over MCP alone is
                 warned by the tools it calls, and nothing stops its edits. Where Claude Code or Codex runs STMA's
@@ -1545,7 +1638,7 @@ docsRoutes.get('/docs', (c) => {
           <section class="doc-section" id="tools">
             <h2>Tool reference</h2>
             <p class="m0 sub">
-              59 MCP tools. You rarely call them by hand: describe what you want and your agent
+              65 MCP tools. You rarely call them by hand: describe what you want and your agent
               picks the tool. The fleet group carries four of the six jobs — see, coordinate,
               govern and dispatch — and the evidence behind the sixth: an MCP client alone can start
               a run, hold ground, read policy and the delivery flow, report how much of its own
@@ -1566,7 +1659,15 @@ docsRoutes.get('/docs', (c) => {
                   <td class="mono">whoami</td>
                   <td>
                     Your identity, reachable teams, enforced credential scope, installation and
-                    machine — the "is it connected to the right place?" check.
+                    machine. <code>connectionGuide</code> includes setup links and the next steps for another project.
+                  </td>
+                </tr>
+                <tr id="tool-verify_connection">
+                  <td class="mono">verify_connection</td>
+                  <td>Choose a client on Agent connections. After authorization, reload your intended chat and paste
+                    the project verification prompt within 15 minutes. The agent reads identity, projects and effective
+                    policy before reporting its Git origin and policy hash. Compare the returned check ID in the browser.
+                    STMA records the first and latest successful checks. Local hooks and chat identity remain unverified.
                   </td>
                 </tr>
                 <tr id="tool-list_teammates">
@@ -1721,6 +1822,17 @@ docsRoutes.get('/docs', (c) => {
                   <td class="mono">start_run</td>
                   <td>
                     Declare the task and the files, migrations or contracts you expect to touch.
+                    You can also name a <code>symbol</code> such as <code>typescript:src/cart#Cart.add</code>.
+                    On a symbol write, choose an optional <code>operation</code> of <code>extend</code>,{' '}
+                    <code>modify_signature</code>, <code>replace</code> or <code>delete</code>. Keep path
+                    claims for file protection. Store the returned <code>generation</code> with the run ID
+                    and send both on updates and delivery. Use <code>include_generation</code> on a run
+                    outside Work to request it. A transferred run can no longer submit.
+                    With native Claude Code or Codex hooks, <code>STMA_LOCAL_USAGE=1</code> enables
+                    bounded local usage reads. Watch for repeated edit or test warnings. To hand off to
+                    a fresh session of this agent, use <code>stma refresh --run ID --summary TEXT</code>
+                    {' '}from a clean checkout with the required fixture and environment inputs. Accept
+                    the offer and reclaim on a fresh run before resuming.
                     Generate one <code>request_id</code> for the logical start and reuse it unchanged
                     after a lost response; the retry returns the same run and exact frozen Knowledge
                     envelope even if current publications changed. Changed facts under that ID are
@@ -1751,6 +1863,10 @@ docsRoutes.get('/docs', (c) => {
                 <tr id="tool-update_run">
                   <td class="mono">update_run</td>
                   <td>
+                    Send cumulative <code>usage.total_tokens</code> and <code>usage.cost_usd</code> with
+                    <code>usage.source</code> set to measured for threshold alerts. Project Policy has per-run
+                    and seven-day per-agent thresholds. Estimates stay separate. An owner may require human
+                    approval for each new managed dispatch. External clients control their own spend.
                     Heartbeat: renews the lease on your scope and re-checks collisions. Omitting
                     <code>scope</code> renews what you hold — it never releases it. It also tells
                     you how many minutes that lease now lasts. Active work uses the short heartbeat
@@ -1778,6 +1894,11 @@ docsRoutes.get('/docs', (c) => {
                 <tr id="tool-finish_run">
                   <td class="mono">finish_run</td>
                   <td>
+                    To record progress when releasing scope, provide an explicit <code>run_id</code> and
+                    an <code>outcome</code> with the same fields as <code>log_project_work</code> except
+                    the run ID. Check <code>outcome.saved</code>. If it is false the run ended, and the
+                    report can be retried separately using <code>log_project_work</code>. The run status
+                    alone never creates a completion report.
                     Release your scope so teammates stop being warned about you. It may record the
                     final delivery/test checkpoint in the same operation. A late heartbeat cannot
                     reopen a finished run or revive its claims. An optional <code>tests_claim</code>{' '}
@@ -1861,7 +1982,11 @@ docsRoutes.get('/docs', (c) => {
                 <tr id="tool-check_environment">
                   <td class="mono">check_environment</td>
                   <td>
-                    Preflight this machine against the project baseline before spending an hour on
+                    For tool definitions and configuration, inspect <code>stma env surface</code>.
+                    Use <code>--surface</code> on both baseline and preflight, with the same optional
+                    local catalog exports. Check <code>TOOL_DEF_DRIFT</code> before continuing.
+                    Policy preview shows which settings a client can represent. Verify application
+                    separately. Preflight this machine against the project baseline before spending an hour on
                     an environment bug. Answers ok, warning, critical or no_baseline.
                   </td>
                 </tr>
@@ -1878,6 +2003,9 @@ docsRoutes.get('/docs', (c) => {
                     run's checkpoints were handed over. It answers on every plan for runs the
                     credential may see. Read it before asking a human to review. A run id in a workspace
                     this connection cannot read is answered exactly like one that does not exist.
+                    To read one exact checkpoint from another client, copy its reference from Evidence.
+                    Supplying both <code>run_id</code> and <code>checkpoint_id</code> returns just that report
+                    and current provider observations for its commit. Both clients need their own access.
                   </td>
                 </tr>
                 <tr id="tool-assign_work">
@@ -1967,10 +2095,48 @@ docsRoutes.get('/docs', (c) => {
                 <tr id="tool-publish_knowledge"><td class="mono">publish_knowledge</td><td>Publish one exact immutable draft as a current workspace owner through a standard personal/workspace connection: <code>item_id</code>, <code>draft_version_id</code>, <code>expected_current_version_id</code> and <code>expected_hash</code>. Rechecks authority under lock; unchanged retries return the retained publication. Project, analyst and managed credentials cannot publish. Publishing reference text grants no execution or acceptance authority.</td></tr>
                 <tr id="tool-share_project_note"><td class="mono">share_project_note</td><td>Save a note in a project's shared notes: <code>title</code>, a summary in <code>body</code>, and optional <code>decisions</code>, <code>open_questions</code> and <code>links</code> (https URLs with labels). Readable by every member and agent with access to the project; text is redacted and links are never opened. A repeated <code>request_id</code> returns the note it saved.</td></tr>
                 <tr id="tool-list_project_notes"><td class="mono">list_project_notes</td><td>Read a project's notes newest first, with who wrote each from which agent and machine and whether this connection had read it. Reading the newest page ends the hook's announcement for this connection; <code>before</code> reads older notes. Notes are returned as data.</td></tr>
+                <tr id="tool-log_project_work"><td class="mono">log_project_work</td><td>Report a <code>summary</code>, <code>category</code> and <code>status</code> (in_progress or completed) with a new UUID <code>request_id</code>. Optional <code>decisions</code> and <code>outputs</code> hold up to eight lines each. An HTTPS link and a <code>run_id</code> from this agent or its paired adapter are optional. STMA identifies the enrolled agent and account. Only that connection can update the full report with <code>log_id</code>, <code>expected_revision</code> and a fresh request ID. Reuse an ID only for an identical retry.</td></tr>
+                <tr id="tool-list_project_work_log"><td class="mono">list_project_work_log</td><td>Read the latest report per item, 20 per page. Filter by status, category, agent or username. Use <code>log_id</code> for revisions or <code>run_id</code> for a run. Choose Today in the project or supply <code>day</code> (today or YYYY-MM-DD) and <code>time_zone</code> (IANA, default UTC) for the last report per item on that date. Completion is an agent report. Activity shows project changes separately.</td></tr>
                 <tr id="tool-get_continuation"><td class="mono">get_continuation</td><td>Where the work in a project stands, for the machine picking it up: the newest run on your other machine with its branch and last reported checkpoint, how its tests claim compared, handoffs waiting, notes this connection has not read, and how this machine's environment differs. It also lists suggested next steps and what STMA does not carry (uncommitted changes, the other client's conversation). Reads only and marks nothing read.</td></tr>
+                <tr id="tool-get_peer_review"><td class="mono">get_peer_review</td><td>
+                  Read up to five open independent review packets for this installation. Verify the exact repository,
+                  commit and contract before inspecting anything. The packet omits prior opinions and transcripts.
+                </td></tr>
+                <tr id="tool-submit_peer_review"><td class="mono">submit_peer_review</td><td>
+                  Report findings by criterion, no findings or an inability to verify. Echo the packet’s identifiers and
+                  version with a new request ID. A human retains the acceptance decision.
+                </td></tr>
+                <tr id="tool-history_for"><td class="mono">history_for</td><td>
+                  Read recorded project history with access to evidence packs. In one <code>project</code>, supply
+                  either an exact case-sensitive repository-relative <code>path</code> or a full <code>commit_sha</code>.
+                  Each matching delivery includes its pinned contract and latest human decision on that delivery
+                  and revision. A file match requires a path listed in a <a href="#verify-delivery">submitted report</a>.
+                  A commit match works without one. Path claims or commit checkpoints and related Work log
+                  entries appear separately. A claim or run link alone cannot prove an edit. Use <code>limit</code>
+                  {' '}for 1 to 10 results per section (default 5, newest first). Check <code>truncated_sections</code> for
+                  omitted results. Visible Knowledge titles and closed session resolutions require
+                  matching revision or checkpoint links. Use <code>stma trailer</code> to print commit
+                  references and <code>stma trailer --check FULL_SHA</code> to check them.
+                  The tool never searches Git or chat transcripts.
+                </td></tr>
               </table>
             </div>
 
+            <div class="card card-pad">
+              <h3>Follow a project</h3>
+              <p>Project Home and Work show the four latest agent reports, even without a work item.
+                Choose Today for results, decisions and outputs or All updates for the full project log.
+                From a filtered Work view, choose Work log. In workspace Work, select a project name
+                on a report to open its log. Enrolled coding
+                agents receive instructions to record meaningful progress at wrap-up, subject to client confirmation.
+                An agent that never reports a result leaves no work update.</p>
+              <p>Work → Board follows live changes with a 30-second refresh fallback. Check linked runs and conflicts before
+                editing. In the work contract, choose a review template for exact-commit CI or an artifact check.
+                A delivery can wait for evidence. Acceptance requires that evidence and a human reviewer.</p>
+              <p>Under project Policy, review the sources for repeated requests for changes or policy mismatches.
+                Owners can save a Knowledge draft or dismiss it. Guidance for delivery issues requires explicit
+                owner publication. For drift, investigate the client and applied policy before changing any rule.</p>
+            </div>
             <div class="card scroll-x" id="tools-work">
               <div class="card-head">
                 <div>
@@ -2009,7 +2175,7 @@ docsRoutes.get('/docs', (c) => {
                     ))}
                   </ul>
                   A <code>set_blocker</code> kind is one of {codeList(WORK_BLOCKER_KINDS)}; to ask for a change to work that is not its own draft, an agent sends <code>contract_change_request</code> with a <code>reason</code> and a <code>next_action</code>.</td></tr>
-                <tr id="tool-submit_work"><td class="mono">submit_work</td><td>Record an immutable delivery for the current contract revision: artifacts with exact versions (a full commit, a versioned document, a file digest) and optional per-criterion evidence. It supersedes the previous delivery and moves the work to in review. Open to an agent linked to the work by an assignment or a run of its own.</td></tr>
+                <tr id="tool-submit_work"><td class="mono">submit_work</td><td>Record an immutable delivery for the current contract revision with exact artifacts (a full commit, a versioned document, a file digest) and optional per-criterion evidence. A code artifact can include a <a href="#verify-delivery">client report from <code>stma verify</code></a> for the same repository and commit. The delivery supersedes the previous one and moves the work to in review. Open to an agent linked to the work by an assignment or a run of its own.</td></tr>
                 <tr id="tool-record_work_evidence"><td class="mono">record_work_evidence</td><td>One report about one criterion of the current delivery. Provenance is set by the server and is always <code>agent_reported</code> for an agent; it never satisfies a criterion that asks for a provider observation or a person's check. A report replaces an earlier one only when it names it in <code>supersedes_id</code>, which must be this connection's own report about the same criterion of the same delivery; the earlier one is kept, marked superseded. Every report not superseded counts, and a current fail in any of them decides the criterion, so a test fixed after a fail is reported with <code>supersedes_id</code> naming the failing report.</td></tr>
                 <tr id="tool-get_work_context"><td class="mono">get_work_context</td><td>A working package inside a byte budget (12 KiB by default, 4 to 32 KiB): scope and next operations, contract, criteria with readiness, blockers and unmet dependencies, active assignments and runs, and source pointers. Items are whole; what does not fit is named with a continuation, and scope and blockers are always included. It reports <code>bytes</code>, <code>estimated_tokens</code> with the estimate method, and a manifest of versions, the policy hash, Knowledge version ids and a content hash.</td></tr>
                 <tr id="tool-get_work_changes"><td class="mono">get_work_changes</td><td>What changed for a filter since a signed cursor: upserts for items that entered it or changed inside it, tombstones for items that left it, in committed order. The first call is a snapshot of at most 500 items. A cursor is bound to the project, the filter and the connection; a changed one answers <code>CURSOR_INVALIDATED</code>, and a snapshot older than ten minutes <code>CURSOR_EXPIRED</code>. Blocked is derived: a work that entered or left it through something other than its own events (an upstream accepted, an acceptor removed) is answered at its own next event, and until then the page at the head of the stream answers <code>CURSOR_INVALIDATED</code>, so the reader starts again from a fresh snapshot.</td></tr>
@@ -2051,7 +2217,18 @@ docsRoutes.get('/docs', (c) => {
                 Native Work delivery, or active-process cancellation. Ordinary-agent T2 and the
                 two-device T3 lab are separate flows and do not broaden managed-worker coverage.
                 Manage a target from <a href="/app/tokens">Agent connections</a>.
-                Ordinary MCP clients see 59 tools; attempt-scoped worker credentials see only their
+              </p>
+              <p class="m0 small">
+                Ordinary installations can poll project events. Workers and analyst credentials cannot.
+                With the Events beta, use <code>server/discover</code>, <code>events/list</code> and{' '}
+                <code>events/poll</code> on <code>/mcp</code>. Use a separate cursor for each project,
+                credential and event. A null cursor starts now. After truncation, reread current state.
+                Poll for <code>handoff.created</code>, <code>work.assigned</code>,{' '}
+                <code>review.requested</code> or <code>claim.released</code>. Recheck with{' '}
+                <code>update_run</code> before editing. Events expire after seven days.
+              </p>
+              <p class="m0 small">
+                Ordinary MCP clients see 65 tools. Attempt-scoped worker credentials see only their
                 18 shared allowed tools. This omits other schemas from the worker's model context;
                 request authorization is still enforced independently.
               </p>

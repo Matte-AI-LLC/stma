@@ -1,15 +1,16 @@
 import postgres from 'postgres';
 import {
+  linearHookContext,
+  openSealedIntegrationSecret,
+  sealIntegrationSecret,
   protectIntegrationSecret,
   resealAuthSecret,
   revealIntegrationSecret,
 } from '../packages/server/src/lib/secretStore';
 
 // Deliberately does not boot the app or run migrations. Dry-run is read-only.
-// Two tables carry sealed values: team_integrations (provider credentials) and,
-// since migration 0053, user_authenticators (authenticator-app secrets, always
-// sealed, under their own associated data). Both are re-sealed in one
-// transaction, or an old key version could never be retired.
+// Re-seal provider credentials, authenticators and Linear webhook secrets
+// in one transaction. Each uses its own associated data.
 const databaseUrl = process.env.DATABASE_URL;
 if (!databaseUrl)
   throw new Error('Inject DATABASE_URL securely; this migration tool requires PostgreSQL.');
@@ -26,6 +27,8 @@ const client = postgres(databaseUrl, { max: 1, onnotice: () => {} });
 /** A database older than migration 0053 has no authenticator table; that is not an error here. */
 const hasAuthenticators = async (sql: typeof client) =>
   Boolean((await sql`select to_regclass('public.user_authenticators') as t`)[0]?.t);
+const hasLinearHooks = async (sql: typeof client) =>
+  Boolean((await sql`select to_regclass('public.linear_hooks') as t`)[0]?.t);
 try {
   if (!apply) {
     const counts =
@@ -44,9 +47,17 @@ try {
           ).map((row) => [row.key_id, row.n]),
         )
       : {};
+    const hooks = (await hasLinearHooks(client))
+      ? Object.fromEntries(
+          (await client`select split_part(secret, ':', 3) as key_id, count(*)::int as n
+            from linear_hooks where secret like 'enc:v1:%' group by 1 order by 1`)
+            .map((row) => [row.key_id, row.n]),
+        )
+      : {};
     console.log(
       JSON.stringify({
         mode: 'dry-run',
+        linearHooksByKey: hooks,
         ...counts[0],
         integrationsByKey: integrations,
         authenticatorsByKey: authenticators,
@@ -57,6 +68,7 @@ try {
   } else {
     let changed = 0;
     let changedAuthenticators = 0;
+    let changedLinearHooks = 0;
     await client.begin(async (tx) => {
       const rows =
         await tx`select id, team_id, provider, repo, token from team_integrations for update`;
@@ -71,6 +83,18 @@ try {
           throw new Error('Encryption roundtrip failed; transaction rolled back.');
         await tx`update team_integrations set token = ${sealed}, updated_at = now() where id = ${row.id}`;
         changed++;
+      }
+      if (await hasLinearHooks(tx as unknown as typeof client)) {
+        const hooks = await tx`select connection_id, secret from linear_hooks for update`;
+        for (const row of hooks) {
+          const context = linearHookContext(row.connection_id);
+          const plain = await openSealedIntegrationSecret(row.secret, context);
+          const sealed = await sealIntegrationSecret(plain, context);
+          if ((await openSealedIntegrationSecret(sealed, context)) !== plain)
+            throw new Error('Webhook secret roundtrip failed.');
+          await tx`update linear_hooks set secret = ${sealed}, updated_at = now() where connection_id = ${row.connection_id}`;
+          changedLinearHooks++;
+        }
       }
       if (!(await hasAuthenticators(tx as unknown as typeof client))) return;
       const factors = await tx`select user_id, secret_ref from user_authenticators for update`;
@@ -87,6 +111,7 @@ try {
         mode: 'applied',
         changed,
         changedAuthenticators,
+        changedLinearHooks,
         warning:
           'Keep old keys and encrypted backups until restore and rotation acceptance are complete.',
       }),

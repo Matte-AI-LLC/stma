@@ -14,10 +14,11 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
+import { portable } from './portableState.js';
 import { remainingHookTimeMs } from './hookRuntime.js';
 
 export const ADAPTER_TARGETS = ['claude-code', 'codex', 'cursor'] as const;
-export type AdapterTarget = (typeof ADAPTER_TARGETS)[number];
+export type AdapterTarget = (typeof ADAPTER_TARGETS)[number] | 'generic';
 
 /** Version 1 is the historical checkout-wide .stma/adapter.json shape. */
 export interface AdapterConfig {
@@ -61,7 +62,7 @@ export interface AdapterProfilePaths {
 export interface LoadedAdapterProfile {
   id: string;
   config: ProfileAdapterConfig;
-  source: 'profile' | 'legacy' | 'unique-profile';
+  source: 'profile' | 'legacy' | 'unique-profile' | 'portable';
 }
 
 export interface QueuedHookEvent {
@@ -136,7 +137,7 @@ export function defaultProfileId(
 }
 
 function resolvedConfig(config: AdapterConfig, requestedId?: string): ProfileAdapterConfig {
-  if (!ADAPTER_TARGETS.includes(config.target)) throw new Error('Unknown adapter target: ' + config.target);
+  if (config.target === 'generic' || !ADAPTER_TARGETS.includes(config.target)) throw new Error('Unknown adapter target: ' + config.target);
   if (!config.team?.trim()) throw new Error('Adapter team cannot be empty.');
   if (!config.agentName?.trim()) throw new Error('Adapter agent name cannot be empty.');
   const profileId = normalizeProfileId(requestedId ?? config.profileId ?? defaultProfileId(config));
@@ -145,7 +146,9 @@ function resolvedConfig(config: AdapterConfig, requestedId?: string): ProfileAda
 
 export function adapterProfilePaths(root: string, value: string): AdapterProfilePaths {
   const profileId = normalizeProfileId(value);
-  const directory = path.join(root, '.stma', 'profiles', profileId);
+  const binding = portable.getStore();
+  const directory = binding?.profile.id === profileId && binding.root === root
+    ? path.join(binding.directory, profileId) : path.join(root, '.stma', 'profiles', profileId);
   return {
     directory,
     adapterPath: path.join(directory, 'adapter.json'),

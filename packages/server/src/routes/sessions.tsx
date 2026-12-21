@@ -38,7 +38,7 @@ import { workItemHref } from '../ui/WorkPages';
 import { transitionHandoff } from '../domain/collaboration';
 import { handoverFor } from '../domain/evidence';
 import { suggestedHandoffLinks } from '../domain/formOptions';
-import { dispatchExecution, reviewExecutionDispatch } from '../domain/execution';
+import { dispatchExecution, reviewExecutionDispatch, type DispatchBudget } from '../domain/execution';
 import { OPEN_HANDOFF_STATES } from '../domain/workAccess';
 import { humanPrincipal } from '../domain/workTypes';
 import { runHref } from './runs';
@@ -1187,7 +1187,8 @@ interface DispatchContext {
   branch?: string;
 }
 
-const DispatchReview = ({ href, title, target, error, assignment, connections }: {
+const DispatchReview = ({ href, title, target, error, assignment, connections, budget }: {
+  budget?: DispatchBudget;
   href: string;
   title: string;
   target?: ExecutionTargetDto;
@@ -1213,7 +1214,7 @@ const DispatchReview = ({ href, title, target, error, assignment, connections }:
           {assignment?.work ? <><dt>Work contract</dt><dd>{assignment.work.key} · revision {assignment.work.specRevision}</dd></> : null}
           {assignment?.repo ? <><dt>Assignment repository</dt><dd><code>{assignment.repo}</code></dd></> : null}
           {assignment?.branch ? <><dt>Assignment branch</dt><dd><code>{assignment.branch}</code></dd></> : null}
-          <dt>Limits</dt><dd>{target.max_runtime_seconds}s · {target.max_turns} requested outer turn(s)</dd>
+          <dt>Limits</dt><dd>{target.max_runtime_seconds}s{target.max_usd ? ` · USD ${target.max_usd} estimated cap` : ''} · {target.max_turns} requested outer turn(s)</dd>
           <dt>Worker readiness</dt><dd>{target.reason} Last worker contact {target.last_seen ? timeAgo(new Date(target.last_seen)) ?? 'just now' : 'never'}.</dd>
           <dt>Queue eligibility</dt><dd>Eligible for confirmation. The queue checks permissions and capacity again when you submit.</dd>
           <dt>What this target can do</dt><dd>{target.runtime === 'codex-read-only-v1'
@@ -1230,6 +1231,14 @@ const DispatchReview = ({ href, title, target, error, assignment, connections }:
         </p>
         <input type="hidden" name="request_id" value={randomUUID()} />
         <input type="hidden" name="grant_version" value={target.grant_version} />
+        {budget ? <div class="banner banner-warn">
+          <div>
+            <b>Project budget review</b>
+            <p>{budget.thresholds.join(' · ') || 'No warning thresholds configured.'}</p>
+            <p>Usage for this job is unknown. Reported usage can trigger warnings. Provider charges may exceed these thresholds.</p>
+            <label><input type="checkbox" name="budget_approval" value={budget.review} required /> I approve running this assignment on this target.</label>
+          </div>
+        </div> : null}
         <button class="btn btn-primary" style="align-self:flex-start" type="submit">Confirm and queue execution</button>
       </form>
     ) : null}
@@ -1257,6 +1266,7 @@ sessionsRoutes.get('/app/sessions/:id/dispatch', uuidParams('id'), async (c) => 
       <DispatchReview href={`/app/sessions/${found.session.id}`} title={found.session.title}
         assignment={(brief?.payload as DispatchContext | null) ?? undefined}
         connections={connectionsHref(found.team.slug, project?.slug)}
+        budget={'error' in review ? undefined : review.budget}
         target={'error' in review ? undefined : review.target} error={'error' in review ? review.error.message : undefined} />
     </AppLayout>,
     'error' in review ? 409 : 200,
@@ -1277,7 +1287,7 @@ sessionsRoutes.post('/app/sessions/:id/dispatch', async (c) => {
   }
   const dispatch = await dispatchExecution(db, humanPrincipal(user.id), {
     target_id: body.target_id, session_id: found.session.id, request_id: body.request_id,
-  }, grantVersion);
+  }, grantVersion, typeof body.budget_approval === 'string' ? body.budget_approval : undefined);
   if ('error' in dispatch) {
     return c.html(
       <AppLayout user={user} active="projects" title="Execution could not be queued">

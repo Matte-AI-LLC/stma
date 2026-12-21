@@ -39,6 +39,14 @@ export function managedPolicyBlock(document: PolicyDocument, hash: string): stri
   if (environment.length) {
     lines.push('', '### Environment', ...environment);
   }
+  if (document.environment.handoffMode || document.environment.handoffRequired?.length) {
+    lines.push(
+      '',
+      '### Code handoffs',
+      `- Check mode: ${document.environment.handoffMode ?? 'strict'}`,
+      ...(document.environment.handoffRequired ?? []).map((input) => `- Required input: ${input}`),
+    );
+  }
   lines.push('<!-- STMA:END managed policy -->');
   return `${lines.join('\n')}\n`;
 }

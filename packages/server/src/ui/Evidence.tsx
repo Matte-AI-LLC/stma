@@ -142,6 +142,10 @@ export const ReviewIdentity = ({ pack }: { pack: EvidencePack }) => (
     <span>
       Run <span class="mono">{pack.run.id}</span>
     </span>
+    {pack.run.tokenUsage ? <span>Reported tokens · {pack.run.tokenUsage.total} ({pack.run.tokenUsage.source})
+      {pack.run.tokenUsage.input && pack.run.tokenUsage.cacheRead != null
+        ? ` · ${Math.round(pack.run.tokenUsage.cacheRead / pack.run.tokenUsage.input * 100)}% of input read from cache` : ''}</span> : null}
+    {pack.run.retryWarning ? <span>Retry warning · {pack.run.retryWarning.replaceAll('_', ' ')}</span> : null}
     <span>
       Project repository:{' '}
       {pack.repository.project ? <span class="mono">{pack.repository.project}</span> : 'none bound to this project'}
@@ -192,6 +196,15 @@ export const Handovers = ({ pack }: { pack: EvidencePack }) =>
 /** The policy and Knowledge receipts in full, with what a receipt is not. */
 export const PolicyKnowledge = ({ pack }: { pack: EvidencePack }) => (
   <div style="display:flex;flex-direction:column;gap:6px" class="small">
+    {!!pack.telemetry?.length && (
+      <details>
+        <summary>OpenTelemetry · {pack.telemetry.length} recent client reports</summary>
+        <p class="muted">Up to 20 recent signals. These do not verify a tool invocation, test result or policy decision.</p>
+        <ul>{pack.telemetry.map(t => (
+          <li>{t.reportedAt} · {t.kind.replaceAll('_', ' ')} {t.tool} {t.outcome}{t.durationMs !== null ? ' · ' + t.durationMs + ' ms' : ''}</li>
+        ))}</ul>
+      </details>
+    )}
     {pack.policy ? (
       <span>
         Policy served <span class="mono">{pack.policy.expectedHash}</span> at {pack.policy.servedAt}; the agent

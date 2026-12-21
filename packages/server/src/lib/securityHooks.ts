@@ -33,6 +33,8 @@ export const CRITICAL_AUDIT_ACTIONS = [
   'test_account_access_changed',
   'test_account_presentation_changed',
   'policy_published',
+  'project_budget_changed',
+  'execution_budget_approved',
   'knowledge_published',
   'knowledge_archived',
   'knowledge_withdrawn',

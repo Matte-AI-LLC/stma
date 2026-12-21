@@ -1,6 +1,6 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ import {
   adapterDeliveryStatus, adapterProfilePaths, enqueueHookEvent, expectedAdapterHookCount, installAdapter, installedHookCount,
   mergeAdapterHooks, readQueuedHookEvents, removeAdapterHooks,
 } from '../../cli/src/adapters';
+import { prepareNativeRuntime } from '../../cli/src/nativeInstall';
 import { connectorAsset } from '../src/lib/connectorAsset';
 
 // The shipped hook runtime, a real temporary checkout and a loopback protocol
@@ -17,8 +18,10 @@ import { connectorAsset } from '../src/lib/connectorAsset';
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
-async function fixture() {
-  const root = mkdtempSync(path.join(tmpdir(), 'stma-native-delivery-'));
+async function fixture(pinned = false) {
+  const temp = mkdtempSync(path.join(tmpdir(), 'stma-native-delivery-'));
+  // Simulate the checkout paths Git and the pinned hook command give the client.
+  const root = pinned ? realpathSync.native(temp) : temp;
   const git = (...args: string[]) => execFileSync('git', args, { cwd: root, stdio: 'pipe' });
   git('init', '-q', '-b', 'main');
   git('config', 'user.name', 'Fixture');
@@ -27,9 +30,13 @@ async function fixture() {
   writeFileSync(path.join(root, 'sample.txt'), 'fixture\n');
   git('add', 'sample.txt');
   git('commit', '-qm', 'Fixture baseline');
-  const runtime = path.join(root, 'runtime.mjs');
-  writeFileSync(runtime, connectorAsset('agent-runtime').source);
-  const installed = installAdapter({ root, command: 'stma', apply: true, config: {
+  const source = path.join(root, 'runtime.mjs');
+  writeFileSync(source, connectorAsset('agent-runtime').source);
+  // Keep the original TEMP spelling at the installer boundary.
+  const command = pinned ? prepareNativeRuntime(temp, source, 'claude-code') : 'stma';
+  const runtime = pinned ? path.join(root, '.stma', readdirSync(path.join(root, '.stma')).find((f) => f.startsWith('runtime-'))!) : source;
+  if (pinned) expect(command).toContain(runtime.split(path.sep).join('/'));
+  const installed = installAdapter({ root, command, apply: true, config: {
     schemaVersion: 2, profileId: 'native', target: 'claude-code', team: 'fixture', project: 'delivery',
     agentName: 'Fixture agent', applyPolicy: false, preflight: false, writeGuard: true,
   } });
@@ -37,6 +44,7 @@ async function fixture() {
   const runs = new Map<string, { id: string; status: string }>();
   const starts = new Map<string, { id: string; status: string }>();
   const requests: string[] = [];
+  const guards: Array<{ id: string; claims: Array<{ resourceKey: string }> }> = [];
   const pending: Array<Record<string, unknown>> = [];
   let offline = false;
   const server = createServer(async (req, res) => {
@@ -56,6 +64,13 @@ async function fixture() {
       return reply({ run, conflicts: [], readiness: { flowAdvice: [`Startup context for ${run.id}`] } });
     }
     if (endpoint === '/api/agent/policies/effective') return reply({ document: { permissions: { deny: [] } } });
+    const guard = /^\/api\/agent\/runs\/([^/]+)\/write-guard$/.exec(endpoint);
+    if (guard) {
+      const id = guard[1]!;
+      guards.push({ id, claims: body.claims });
+      return reply({ ok: true, allowed: runs.get(id)?.status === 'active', runId: id, coverage: 'installed_file_tool_hook_only',
+        contentRules: ['content: "Comic Sans" in public/** -- font rule'], commandRules: ['command: "npm publish"'] });
+    }
     const match = /^\/api\/agent\/runs\/([^/]+)\/(heartbeat|finish)$/.exec(endpoint);
     if (match) {
       const run = runs.get(match[1]!);
@@ -71,10 +86,10 @@ async function fixture() {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     rmSync(root, { recursive: true, force: true });
   });
-  const hook = (event: string, hookEvent: string, session = 'parent', extra: Record<string, unknown> = {}, closeOutput = false) =>
+  const hook = (event: string, hookEvent: string, session = 'parent', extra: Record<string, unknown> = {}, closeOutput = false, from = root) =>
     new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
       const child = spawn(process.execPath, [runtime, 'adapter', 'hook', '--event', event, '--profile', 'native'], {
-        cwd: root, env: { ...process.env, STMA_URL: url, STMA_TOKEN: 'stma_' + 'f'.repeat(40) }, stdio: ['pipe', 'pipe', 'pipe'],
+        cwd: from, env: { ...process.env, STMA_URL: url, STMA_TOKEN: 'stma_' + 'f'.repeat(40) }, stdio: ['pipe', 'pipe', 'pipe'],
       });
       let stdout = ''; let stderr = '';
       child.stdout.on('data', (value) => { stdout += value; });
@@ -92,10 +107,65 @@ async function fixture() {
       at: new Date().toISOString(), assignedTo: { agent: 'Fixture agent', device: null, thisAgent: true }, resume: null });
     return sessionId;
   };
-  return { root, hookPath: installed.hookPath, runs, starts, requests, hook, state, key, offer, offline: (value: boolean) => { offline = value; } };
+  return { root, guards, hookPath: installed.hookPath, runs, starts, requests, hook, state, key, offer, offline: (value: boolean) => { offline = value; } };
 }
 
 const context = (result: { stdout: string }) => result.stdout ? JSON.parse(result.stdout).hookSpecificOutput?.additionalContext ?? '' : '';
+
+it('keeps the pinned run after Claude changes directory, including a guarded edit, news and finish', async () => {
+  const f = await fixture(true);
+  const dir = path.join(f.root, 'public');
+  mkdirSync(dir);
+  const absolute = path.join(dir, 'index.html');
+  writeFileSync(absolute, 'before');
+  await f.hook('start', 'UserPromptSubmit');
+  const id = f.state().adapterRuns[f.key()];
+  const nested = (event: string, hook: string, input: Record<string, unknown> = {}) => f.hook(event, hook, 'parent', input, false, dir);
+  const edit = (file_path: string, new_string = 'after') => nested('guard', 'PreToolUse', {
+    tool_name: 'Edit', tool_input: { file_path, new_string },
+  });
+  const allowed = await edit(absolute);
+  expect(allowed.code, allowed.stderr).toBe(0);
+  expect(allowed.stdout).toBe('');
+  expect((await edit('index.html', 'Comic Sans')).stdout).toContain('policy_content_denied');
+  expect(f.guards).toEqual([absolute, 'index.html'].map(() => ({ id, claims: [
+    { resourceType: 'path', resourceKey: 'public/index.html', access: 'write' },
+  ] })));
+  expect((await nested('guard', 'PreToolUse', { tool_name: 'Bash', tool_input: { command: 'npm publish' } })).stdout)
+    .toContain('STMA stopped this shell command');
+  f.offer('PD-26 Footer line');
+  expect(context(await nested('start', 'UserPromptSubmit'))).toContain('PD-26 Footer line');
+  await nested('heartbeat', 'PostToolUse', { tool_name: 'Read' });
+  expect(f.requests).toContain(`/api/agent/runs/${id}/heartbeat`);
+  await nested('finish', 'SessionEnd');
+  expect(f.runs.get(id)?.status).toBe('completed');
+  expect(f.starts.size).toBe(1);
+  expect(existsSync(path.join(dir, '.stma'))).toBe(false);
+});
+
+it('refuses a different Git checkout before reading profiles, sending heartbeats or closing the parent run', async () => {
+  const f = await fixture(true);
+  await f.hook('start', 'UserPromptSubmit');
+  const id = f.state().adapterRuns[f.key()];
+  const child = path.join(f.root, 'nested');
+  mkdirSync(child);
+  execFileSync('git', ['init', '-q'], { cwd: child });
+  const prior = f.requests.length;
+  for (const dir of [child, path.dirname(f.root)]) {
+    const denied = await f.hook('guard', 'PreToolUse', 'parent', { cwd: f.root, tool_name: 'Write',
+      tool_input: { file_path: path.join(f.root, 'sample.txt'), content: 'not sent' } }, false, dir);
+    expect(JSON.parse(denied.stdout).hookSpecificOutput.permissionDecision).toBe('deny');
+    expect(denied.stdout).toContain('checkout_mismatch');
+    expect(denied.stdout).not.toContain(f.root);
+    for (const [event, name] of [['start', 'UserPromptSubmit'], ['heartbeat', 'PostToolUse'], ['finish', 'SessionEnd']] as const) {
+      expect((await f.hook(event, name, 'parent', { cwd: f.root }, false, dir)).stderr).toContain('outside its connected Git checkout');
+    }
+  }
+  expect(f.requests).toHaveLength(prior);
+  expect(f.state().adapterRuns[f.key()]).toBe(id);
+  expect(f.runs.get(id)?.status).toBe('active');
+  expect(existsSync(path.join(child, '.stma'))).toBe(false);
+});
 
 it('defers Stop news until a model-context hook and then consumes only emitted assignments', async () => {
   const f = await fixture();

@@ -89,6 +89,70 @@ reuses the pending envelope and the server returns the same run. Changed argumen
 `--request-id` are refused while that outcome is unknown. Use `--discard-pending=true` only after you
 have verified that the earlier request should be abandoned and you deliberately intend a new run.
 
+## Local checks and handoffs
+
+Run these commands from the Git root with a network `origin`. Use full commit IDs.
+The first three commands below only read local data.
+
+```sh
+stma verify --base FULL_SHA --head FULL_SHA
+stma check-semantic --left FULL_SHA --right FULL_SHA
+stma trailer --work WORK_ID --revision 1 --run RUN_ID --checkpoint CHECKPOINT_ID
+stma trailer --check FULL_SHA
+```
+
+- `verify` summarizes committed changes. Inspect its path list, omissions and test signals
+  before passing it as a code artifact to `submit_work`. For native hooks, opt into
+  `STMA_VERIFY_ON_STOP=1` before starting the client. The comparison needs a clean
+  checkout on the original branch and time left in the hook. With the write guard
+  on, Stop puts the run in waiting and SessionEnd closes it. Without the guard,
+  Stop closes the run and has a shorter time limit. To read a saved comparison,
+  run `stma verify --run RUN_ID --profile PROFILE_ID`. If none was saved, use
+  `stma verify --base FULL_SHA --head FULL_SHA` with the two commit IDs.
+- `check-semantic` uses Git 2.38+ and the CLI's packaged Tree-sitter grammars for
+  JavaScript, TypeScript, TSX and Python. Exit 0 means no signal in the completed
+  comparison, 1 signals a potential conflict and 2 means coverage is incomplete.
+  It never updates the checkout. Review the result and run the tests on the merge.
+- `trailer` prints Git trailers. Include them when committing, then deliver that commit.
+  The check reads project history through MCP. It looks for the exact repository,
+  revision and run in up to ten matching deliveries. A supplied checkpoint must
+  reference the commit or its first parent. Missing history leaves the link unproved.
+
+### Compare tools and settings
+
+`stma env surface` collects local configuration digests and calls the configured STMA
+server for its tool listing. Use `--profile ID` to select a profile. Supply `--catalog path/to/tools.json` for a local export containing
+`server`, `version` and a complete `tools` array from another server. The CLI only reads
+the export. Never include credentials. Check the coverage before sharing digests.
+
+```sh
+stma env baseline --team TEAM --project PROJECT --surface --catalog tools.json
+stma env preflight --team TEAM --project PROJECT --surface --catalog tools.json
+```
+
+Use the same inputs on both machines. Incomplete observations cannot establish a
+baseline. Changed tool definitions produce `TOOL_DEF_DRIFT`. To include the built-in
+collection in native preflight, set `STMA_SURFACE=1` in the client environment.
+
+### Usage and context
+
+`STMA_LOCAL_USAGE=1` opts native Claude Code and Codex hooks into bounded local
+session-log reads. Only measurements leave the client. Missing costs remain unknown.
+Repeated edits or tests can trigger a warning. A warning never kills a running process.
+For a configured worker, `--max-minutes` tightens the wall-clock limit. A supported
+Claude Code worker also accepts `--max-usd` and passes the tighter requested limit to
+the client. Codex rejects dollar limits. Check actual charges with your provider.
+
+```sh
+stma refresh --run RUN_ID --summary "Finished the parser, next run the edge cases" --context-pct 78
+```
+
+With `--context-pct` the command skips the handoff below 70% usage. Omit the flag for an immediate
+request. Supply the same manifest options as for handoff, including any fixtures.
+Start from a clean checkout. On success, keep the returned session ID, open a fresh
+session as the same agent, accept the handoff, reclaim on a new run and resume with
+matching inputs. This command does not reopen an editor or clear its context.
+
 ## Branch guard
 
 An opt-in git pre-commit hook for parallel sessions that commit to the wrong branch. It holds this

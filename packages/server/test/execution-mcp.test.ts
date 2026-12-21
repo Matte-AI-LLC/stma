@@ -36,11 +36,16 @@ function form(endpoint: string, fields: Record<string, string>, headers = cookie
   });
 }
 
-async function rpc(token: string, method: string, params: unknown = {}) {
+async function rpc(token: string, method: string, params: unknown = {}, modern = false) {
   const res = await fetch(`${srv.url}/mcp`, {
     method: 'POST',
-    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: ++sequence, method, params }),
+    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+      ...(modern ? { 'mcp-method': method, 'mcp-protocol-version': '2026-07-28' } : {}) },
+    body: JSON.stringify({ jsonrpc: '2.0', id: ++sequence, method, params: modern ? {
+      ...params as object, _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+        'io.modelcontextprotocol/clientInfo': { name: 'worker', version: '1' },
+        'io.modelcontextprotocol/clientCapabilities': {} },
+    } : params }),
   });
   return { status: res.status, body: await res.json() as any };
 }
@@ -119,7 +124,7 @@ it('lists metadata through an ordinary connector without starting any job', asyn
   });
   expect(initialized.status).toBe(200);
   const catalog = await rpc(lead, 'tools/list');
-  expect(catalog.body.result.tools).toHaveLength(59);
+  expect(catalog.body.result.tools).toHaveLength(65);
   const result = await call(lead, 'list_execution_targets', { project_id: projectId });
   expect(result.failed, result.text).toBe(false);
   expect(result.data.targets).toContainEqual(expect.objectContaining({ target_id: targetId, readiness: 'disabled' }));
@@ -173,6 +178,10 @@ it('does not confuse a lease, runtime completion, and acceptance', async () => {
   expect(child).toBeTruthy();
   const childCatalog = await rpc(child, 'tools/list');
   expect(childCatalog.status).toBe(200);
+  const discovery = await rpc(child, 'server/discover', {}, true);
+  expect(discovery.body.result.capabilities).toEqual({ tools: {}, extensions: {} });
+  expect((await rpc(child, 'tools/list', {}, true)).body.result.tools).toEqual(childCatalog.body.result.tools);
+  expect((await rpc(child, 'events/list', {}, true)).status).toBe(404);
   expect(childCatalog.body.result.tools.map((tool: { name: string }) => tool.name).sort()).toEqual([...EXECUTION_CHILD_TOOLS].sort());
   const forbidden = await call(child, 'list_execution_targets', {});
   expect(forbidden.failed, forbidden.text).toBe(true);

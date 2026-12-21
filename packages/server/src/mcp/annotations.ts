@@ -47,6 +47,7 @@ const write = (openWorld = false, idempotent = false): ToolHints => ({
 export const TOOL_ANNOTATIONS: Readonly<Record<string, ToolHints>> = {
   // identity and projects
   whoami: read(),
+  verify_connection: write(false, true),
   list_teammates: read(),
   list_projects: read(),
   create_project: write(false, true),
@@ -99,8 +100,13 @@ export const TOOL_ANNOTATIONS: Readonly<Record<string, ToolHints>> = {
   // this connection's read marker
   share_project_note: write(false, true),
   list_project_notes: read(),
+  log_project_work: write(false, true),
+  list_project_work_log: read(),
   // where the work in a project stands: reads only, marks nothing read
   get_continuation: read(),
+  history_for: read(),
+  get_peer_review: read(),
+  submit_peer_review: write(),
   // native work: every write is replayed by its request id, and `assign` (an
   // update_work operation) notifies the owner of the agent it names
   list_work: read(),

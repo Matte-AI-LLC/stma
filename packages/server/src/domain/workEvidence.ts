@@ -1,3 +1,5 @@
+import { routeSubmittedReview } from './peerRouting';
+import { publishProjectEvent } from './projectEvents';
 import { randomUUID } from 'node:crypto';
 import {
   artifactVersionState,
@@ -6,6 +8,7 @@ import {
   workRecordEvidenceSchema,
   workSubmitSchema,
   type WorkArtifact,
+  type WorkScope,
   type WorkCriterionResult,
   type WorkEvidenceInput,
   type WorkEvidenceSelector,
@@ -28,14 +31,17 @@ import {
   workDeliveries,
   workEvents,
   workEvidence,
+  workPeerReviews,
   workItems,
   workLinks,
+  workRevisions,
 } from '../db/schema';
 import { parseAdoLocator } from '../lib/azureDevops';
 import { isHosted } from '../lib/entitlements';
 import { isCanonicalUuid } from '../lib/ids';
 import { canonicalRepositoryIdentity } from '../lib/projects';
 import { redactSecrets } from '../lib/redact';
+import { changeReports } from './changeReports';
 import { adapterListeningFor } from './companions';
 import { mutateWorkInTransaction, runWorkCommand } from './work';
 import { agentLinkedToWork, workAccess } from './workAccess';
@@ -922,11 +928,27 @@ function evaluate(inputs: EvidenceInputs, asOf: Date): Readiness {
 
 export type EvidenceManifest = ReturnType<typeof manifestOf>;
 
+// Independent reports are evidence for the human. They never satisfy a
+// criterion, count as CI or include another reviewer's prose in a packet.
+async function independentReviews(db: Db, inputs: EvidenceInputs) {
+  if (!inputs.delivery) return [];
+  const rows = await db.select().from(workPeerReviews).where(and(
+    eq(workPeerReviews.deliveryId, inputs.delivery.id), eq(workPeerReviews.workId, inputs.work.id),
+    eq(workPeerReviews.specRevision, inputs.delivery.specRevision),
+  )).orderBy(asc(workPeerReviews.id));
+  return rows.map(row => ({
+    review_id: row.id, commit_sha: row.commitSha, reviewer_client: row.reviewerClient,
+    outcome: row.outcome ?? 'pending', reported_at: row.reportedAt?.toISOString() ?? null,
+    blocking: row.findings?.filter(f => f.severity === 'blocking').length ?? 0,
+    findings_hash: row.reportedAt ? fingerprintJson(row.findings) : null,
+  }));
+}
 function manifestOf(
   inputs: EvidenceInputs,
   readiness: Readiness,
   dependencies: Awaited<ReturnType<typeof dependencySnapshot>>,
   asOf: Date,
+  reviews: Awaited<ReturnType<typeof independentReviews>>,
 ) {
   const { work, delivery } = inputs;
   const superseded = supersededIds(inputs.rows);
@@ -985,6 +1007,7 @@ function manifestOf(
 
   return {
     format: 'stma.work.evidence.v1' as const,
+    ...(reviews.length ? { independent_reviews: reviews } : {}),
     work_id: work.id,
     key: work.displayKey,
     spec_revision: work.specRevision,
@@ -1064,7 +1087,7 @@ export async function buildEvidenceManifest(
   const inputs = (await loadInputs(db, [row])).get(row.id)!;
   const asOf = options.asOf ?? new Date();
   const readiness = evaluate(inputs, asOf);
-  const manifest = manifestOf(inputs, readiness, await dependencySnapshot(db, row.id), asOf);
+  const manifest = manifestOf(inputs, readiness, await dependencySnapshot(db, row.id), asOf, await independentReviews(db, inputs));
   return { manifest, hash: fingerprintJson(manifest), readiness };
 }
 
@@ -1114,7 +1137,7 @@ function withoutUpstreams<T extends { dependencies?: unknown }>(manifest: T): Om
 async function acceptanceIsStale(db: Db, inputs: EvidenceInputs, acceptance: AcceptanceRow): Promise<boolean> {
   if (acceptance.evidenceEpoch !== inputs.work.evidenceEpoch) return true;
   const readiness = evaluate(inputs, acceptance.createdAt);
-  const manifest = manifestOf(inputs, readiness, await dependencySnapshot(db, inputs.work.id), acceptance.createdAt);
+  const manifest = manifestOf(inputs, readiness, await dependencySnapshot(db, inputs.work.id), acceptance.createdAt, await independentReviews(db, inputs));
   if (fingerprintJson(manifest) === acceptance.evidenceManifestHash) return false;
   const accepted = acceptance.evidenceManifest as EvidenceManifest | null;
   if (!accepted || !Array.isArray(accepted.criteria)) return true;
@@ -1350,6 +1373,13 @@ async function checkArtifacts(tx: Db, ctx: WorkOpContext, artifacts: readonly Wo
     }
     seen.set(identity, index);
     if (artifact.kind === 'code') {
+      const report = artifact.integrity;
+      if (report && (report.repository_identity !== artifact.repository_identity ||
+        report.head_sha !== artifact.commit_sha || redactSecrets(JSON.stringify(report)) !== JSON.stringify(report))) {
+        throw refuse('INVALID_INPUT', 'The local change report must match its code artifact repository and commit and contain no credentials.', {
+          fields: [`artifacts[${index}].integrity`],
+        });
+      }
       if (projectIdentity && artifact.repository_identity !== projectIdentity) {
         throw refuse('INVALID_INPUT', `artifacts[${index}].repository_identity is not this project's repository (${projectIdentity}).`, {
           fields: [`artifacts[${index}].repository_identity`],
@@ -1391,16 +1421,26 @@ async function checkArtifacts(tx: Db, ctx: WorkOpContext, artifacts: readonly Wo
  * `actionableRuns` edge), owned by the same person, through a link nobody has
  * superseded.
  */
-async function checkRun(tx: Db, principal: WorkPrincipal, work: WorkItemRow, runId: string): Promise<string> {
-  const id = runId.toLowerCase();
+async function checkRun(
+  tx: Db, principal: WorkPrincipal, work: WorkItemRow, runId?: string, generation?: number,
+): Promise<string | null> {
+  if (!runId && generation !== undefined) {
+    throw refuse('INVALID_INPUT', 'A generation requires run_id.', { fields: ['run_id'] });
+  }
+  if (!runId && principal.kind === 'human') return null;
+  const id = runId?.toLowerCase();
   const own =
     principal.kind === 'agent'
       ? principal.installationId
         ? or(eq(agentRuns.installationId, principal.installationId), adapterListeningFor(principal.installationId))
         : sql`false`
       : undefined;
-  const [row] = await tx
-    .select({ id: agentRuns.id })
+  // A concurrent handoff locks the same rows before finishing and releasing.
+  // Without a run id an old assignment must never bypass a transfer. An agent
+  // can still submit from another explicitly named, independently linked run.
+  const rows = await tx
+    .select({ id: agentRuns.id, generation: agentRuns.generation, transferred: agentRuns.handedOffAt,
+      successor: agentRuns.rotatedToRunId })
     .from(workLinks)
     .innerJoin(agentRuns, eq(agentRuns.id, workLinks.runId))
     .innerJoin(agentInstallations, eq(agentInstallations.id, agentRuns.installationId))
@@ -1408,14 +1448,24 @@ async function checkRun(tx: Db, principal: WorkPrincipal, work: WorkItemRow, run
       and(
         eq(workLinks.workId, work.id),
         eq(workLinks.kind, 'run'),
-        isNull(workLinks.supersededAt),
-        eq(agentRuns.id, id),
+        // A correction cannot reopen a transferred session by removing
+        // its link. Only a non-transferred run needs an active link here.
+        or(isNull(workLinks.supersededAt), isNotNull(agentRuns.handedOffAt)),
+        id ? eq(agentRuns.id, id) : undefined,
         eq(agentInstallations.userId, principal.userId),
         own,
       ),
     )
-    .limit(1);
-  if (!row) {
+    .orderBy(asc(agentRuns.id))
+    .for('share', { of: agentRuns });
+  if (rows.some((r) => r.transferred || (id && (r.successor || (generation !== undefined && generation !== r.generation))))) {
+    throw refuse('STALE_GENERATION', 'stale_generation: this run cannot submit after a transfer or with another generation.', {
+      fields: ['run_id', 'generation'],
+      next_action: 'Use the current linked run and its generation from start_run.',
+    });
+  }
+  if (!id) return null;
+  if (!rows.length) {
     throw refuse('INVALID_INPUT', 'run_id is not a run of this principal linked to this work.', {
       fields: ['run_id'],
       next_action: 'Leave run_id out, or name the run you linked to this work.',
@@ -1655,7 +1705,12 @@ export async function submitDelivery(
         );
       }
       const artifacts = await checkArtifacts(tx, ctx, input.artifacts);
-      const runId = input.run_id ? await checkRun(tx, actor, work, input.run_id) : null;
+      const [contract] = artifacts.some((item) => item.kind === 'code' && item.integrity)
+        ? await tx.select({ scope: workRevisions.scope }).from(workRevisions)
+            .where(and(eq(workRevisions.workId, work.id), eq(workRevisions.revision, work.specRevision)))
+            .limit(1)
+        : [];
+      const runId = await checkRun(tx, actor, work, input.run_id, input.generation);
       const deliveryId = randomUUID();
       const sequence = Number(last ?? 0) + 1;
       const artifactSetHash = fingerprintJson(
@@ -1689,10 +1744,12 @@ export async function submitDelivery(
         .update(workItems)
         .set({ currentDeliveryId: deliveryId, evidenceEpoch: epoch, state: 'in_review' })
         .where(eq(workItems.id, work.id));
+      const routed = await routeSubmittedReview(tx, work, deliveryId);
       const readiness = await readinessAfter(tx, work.id, ctx.now);
 
       const payload: Record<string, unknown> = {
         delivery_id: deliveryId,
+        ...(routed && { independent_review: routed }),
         sequence,
         artifacts: artifacts.length,
         commits: codeArtifacts(artifacts).map((artifact) => artifact.commit_sha),
@@ -1704,6 +1761,7 @@ export async function submitDelivery(
         payload.state = { from, to: 'in_review', ...(from === 'ready' ? { through: 'in_progress' } : {}) };
       }
       if (runId) payload.run_id = runId;
+      await publishProjectEvent(tx, work.projectId, 'review.requested', work.id, { userId: work.acceptorUserId });
       return {
         events: [{ workId: work.id, type: 'work_delivered', payload }],
         resultRef: deliveryId,
@@ -1711,6 +1769,8 @@ export async function submitDelivery(
           delivery_id: deliveryId,
           sequence,
           artifact_set_hash: artifactSetHash,
+          ...(routed && { independent_review: routed }),
+          ...changeReports(artifacts, contract?.scope as WorkScope | null),
           supersedes_delivery_id: work.currentDeliveryId,
           evidence_ids: evidenceIds,
           evidence_epoch: wireBigint(epoch),

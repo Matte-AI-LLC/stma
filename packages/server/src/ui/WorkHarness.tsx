@@ -281,6 +281,7 @@ const OUTLOOK: Record<string, { label: string; pill: string }> = {
   closed: { label: 'Closed', pill: 'pill-muted' },
   accepted_now: { label: 'A resume would pass', pill: 'pill-active' },
   accepted_by_start: { label: 'A resume would pass', pill: 'pill-active' },
+  inputs_pending: { label: 'Input check pending', pill: 'pill-muted' },
   resumed_before: { label: 'A resume would pass', pill: 'pill-active' },
   refused: { label: 'A resume would be refused', pill: 'pill-warn' },
   no_report: { label: 'No checkout report', pill: 'pill-muted' },

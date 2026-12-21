@@ -21,6 +21,7 @@ import { z } from 'zod/v3';
 import type { Db } from '../db';
 import { projects, teams } from '../db/schema';
 import { projectForTeam } from '../domain/access';
+import { changePeerReview, peerQueue, peerReport } from '../domain/peerReviews';
 import { createWork, updateWork } from '../domain/work';
 import { getWorkChanges, type WorkChangesPage } from '../domain/workChanges';
 import { getWorkContext, workScopeBlock, type WorkContextOptions } from '../domain/workContext';
@@ -251,6 +252,24 @@ export function registerWorkTools(
   const expectedVersionParam = decimalString.describe(
     'The version you read, as a decimal string. A different current version refuses the command with VERSION_CONFLICT.',
   );
+  server.registerTool('get_peer_review', {
+    title: 'Read independent review assignments',
+    description: 'Returns up to five pending packets assigned to this installation. Each pins a commit and contract. There are no prior findings, delivery notes or transcripts.',
+    inputSchema: { team: teamParam, project: projectParam, review_id: z.string().uuid().optional() },
+  }, async ({ team, project, review_id }) => {
+    const place = await projectInReach(team, project);
+    if ('error' in place) return refusal(place.error);
+    return answer(await peerQueue(db, principal, place.teamId, place.projectId, review_id));
+  });
+  server.registerTool('submit_peer_review', {
+    title: 'Record an independent review',
+    description: 'Returns the recorded findings for this installation’s assigned packet on its exact commit and revision. Criterion IDs come from get_peer_review. A report leaves acceptance to a person.',
+    inputSchema: peerReport.shape,
+  }, async (input) => {
+    const charged = await chargeForWork(input.work_id);
+    if (charged) return refusal(charged);
+    return answer(await changePeerReview(db, principal, input));
+  });
   const filterParams = {
     view: z.enum(WORK_VIEWS).optional().describe('all (default), mine, needs_decision, blocked, ready, in_progress or in_review.'),
     states: z.array(z.enum(WORK_STATES)).max(WORK_STATES.length).optional(),
@@ -392,7 +411,10 @@ export function registerWorkTools(
         work_id: workIdParam,
         expected_version: expectedVersionParam,
         spec_revision: z.number().int().positive().describe('The contract revision the delivery is for; it must be the current one.'),
-        artifacts: z.array(workArtifactSchema).min(1).max(WORK_LIMITS.artifacts),
+        generation: z.number().int().nonnegative().optional().describe('Generation of run_id from start_run. After handing work off use a fresh linked run.'),
+        artifacts: z.array(workArtifactSchema).min(1).max(WORK_LIMITS.artifacts).describe(
+          'For code you may include the artifact printed by stma verify --base FULL_SHA. Its change report is a review aid and never satisfies a criterion.',
+        ),
         evidence: z.array(workEvidenceInputSchema).max(WORK_LIMITS.criteria * 4).optional(),
         run_id: z.string().uuid().optional().describe('The run that produced it: one of this connection\'s runs linked to the work.'),
         note: z.string().max(WORK_LIMITS.reasonChars).optional(),
@@ -486,7 +508,9 @@ export const WORK_TOOL_PARAMS: Record<string, readonly string[]> = {
   get_work: ['work_id', 'key', 'team', 'project', 'view', 'sections', 'section_limit', 'cursors'],
   create_work: ['request_id', 'team', 'project', 'contract', 'criteria', 'coordination', 'owner', 'acceptor'],
   update_work: ['request_id', 'work_id', 'expected_version', 'operation', 'payload'],
-  submit_work: ['request_id', 'work_id', 'expected_version', 'spec_revision', 'artifacts', 'evidence', 'run_id', 'note'],
+  get_peer_review: ['team', 'project', 'review_id'],
+  submit_peer_review: Object.keys(peerReport.shape),
+  submit_work: ['request_id', 'work_id', 'expected_version', 'spec_revision', 'artifacts', 'evidence', 'run_id', 'generation', 'note'],
   record_work_evidence: [
     'request_id',
     'work_id',

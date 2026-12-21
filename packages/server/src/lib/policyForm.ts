@@ -54,6 +54,7 @@ export const runtimesToLines = (runtimes: Record<string, string>): string =>
 export function policyFromForm(
   form: Record<string, unknown>,
 ): { document: PolicyDocument } | { error: string } {
+  const handoffRequired = linesToList(form.handoffRequired);
   const parsed = policyDocumentSchema.safeParse({
     guidance: linesToList(form.guidance),
     permissions: {
@@ -65,6 +66,8 @@ export function policyFromForm(
     environment: {
       requiredEnvVarNames: linesToList(form.requiredEnvVarNames),
       runtimes: linesToRuntimes(form.runtimes),
+      ...(form.handoffMode ? { handoffMode: form.handoffMode } : {}),
+      ...(handoffRequired.length ? { handoffRequired } : {}),
     },
     autonomy: { requireApprovalFor: linesToList(form.requireApprovalFor) },
     changeBudget: {
@@ -115,6 +118,8 @@ export const isEmptyPolicy = (document: PolicyDocument): boolean =>
   document.protectedPaths.length === 0 &&
   document.environment.requiredEnvVarNames.length === 0 &&
   Object.keys(document.environment.runtimes).length === 0 &&
+  !document.environment.handoffMode &&
+  !document.environment.handoffRequired?.length &&
   document.autonomy.requireApprovalFor.length === 0 &&
   document.changeBudget.maxScopeItems === 0 &&
   document.changeBudget.maxPaths === 0;

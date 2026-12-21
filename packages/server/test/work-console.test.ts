@@ -14,6 +14,7 @@ import {
   users,
   workAcceptances,
   workBlockers,
+  workClaims,
   workCriteria,
   workDeliveries,
   workEvents,
@@ -323,7 +324,7 @@ describe('the list', () => {
     expect(html).toMatch(/Blocked<span class="tab-n">1<\/span>/);
     expect(html).toMatch(/Ready<span class="tab-n">2<\/span>/);
     expect(html).toMatch(/In review<span class="tab-n">2<\/span>/);
-    expect(html).toMatch(/All<span class="tab-n">5<\/span>/);
+    expect(html).toMatch(/All items<span class="tab-n">5<\/span>/);
     // The open ones, said as open: the ledger behind the tab lists every stage.
     expect(html).toMatch(/Dispatched<span class="tab-n">1 open<\/span>/);
     // The agent side is what a record says.
@@ -343,6 +344,13 @@ describe('the list', () => {
     expect(needs).not.toContain('Draft one');
     // The tab a person asked for is the one lit, as a link they can paste.
     expect(needs).toMatch(/class="tab active" href="[^"]*tab=needs_decision"/);
+    const board = await page(`${ALPHA}?tab=board`, leadCookie);
+    expect(board.match(/data-work-key=/g)).toHaveLength(5);
+    expect(board).toContain('sent to Codex A, not accepted');
+    expect(board).toContain('access: No staging credentials yet.');
+    expect(board).toContain('data-autorefresh');
+    expect(board).toContain('data-freeze');
+    expect((await get(`${ALPHA}?tab=board`, eveCookie)).status).toBe(404);
   });
 
   it('keeps the assignment and handoff ledger as the dispatched tab of the same address', async () => {
@@ -436,7 +444,7 @@ describe('the list', () => {
     }
     const gamma = '/app/teams/work-console/projects/gamma/work';
     const first = await page(gamma, leadCookie);
-    expect(first).toMatch(/All<span class="tab-n">22<\/span>/);
+    expect(first).toMatch(/All items<span class="tab-n">22<\/span>/);
     expect((first.match(/Gamma item \d\d/g) ?? []).length).toBe(20);
     const older = /href="([^"]*cursor=[^"]+)"[^>]*>Older work/.exec(first)?.[1];
     expect(older, 'a link to older work').toBeTruthy();
@@ -463,7 +471,7 @@ describe('the list', () => {
 
     const all = await page(archiveOnly, leadCookie);
     expect(all.includes('No work has been filed in this project yet.')).toBe(false);
-    expect(all.includes('No unarchived work is in this project.')).toBe(true);
+    expect(all.includes('No unarchived work items in this project.')).toBe(true);
     expect(all.includes('href="/app/teams/work-console/projects/archive-only/work?archived=1">Show archived</a>')).toBe(true);
 
     const mine = await page(`${archiveOnly}?tab=mine`, leadCookie);
@@ -683,6 +691,14 @@ describe('one work item', () => {
       leadCookie,
     );
     expect(cancelled.status).toBe(303);
+    const changes = `/app/teams/work-console/projects/alpha/activity?view=changes&key=${created.key}`;
+    const history = await page(changes, bobCookie);
+    expect(history).toContain('created the work item');
+    expect(history).toContain('moved it from draft to ready');
+    expect(history).toContain('Superseded by the new design.');
+    expect(history).toContain(url);
+    expect((await get(changes, eveCookie)).status).toBe(404);
+    expect(await page(changes.replace('/alpha/', '/beta/'), leadCookie)).not.toContain('Superseded by the new design.');
     expect((await latest(created.work_id)).state).toBe('cancelled');
 
     html = await page(url, leadCookie);
@@ -1981,4 +1997,128 @@ it('links existing records through the rendered form and preserves a corrected l
   expect(links).toHaveLength(2);
   expect(links.find((link) => link.id === earlier!.id)!.supersededByLinkId).toBeTruthy();
   expect(await page(url, leadCookie)).toContain(`link ${earlier!.id}`);
+});
+
+it('shows one card for a work with active claims, detects current overlaps, and follows authoritative state', async () => {
+  const made = await draft('Board live signal');
+  await step(lead, made.work_id, 'transition', { to: 'ready' });
+  const installationId = await connectAgent('Board tester', 'work-board');
+  const [own, other] = await srv.db.insert(agentRuns).values(['feature', 'other'].map((branch) => ({
+    installationId, teamId, projectId: alphaId, status: 'active', repo: 'alpha', branch,
+  }))).returning();
+  const [elsewhere] = await srv.db.insert(agentRuns).values({
+    installationId, teamId, projectId: betaId, status: 'active', repo: 'beta', branch: 'main',
+  }).returning();
+  await srv.db.insert(workLinks).values({
+    workId: made.work_id, teamId, projectId: alphaId, kind: 'run', runId: own!.id, specRevision: 1,
+    createdByKind: 'agent', createdById: installationId,
+  });
+  const path = { resourceType: 'path', resourceKey: 'src/claim.ts', leaseExpiresAt: new Date(Date.now() + 60_000) };
+  await srv.db.insert(workClaims).values([
+    { ...path, runId: own!.id },
+    { ...path, runId: own!.id, source: 'observed' },
+    { ...path, runId: other!.id },
+    { ...path, runId: elsewhere!.id },
+  ]);
+  const cardIn = async (state: string) => {
+    const board = await page(`${ALPHA}?tab=board`, leadCookie);
+    const marker = `data-work-key="${made.key}"`;
+    expect(board.split(marker)).toHaveLength(2);
+    const column = board.split(`data-work-state="${state}"`)[1]!.split('</section>')[0]!;
+    expect(column).toContain(marker);
+    return column.split(marker)[1]!.split('</article>')[0]!;
+  };
+  const ready = await cardIn('ready');
+  expect(ready).toContain('1 active claim');
+  expect(ready).toContain('Write conflict');
+  expect(ready).toContain('Board tester');
+  await srv.db.update(workClaims).set({ access: 'read' }).where(eq(workClaims.runId, other!.id));
+  const read = await cardIn('ready');
+  expect(read).toContain('Read overlap');
+  expect(read).not.toContain('Write conflict');
+  await srv.db.update(workClaims).set({ leaseExpiresAt: new Date(0) }).where(eq(workClaims.runId, other!.id));
+  expect(await cardIn('ready')).not.toMatch(/Write conflict|Read overlap/);
+  const row = await latest(made.work_id);
+  ok(await submitDelivery(srv.db, lead, {
+    request_id: randomUUID(), work_id: made.work_id, expected_version: row.version.toString(), spec_revision: 1,
+    artifacts: [{ kind: 'file', name: 'report.pdf', sha256: 'a'.repeat(64) }],
+  }));
+  expect(await cardIn('in_review')).toContain('Acceptor · bob');
+});
+
+it('creates a CI review template in the form and offers changes but no early acceptance', async () => {
+  const html = await page(`${ALPHA}/new`, leadCookie);
+  const fields = withFields(formFields(html, 'new'), {
+    title: 'Verify provider CI', goal: 'A label prints.', artifact_kind: 'code', acceptor: 'bob',
+    check_template: 'ci_review_v1', check_provider: 'github', check_subject: 'CI',
+  });
+  const created = await post(`${srv.url}${ALPHA}`, fields, leadCookie);
+  expect(created.status).toBe(303);
+  const location = created.headers.get('location')!;
+  const key = /work\/(WORK-\d+)\?/.exec(location)![1]!;
+  const [row] = await srv.db.select().from(workItems).where(and(eq(workItems.projectId, alphaId), eq(workItems.displayKey, key)));
+  const detail = await page(location, leadCookie);
+  expect(detail).toContain('Review template · revision 1');
+  expect(detail).toContain('Awaiting delivery');
+  expect(valueOf(formFields(detail, 'edit-contract'), 'check_template')).toBe('ci_review_v1');
+  await step(lead, row!.id, 'transition', { to: 'ready' });
+  ok(await submitDelivery(srv.db, lead, {
+    request_id: randomUUID(), work_id: row!.id, expected_version: (await latest(row!.id)).version.toString(),
+    spec_revision: 1, artifacts: [{ kind: 'code', repository_identity: 'github.com/acme/alpha', commit_sha: 'a'.repeat(40) }],
+  }));
+  const waiting = await page(`${ALPHA}/${key}`, bobCookie);
+  expect(waiting).toContain('Acceptance locked');
+  const decision = waiting.split('id="decision"')[1]!.split('</form>')[0]!;
+  expect(decision).toContain('value="request_changes"');
+  expect(decision).not.toContain('value="accept"');
+});
+
+it('keeps missing, partial and empty change reports distinct on the same delivery review', async () => {
+  const made = await draft('Review printed labels', {
+    contract: { title: 'Review printed labels', goal: 'Compare the label previews.', artifact_kind: 'code' },
+  });
+  await step(lead, made.work_id, 'transition', { to: 'ready' });
+  const repo = 'github.com/acme/alpha';
+  const first = 'a'.repeat(40);
+  const second = 'b'.repeat(40);
+  const third = 'c'.repeat(40);
+  ok(await submitDelivery(srv.db, lead, {
+    request_id: randomUUID(), work_id: made.work_id, expected_version: (await latest(made.work_id)).version.toString(),
+    spec_revision: 1, artifacts: [
+      { kind: 'code', repository_identity: repo, commit_sha: first },
+      {
+        kind: 'code', repository_identity: repo, commit_sha: second,
+        integrity: {
+          version: 1, repository_identity: repo, base_sha: first, head_sha: second, total_paths: 3,
+          files: [{ path: 'assets/[id] <preview>.png', scan: 'binary', skips_added: 0, assertions_removed: 0, suppressions_added: 0 }],
+        },
+      },
+      {
+        kind: 'code', repository_identity: repo, commit_sha: third,
+        integrity: { version: 1, repository_identity: repo, base_sha: third, head_sha: third, total_paths: 0, files: [] },
+      },
+    ],
+  }));
+  const url = `${ALPHA}/${made.key}`;
+  const review = (await page(url, bobCookie)).split('id="delivery-review"')[1]!.split('</section>')[0]!;
+  expect(review.match(/No local change report supplied/g)).toHaveLength(1);
+  expect(review.match(/data-change-report="\d+"/g)).toEqual(['data-change-report="1"', 'data-change-report="2"']);
+  const partial = review.split('data-change-report="1"')[1]!.split('data-change-report="2"')[0]!;
+  expect(partial).toContain('artifact 2 · submitted by the client');
+  expect(partial).toContain('Partial coverage');
+  expect(partial).toContain('0 of 3 changed paths');
+  expect(partial).toContain('2 paths omitted');
+  expect(partial).toContain('No contract paths to compare');
+  expect(partial).toContain('assets/[id] &lt;preview&gt;.png');
+  expect(partial).toContain('binary');
+  expect(partial).not.toContain('Added test skips');
+  expect(partial).not.toContain('No changes between');
+  const empty = review.split('data-change-report="2"')[1]!;
+  expect(empty).toContain('artifact 3 · submitted by the client');
+  expect(empty).toContain('No changes between the reported commits');
+  expect(empty).not.toContain('Partial coverage');
+  expect(review).toContain('id="decision"');
+  const member = await page(url, daveCookie);
+  expect(member).toContain('data-change-report="1"');
+  expect(member).not.toContain('id="decision"');
 });

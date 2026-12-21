@@ -7,7 +7,7 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 import { serve } from '@hono/node-server';
 import { EXECUTION_PERMISSION_PROFILE, EXECUTION_RUNTIME, type ExecutionClaimDto, type ExecutionResult } from '@bridge/shared';
 import { connectDb, type Db } from '../src/db';
-import { agentInstallations, agentRuns, debugSessions, executionAttemptGrants, executionAttempts, executionJobs, executionTargets, handoffs, memberships, projects, teams, tokens, users, webSessions, workerInstances, workItems, workLinks } from '../src/db/schema';
+import { projectBudgets, agentInstallations, agentRuns, debugSessions, executionAttemptGrants, executionAttempts, executionJobs, executionTargets, handoffs, memberships, projects, teams, tokens, users, webSessions, workerInstances, workItems, workLinks } from '../src/db/schema';
 import { loadEnv } from '../src/env';
 import { createApp } from '../src/app';
 import { generatePat } from '../src/auth/pat';
@@ -771,5 +771,46 @@ it('preserves pinned references on direct deletion while parent cascades remove 
     expect(await db.select().from(executionAttempts).where(eq(executionAttempts.id,attempt.id))).toEqual([]);
     expect(await db.select().from(executionJobs).where(eq(executionJobs.id,job.id))).toEqual([]);
     expect(await db.select().from(workerInstances).where(eq(workerInstances.id,workerId))).toEqual([]);
+  }
+});
+
+it('requires current browser approval of the specific managed assignment when the project opts in', async () => {
+  const f = await assignmentFixture();
+  const session = randomHex(32);
+  await db.insert(webSessions).values({ id: session, userId, expiresAt: new Date(Date.now() + 3600_000) });
+  const app = createApp({ db, env });
+  const url = `/app/sessions/${f.assignment.sessionId}/dispatch`;
+  const headers = { 'x-forwarded-for': '127.0.0.1', cookie: `sid=${session}` };
+  const approval = async () => {
+    const review = await app.request(url, { headers });
+    const body = await review.text();
+    expect(body).toContain('Project budget review');
+    expect(body).toContain('Run tokens 1000');
+    const token = /name="budget_approval" value="([^"]+)"/.exec(body)?.[1];
+    expect(token).toBeTruthy();
+    return token!;
+  };
+  const input = dispatchInput(f);
+  const submit = (budget_approval: string) => app.request(url, {
+    method: 'POST', headers,
+    body: new URLSearchParams({ ...input, grant_version: String(f.target.grant_version), budget_approval }),
+  });
+  await db.insert(projectBudgets).values({ projectId, runTokens: 1000, approveDispatch: true });
+  try {
+    const first = await approval();
+    const agent = agentPrincipal(userId, f.grant);
+    expect(await dispatchExecution(db, agent, input, f.target.grant_version, first)).toMatchObject({ error: { code: 'FORBIDDEN' } });
+    expect((await submit('')).status).toBe(403);
+    await db.update(projectBudgets).set({ revision: randomUUID(), runCents: 20 }).where(eq(projectBudgets.projectId, projectId));
+    expect((await submit(first)).status).toBe(403);
+    const valid = await approval();
+    expect((await submit(valid)).status).toBe(303);
+    expect((await submit(valid)).status).toBe(303);
+    const jobs = await db.select().from(executionJobs).where(eq(executionJobs.targetId, f.target.id));
+    expect(jobs).toHaveLength(1);
+    const detail = ok(await getExecution(db, f.human, jobs[0]!.id));
+    expect(detail.events.filter(e => e.reason === 'budget_approved')).toHaveLength(1);
+  } finally {
+    await db.delete(projectBudgets).where(eq(projectBudgets.projectId, projectId));
   }
 });

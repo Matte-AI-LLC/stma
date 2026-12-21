@@ -189,7 +189,7 @@ export function conflictReport(
     const holders = others(blocked);
     report.blocked = [
       blocked[0]?.severity === 'critical'
-        ? 'STOP and tell your human before writing. Another live run holds the same migration or contract; claims are advisory, so nothing prevents you both from writing it. Coordinate through open_session or announce.'
+        ? `STOP and tell your human before writing. Another live run holds the same ${blocked[0].existing.resourceType === 'symbol' ? 'symbol' : 'migration or contract'}. Claims are advisory. Coordinate through open_session or announce.`
         : 'Another live run overlaps your scope. Narrow what you touch, or coordinate through open_session before writing.',
       `The ground to leave alone is ${ground(blocked)}, held by ${holders}, which declared it first.`,
       needsAPerson
@@ -400,6 +400,48 @@ function compileGlobVariants(pattern: string): GlobToken[][] | null {
   return [...new Set(variants)].map(compileGlob);
 }
 
+/**
+ * Delivery review compares one literal Git path with the contract patterns.
+ * A filename such as [id].ts is never a second glob. Keep Git's case and
+ * distinguish an inconclusive comparison from a match or a scope warning.
+ */
+export function compileDeliveryScope(paths: readonly string[]) {
+  // Bound the total work for this delivery. An inconclusive match cannot
+  // establish that a path is covered or outside scope.
+  let budget = 2_000_000;
+  const descendants = compileGlob('/**');
+  const patterns = paths.map((raw) => {
+    const path = raw.trim().replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/{2,}/g, '/').replace(/\/+$/, '');
+    if (path === '.' || raw === './') return () => true;
+    if (!path || /(^|\/)\.\.(\/|$)/.test(path) || path.startsWith('/')) return () => null;
+    if (!/[*?\[]/.test(path)) return (file: string) => file === path || file.startsWith(path + '/');
+    const variants = compileGlobVariants(path);
+    return (_file: string, literal: GlobToken[]) => {
+      if (!variants) return null;
+      for (const variant of variants) {
+        budget -= (variant.length + 3) * (literal.length + 1) * 2;
+        if (budget < 0) return null;
+        if (globLanguagesOverlap(variant, literal) ||
+            globLanguagesOverlap([...variant, ...descendants], literal)) return true;
+      }
+      return false;
+    };
+  });
+  return (file: string) => {
+    const literal: GlobToken[] = Array.from(file, (char) => {
+      const point = char.codePointAt(0)!;
+      return { repeat: false, ranges: [[point, point]] };
+    });
+    let unknown = false;
+    for (const match of patterns) {
+      const result = match(file, literal);
+      if (result === true) return true;
+      if (result === null) unknown = true;
+    }
+    return unknown ? null : false;
+  };
+}
+
 /** Whether the two finite glob automata accept at least one common path. */
 function globLanguagesOverlap(a: GlobToken[], b: GlobToken[]): boolean {
   const width = b.length + 1;
@@ -460,6 +502,7 @@ export function pathClaimsOverlap(a: string, b: string): boolean {
 
 function claimsOverlap(a: WorkClaim, b: WorkClaim): boolean {
   if (a.resourceType !== b.resourceType) return false;
+  if (a.resourceType === 'symbol') return a.resourceKey === b.resourceKey;
   if (a.resourceType === 'path') return pathClaimsOverlap(a.resourceKey, b.resourceKey);
   return normalizeKey(a.resourceKey) === normalizeKey(b.resourceKey);
 }
@@ -575,10 +618,15 @@ export function detectClaimConflicts(
       // read against a write was reported as two runs writing the same path, and
       // the sentence for a read was never reachable.
       const overlap: ClaimAccessMode = a.access === 'write' && b.access === 'write' ? 'write' : 'read';
-      const severity = severityFor(a.resourceType, a.resourceKey, b.resourceKey);
+      const symbol = a.resourceType === 'symbol';
+      const severity = symbol && [a, b].some((claim) => claim.operation && claim.operation !== 'extend')
+        ? 'critical' : severityFor(a.resourceType, a.resourceKey, b.resourceKey);
+      const operation = (c: WorkClaim) => c.operation ?? c.access;
       out.push({
         severity: overlap === 'write' ? severity : SOFTER[severity],
-        reason: reasonFor(a.resourceType, overlap),
+        reason: symbol
+          ? `Shared symbol ${a.resourceKey}. Your intent is ${operation(a)}, theirs is ${operation(b)}.`
+          : reasonFor(a.resourceType, overlap),
         current: a,
         existing: b,
       });

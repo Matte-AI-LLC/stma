@@ -1,26 +1,29 @@
+import { ingestTelemetry, telemetryBatch } from '../domain/telemetry';
 import { uuidParams } from '../lib/uuidParams';
 import { membershipUser } from '../lib/securityHooks';
 import {
+  ACTIVE_AGENT_RUN_STATUSES,
   finishAgentRunSchema,
   heartbeatAgentRunSchema,
   policyDocumentSchema,
   registerAgentSchema,
   snapshotSchema,
   startAgentRunSchema,
-  workClaimSchema,
+  workClaimFields,
   WORK_ERROR_STATUS,
 } from '@bridge/shared';
-import { and, eq, gt, inArray, isNull } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
 import { unreadProjectNotes } from '../domain/projectNotes';
 import { BRANCH_GUARD_EVENTS, recordBranchGuard } from '../domain/branchGuard';
 import { z } from 'zod/v3';
 import { mcpAuth } from '../auth/pat';
-import { agentInstallations, agentRuns, memberships, messages, projects, teams, tokens, workItems } from '../db/schema';
+import { agentInstallations, agentRuns, memberships, messages, projectEvents, projects, teams, tokens, workItems } from '../db/schema';
 import { currentExecutionBinding } from '../lib/executionSecurity';
 import { isCanonicalUuid } from '../lib/ids';
 import {
   activeRunsForMember,
+  checkWaitingRuns,
   claimsForRuns,
   finishAgentRun,
   heartbeatAgentRun,
@@ -145,6 +148,24 @@ async function forRotated<T>(
 
 /** First half of a hash, enough to recognise it in a feed line. */
 const shortHash = (hash: string | null | undefined): string => hash?.slice(0, 12) ?? 'none';
+
+controlRoutes.post('/api/agent/runs/:id/v1/logs', uuidParams('id'), async (c) => {
+  if (!c.get('env').telemetryLogs) return c.notFound();
+  const grant = c.get('mcpGrant');
+  const runId = c.req.param('id');
+  if (!grant.installationId || await guardRunGrantScope(c.get('db'), grant, runId))
+    return c.json({ code: 7, message: 'Run binding required' }, 403);
+  if (c.req.header('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json' ||
+      !['identity', undefined].includes(c.req.header('content-encoding')))
+    return c.json({ code: 3, message: 'Use uncompressed OTLP/HTTP JSON logs' }, 415);
+  const batch = telemetryBatch(await jsonBody(c), runId);
+  if (!batch) return c.json({ code: 3, message: 'Invalid batch or mismatched run' }, 400);
+  const result = await ingestTelemetry(c.get('db'), runId, c.get('mcpUser').id, grant.installationId, batch);
+  if (!result) return c.json({ code: 7, message: 'Active run binding required' }, 403);
+  return c.json(result.rejected ? { partialSuccess: {
+    rejectedLogRecords: String(result.rejected), errorMessage: 'Unsupported, expired or over the per-run limit',
+  } } : {});
+});
 
 async function jsonBody(c: Context<AppEnv>) {
   try {
@@ -326,6 +347,10 @@ controlRoutes.post('/api/agent/runs/:id/heartbeat', async (c) => {
       parsed.data.usage,
       parsed.data.claimSource,
       parsed.data.checkpoint,
+      false,
+      undefined,
+      parsed.data.generation,
+      parsed.data.observation,
     );
   const followed = await forRotated(c, c.req.param('id'), await beat(c.req.param('id')), beat);
   if ('refused' in followed) return followed.refused;
@@ -380,7 +405,7 @@ controlRoutes.post('/api/agent/runs/:id/heartbeat', async (c) => {
 
 controlRoutes.post('/api/agent/runs/:id/write-guard', async (c) => {
   const parsed = z.object({
-    claims: z.array(workClaimSchema.extend({ resourceType: z.literal('path'), access: z.literal('write') })).min(1).max(200),
+    claims: z.array(workClaimFields.omit({ operation: true }).extend({ resourceType: z.literal('path'), access: z.literal('write') })).min(1).max(200),
     repositoryIdentity: z.string().min(1).max(300), worktree: z.string().min(1).max(500),
   }).strict().safeParse(await jsonBody(c));
   if (!parsed.success) return c.json({ error: 'invalid_input' }, 400);
@@ -505,6 +530,7 @@ controlRoutes.post('/api/agent/runs/:id/finish', async (c) => {
       parsed.data.detail,
       parsed.data.checkpoint,
       'rest',
+      parsed.data.observation,
     );
   const followed = await forRotated(c, c.req.param('id'), await finish(c.req.param('id')), finish);
   if ('refused' in followed) return followed.refused;
@@ -906,8 +932,24 @@ controlRoutes.get('/api/agent/news', async (c) => {
       })
     : { items: [], total: 0 };
 
+  const listeners = [grant.installationId, listening?.installationId].filter((v): v is string => !!v);
+  const restricted = grant.scope === 'project' ? grant.projectId : null;
+  let claimReleases: { id: string; runId: string }[] = [];
+  if (listeners.length && teamIds.length && !grant.execution && grant.accessMode !== 'analyst' &&
+      (grant.scope !== 'project' || restricted)) {
+    await checkWaitingRuns(db, user.id, teamIds, listeners, restricted);
+    claimReleases = await db.select({ id: projectEvents.id, runId: agentRuns.id })
+      .from(projectEvents).innerJoin(agentRuns, and(eq(agentRuns.id, projectEvents.subject),
+        eq(agentRuns.installationId, projectEvents.installationId), eq(agentRuns.projectId, projectEvents.projectId)))
+      .where(and(eq(projectEvents.name, 'claim.released'), eq(projectEvents.userId, user.id),
+        gt(projectEvents.at, new Date(Date.now() - 86_400_000)), inArray(agentRuns.teamId, teamIds),
+        inArray(agentRuns.installationId, listeners), inArray(agentRuns.status, [...ACTIVE_AGENT_RUN_STATUSES]),
+        eq(agentRuns.waitingForGround, false), restricted ? eq(agentRuns.projectId, restricted) : undefined))
+      .orderBy(desc(projectEvents.at)).limit(5);
+  }
   return c.json({
     checkedAt: new Date().toISOString(),
+    ...(claimReleases.length ? { claimReleases } : {}),
     pendingHandoffs: waiting.map((h) => ({
       state: h.state,
       legacy: h.legacy,

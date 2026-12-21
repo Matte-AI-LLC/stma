@@ -1,5 +1,5 @@
-import { runCheckpointSchema, type RunCheckpointInput } from '@bridge/shared';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { runCheckpointSchema, type HandoffCheck, type RunCheckpointInput } from '@bridge/shared';
+import { and, desc, eq, inArray, isNotNull } from 'drizzle-orm';
 import type { Db } from '../db';
 import { agentInstallations, agentRuns, projects, runCheckpoints } from '../db/schema';
 import { fingerprintJson } from '../lib/canonical';
@@ -28,6 +28,10 @@ export async function writeRunCheckpoint(
   const parsed = runCheckpointSchema.safeParse(raw);
   if (!parsed.success) return { error: 'Invalid checkpoint.' };
   const input = normalizedInput(parsed.data);
+  if (input.reproducibility) {
+    const manifest = JSON.stringify(input.reproducibility);
+    if (redactSecrets(manifest) !== manifest) return { error: 'Remove credentials from the checkpoint manifest.' };
+  }
   const requestHash = fingerprintJson(input);
   const [previous] = await db
     .select()
@@ -62,6 +66,7 @@ export async function writeRunCheckpoint(
       repositoryIdentity: input.repositoryIdentity,
       commitSha: input.commitSha,
       worktreeClean: input.worktreeClean,
+      reproducibility: input.reproducibility,
       tests: input.tests,
       requestId: input.requestId,
       requestHash,
@@ -114,6 +119,18 @@ export async function latestRunCheckpoint(
   )[0];
 }
 
+/** A newer plain heartbeat must not silently drop a report for this same run and commit. */
+export async function hasReportedInputs(db: Db, checkpoint: Checkpoint) {
+  const [found] = await db.select({ id: runCheckpoints.id }).from(runCheckpoints).where(and(
+    eq(runCheckpoints.runId, checkpoint.runId),
+    eq(runCheckpoints.repositoryIdentity, checkpoint.repositoryIdentity),
+    eq(runCheckpoints.commitSha, checkpoint.commitSha),
+    inArray(runCheckpoints.kind, ['delivery', 'tested']),
+    isNotNull(runCheckpoints.reproducibility),
+  )).limit(1);
+  return Boolean(found);
+}
+
 export function checkpointManifest(checkpoint: Checkpoint | undefined) {
   return checkpoint
     ? {
@@ -122,11 +139,22 @@ export function checkpointManifest(checkpoint: Checkpoint | undefined) {
         repositoryIdentity: checkpoint.repositoryIdentity,
         commitSha: checkpoint.commitSha,
         sourceWorktreeClean: checkpoint.worktreeClean,
+        ...(checkpoint.reproducibility ? { reproducibility: checkpoint.reproducibility } : {}),
         tests: checkpoint.tests,
         reportedAt: checkpoint.createdAt.toISOString(),
         provenance: 'client_report' as const,
       }
     : null;
+}
+
+export function handoffInputRefusal(check: HandoffCheck, sending = false) {
+  const blocked = check.differences.filter((diff) => diff.blocking);
+  const details = blocked.slice(0, 8).map(({ input, reason }) => input + ' (' + reason + ')');
+  if (blocked.length > details.length) details.push('and ' + (blocked.length - details.length) + ' more');
+  const retry = sending
+    ? 'Record a new checkpoint with the required inputs in checkpoint.reproducibility and retry handoff_work.'
+    : 'Check the pinned inputs, correct the environment and retry update_handoff resume with your own reproducibility report.';
+  return `Handoff ${check.mode} check blocked. ${details.join(', ')}. ${retry} Collect locally with stma handoff-manifest. Never copy credentials or discard work.`;
 }
 
 export function verifyCheckpointResume(

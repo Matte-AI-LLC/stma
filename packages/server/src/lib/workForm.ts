@@ -243,6 +243,10 @@ function contractFields(form: Form, currentScope?: WorkScope) {
   // agent or the API may have written, are carried over rather than erased.
   const scope: WorkScope = { ...(currentScope ?? {}), ...(paths.length ? { paths } : {}) };
   if (!paths.length) delete scope.paths;
+  const kind = form.text('check_template');
+  const checkTemplate = kind === 'ci_review_v1'
+    ? { kind, provider: form.text('check_provider'), subject: form.text('check_subject') }
+    : kind ? { kind } : null;
   return {
     title: form.text('title'),
     goal: form.get('goal'),
@@ -250,7 +254,10 @@ function contractFields(form: Form, currentScope?: WorkScope) {
     scope,
     risk_tier: form.text('risk_tier') || 'medium',
     artifact_kind: form.text('artifact_kind') || null,
-    acceptance_policy: { require_independent_acceptor: form.checked('independent') },
+    acceptance_policy: {
+      require_independent_acceptor: form.checked('independent'),
+      ...(form.has('check_template') && { check_template: checkTemplate }),
+    },
   };
 }
 

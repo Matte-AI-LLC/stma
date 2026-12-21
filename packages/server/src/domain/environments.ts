@@ -36,6 +36,7 @@ export async function setEnvironmentBaseline(
   });
   if ('error' in projectResult) return { error: projectResult.error } as const;
   const snapshot = snapshotSchema.parse(input.snapshot);
+  if (snapshot.agentSurface?.coverage === 'partial') return { error: 'Record a complete agent surface before promoting it.' } as const;
   await db
     .update(environmentBaselines)
     .set({ active: false })
@@ -86,6 +87,7 @@ export async function environmentPreflight(
   if (input.runId) {
     const owned = await runForOwner(db, input.runId, userId);
     if (!owned) return { error: 'Unknown agent run.' } as const;
+    if (owned.run.handedOffAt) return { error: 'stale_generation' } as const;
     if (owned.run.teamId !== access.team.id || owned.run.projectId !== project.id) {
       return { error: 'Agent run does not belong to this team/project.' } as const;
     }
@@ -142,7 +144,8 @@ export async function environmentPreflight(
   const lockfileBreak = (differences?.sections ?? [])
     .filter((section) => section.section === 'lockfiles')
     .some((section) => section.entries.some((entry) => entry.kind !== 'only_b'));
-  const critical = violatesPolicy || lockfileBreak;
+  const toolDrift = differences?.sections.some((section) => section.section === 'TOOL_DEF_DRIFT');
+  const critical = violatesPolicy || lockfileBreak || toolDrift;
   const status: EnvironmentCheckStatus = !differences
     ? violatesPolicy
       ? 'critical'
@@ -157,6 +160,11 @@ export async function environmentPreflight(
     fingerprint,
     baselineFingerprint: baseline?.fingerprint ?? null,
     differences,
+    ...(snapshot.agentSurface ? { surface: {
+      fingerprint: fingerprintJson(snapshot.agentSurface),
+      coverage: snapshot.agentSurface.coverage,
+      drift: (differences?.sections ?? []).map((section) => section.section).filter((key) => /^[A-Z]/.test(key)),
+    } } : {}),
     policyViolations,
     // Ids the caller needs to record the check and attribute it in the activity
     // feed; the route strips them so the agent-facing payload stays as it was.
@@ -200,7 +208,7 @@ export function preflightSummary(result: PreflightResult): string {
   }
   const sections = (result.differences?.sections ?? []).filter(
     (section) => section.entries.length > 0,
-  );
+  ).sort((a, b) => Number(/^[A-Z]/.test(b.section)) - Number(/^[A-Z]/.test(a.section)));
   for (const section of sections.slice(0, SUMMARY_SECTIONS)) {
     parts.push(`${section.entries.length} ${SECTION_WORDS[section.section] ?? section.section}`);
   }
@@ -238,6 +246,7 @@ export async function recordEnvironmentCheck(
       baselineFingerprint: input.result.baselineFingerprint,
       summary: preflightSummary(input.result),
       details: {
+        ...(input.result.surface ? { surface: input.result.surface } : {}),
         totalDifferences: input.result.differences?.totalDifferences ?? 0,
         sections: (input.result.differences?.sections ?? []).map((section) => ({
           section: section.section,

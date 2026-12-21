@@ -177,6 +177,9 @@ export interface Env {
   /** Active agent runs without a heartbeat become stale after this many minutes. */
   agentStaleMinutes: number;
   /** Work-claim leases are renewed by run heartbeats. */
+  inboxSlack?: { signingSecret: string; teamId: string };
+  inboxTeams?: { appId: string; tenantId: string };
+  telemetryLogs?: boolean;
   agentClaimLeaseMinutes: number;
   /** Waiting/blocked runs keep their claims this long while a human responds. */
   agentWaitingLeaseMinutes: number;
@@ -426,6 +429,11 @@ export function loadEnv(overrides: Partial<Env> = {}): Env {
     loadRetentionDays: Number(e.LOAD_RETENTION_DAYS ?? 30),
     activityRetentionDays: Number(e.ACTIVITY_RETENTION_DAYS ?? 180),
     agentStaleMinutes: Number(e.AGENT_STALE_MINUTES ?? 3),
+    inboxSlack: e.STMA_INBOX_SLACK_SIGNING_SECRET && e.STMA_INBOX_SLACK_TEAM_ID
+      ? { signingSecret: e.STMA_INBOX_SLACK_SIGNING_SECRET, teamId: e.STMA_INBOX_SLACK_TEAM_ID } : undefined,
+    inboxTeams: e.STMA_INBOX_TEAMS_APP_ID && e.STMA_INBOX_TEAMS_TENANT_ID
+      ? { appId: e.STMA_INBOX_TEAMS_APP_ID, tenantId: e.STMA_INBOX_TEAMS_TENANT_ID } : undefined,
+    telemetryLogs: e.STMA_OTLP_LOGS === '1',
     agentClaimLeaseMinutes: Number(e.AGENT_CLAIM_LEASE_MINUTES ?? 5),
     agentWaitingLeaseMinutes: Number(e.AGENT_WAITING_LEASE_MINUTES ?? 30),
     adminUsernames: csv(e.ADMIN_USERNAMES),

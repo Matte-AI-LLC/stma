@@ -416,6 +416,7 @@ const RailMe = ({
           {user.plans && !(ws && user.plans === 'billing') ? (
             <MenuLink href="/app/account#plan" label="Plan & billing" />
           ) : null}
+          <MenuLink href="/app/inbox" label="Approval inbox" />
           <MenuLink href="/app/notifications" label="Notifications" on={active === 'notifications'} />
           <span class="sep"></span>
           <span class="scope-cap">Help</span>

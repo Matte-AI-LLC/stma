@@ -1,4 +1,4 @@
-import { executionClaimSchema, executionConfigureSchema, executionEventSchema, executionLeaseSchema, type ExecutionResult } from '@bridge/shared';
+import { executionMeteredClaimSchema, executionConfigureSchema, executionEventSchema, executionLeaseSchema, type ExecutionResult } from '@bridge/shared';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import { z } from 'zod/v3';
 import { mcpAuth } from '../auth/pat';
@@ -29,7 +29,7 @@ executionRoutes.get('/api/agent/worker/status', async c => {
   return reply(c, { targets: found.targets.filter(t => t.installation_id === grant.installationId) });
 });
 executionRoutes.post('/api/agent/worker/claim', async c => {
-  const parsed = executionClaimSchema.safeParse(await c.req.json().catch(() => null));
+  const parsed = executionMeteredClaimSchema.safeParse(await c.req.json().catch(() => null));
   if (!parsed.success) return c.json({ error: { code: 'INVALID_INPUT', message: 'Invalid worker identity.', retryable: false } }, 400);
   return reply(c, await claimExecution(c.get('db'), c.get('mcpUser').id, c.get('mcpGrant'), parsed.data));
 });

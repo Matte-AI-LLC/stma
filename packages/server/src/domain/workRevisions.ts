@@ -1,9 +1,11 @@
 import {
+  WORK_LIMITS,
   canonicalJson,
   defaultVerificationRule,
   fingerprintJson,
   type WorkAcceptancePolicy,
   type WorkArtifactKind,
+  type WorkCheckTemplate,
   type WorkContextRef,
   type WorkContract,
   type WorkContractPatch,
@@ -150,13 +152,66 @@ export function buildCriteria(
   });
 }
 
+/** The check and its selector are part of the hashed revision. The same selectors
+ * power readiness, late provider changes, the decision snapshot and acceptance. */
+export function templateCheck(template: WorkCheckTemplate): CriterionContent {
+  if (template.kind === 'ci_review_v1') {
+    return {
+      id: 'template-ci-v1',
+      text: `The ${template.provider} check “${template.subject}” passes on each delivered commit.`,
+      required: true,
+      evidenceKinds: ['provider_observation'],
+      verificationRule: {
+        mode: 'all',
+        selectors: [{ source: 'provider_observation', provider: template.provider, subject: template.subject }],
+      },
+    };
+  }
+  return {
+    id: 'template-artifact-v1',
+    text: 'An agent reports a passing check against an exact version of a delivered artifact.',
+    required: true,
+    evidenceKinds: ['artifact'],
+    verificationRule: { mode: 'all', selectors: [{ source: 'artifact' }] },
+  };
+}
+
+/** Never let an ordinary criteria replacement omit or weaken a template check.
+ * An unchanged checked row can be echoed by a client round-tripping the contract. */
+function withTemplate(
+  content: RevisionContent,
+  previous?: WorkCheckTemplate | null,
+): RevisionContent {
+  const template = content.acceptancePolicy.check_template;
+  const old = previous ? templateCheck(previous) : null;
+  if (old) {
+    const echoed = content.criteria.find((row) => row.id === old.id);
+    if (echoed && canonicalJson(echoed) !== canonicalJson(old)) {
+      throw refuse('INVALID_INPUT', 'Change the review template in the contract to revise its required check.', { fields: ['criteria'] });
+    }
+    content.criteria = content.criteria.filter((row) => row.id !== old.id);
+  }
+  if (!template) return content;
+  if (template.kind === 'ci_review_v1' && content.artifactKind !== 'code') {
+    throw refuse('INVALID_INPUT', 'The CI review template requires a code delivery.', { fields: ['contract.artifact_kind'] });
+  }
+  const check = templateCheck(template);
+  if (content.criteria.some((row) => row.id === check.id)) {
+    throw refuse('INVALID_INPUT', `The review template supplies ${check.id}. Choose a different criterion id.`, { fields: ['criteria'] });
+  }
+  if (content.criteria.length >= WORK_LIMITS.criteria) {
+    throw refuse('LIMIT_EXCEEDED', `A review template needs one of the ${WORK_LIMITS.criteria} criterion slots.`, { fields: ['criteria'] });
+  }
+  return { ...content, criteria: [check, ...content.criteria] };
+}
+
 /**
  * Revision 1, from a create command whose criteria were already built. The
  * title and goal arrive resolved: typed, or taken from a tracker record.
  */
 export function contentFromCreate(input: { contract: WorkContract }, criteria: CriterionContent[]): RevisionContent {
   const contract = input.contract;
-  return {
+  return withTemplate({
     title: contract.title,
     goal: contract.goal ?? '',
     nonGoals: contract.non_goals ?? '',
@@ -164,9 +219,12 @@ export function contentFromCreate(input: { contract: WorkContract }, criteria: C
     riskTier: contract.risk_tier ?? 'medium',
     artifactKind: contract.artifact_kind ?? null,
     contextRefs: contract.context_refs ?? [],
-    acceptancePolicy: { require_independent_acceptor: contract.acceptance_policy?.require_independent_acceptor ?? false },
+    acceptancePolicy: {
+      require_independent_acceptor: contract.acceptance_policy?.require_independent_acceptor ?? false,
+      ...(contract.acceptance_policy?.check_template && { check_template: contract.acceptance_policy.check_template }),
+    },
     criteria,
-  };
+  });
 }
 
 /** The next revision's content: the current one with only the named fields replaced. */
@@ -175,7 +233,9 @@ export function applyContractPatch(
   patch: WorkContractPatch | undefined,
   criteria: CriterionContent[] | undefined,
 ): RevisionContent {
-  return {
+  const previous = current.acceptancePolicy.check_template;
+  const template = patch?.acceptance_policy?.check_template === undefined ? previous : patch.acceptance_policy.check_template;
+  return withTemplate({
     title: patch?.title ?? current.title,
     goal: patch?.goal ?? current.goal,
     nonGoals: patch?.non_goals ?? current.nonGoals,
@@ -183,11 +243,12 @@ export function applyContractPatch(
     riskTier: patch?.risk_tier ?? current.riskTier,
     artifactKind: patch?.artifact_kind !== undefined ? patch.artifact_kind : current.artifactKind,
     contextRefs: patch?.context_refs ?? current.contextRefs,
-    acceptancePolicy: patch?.acceptance_policy
-      ? { require_independent_acceptor: patch.acceptance_policy.require_independent_acceptor ?? false }
-      : current.acceptancePolicy,
+    acceptancePolicy: {
+      require_independent_acceptor: patch?.acceptance_policy?.require_independent_acceptor ?? current.acceptancePolicy.require_independent_acceptor,
+      ...(template && { check_template: template }),
+    },
     criteria: criteria ?? current.criteria,
-  };
+  }, previous);
 }
 
 /** The wire names of the contract fields that differ between two revisions. */

@@ -2,7 +2,11 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { generatePat } from '../src/auth/pat';
+import { agentInstallations, agentRuns, projects, projectWorkLog, teams, tokens, users } from '../src/db/schema';
+import { LOCAL_ADAPTER_CAPABILITY } from '../src/domain/companions';
 import { loadEnv } from '../src/env';
 import { startServer, type StartedServer } from '../src/server';
 
@@ -585,4 +589,84 @@ it('offers a teammate handoff to the whole team until one is claimed', async () 
     const inbox = await call('inbox', { team: 'fleet' }, who);
     expect(inbox.data.pendingHandoffs.map((h: any) => h.title)).toContain('Handoff: SOLO-2');
   }
+});
+
+async function outcomeFixture(slug: string) {
+  const db = srv.db;
+  const [user] = await db.select().from(users).where(eq(users.username, 'alice'));
+  const [team] = await db.select().from(teams).where(eq(teams.slug, 'fleet'));
+  const userId = user!.id;
+  const teamId = team!.id;
+  const [project] = await db.insert(projects).values({
+    teamId, createdBy: userId, slug, name: slug, repositoryIdentity: 'github.com/acme/' + slug,
+  }).returning();
+  const projectId = project!.id;
+  const credential = async (accessMode: 'standard' | 'analyst' = 'standard') => {
+    const pat = generatePat();
+    const [token] = await db.insert(tokens).values({
+      userId, name: slug, scope: 'project', teamId, projectId, accessMode,
+      tokenHash: pat.hash, prefix: pat.prefix, activatedAt: new Date(),
+    }).returning();
+    const [installation] = await db.insert(agentInstallations).values({
+      userId, tokenId: token!.id, deviceFingerprint: randomUUID(), name: 'codex-bob', clientType: 'codex',
+    }).returning();
+    return { token: pat.token, id: installation!.id };
+  };
+  const owner = await credential();
+  const run = async (installationId = owner.id, target: string | null = projectId) =>
+    (await db.insert(agentRuns).values({ installationId, teamId, projectId: target, status: 'active' }).returning())[0]!.id;
+  const entries = () => db.select().from(projectWorkLog).where(eq(projectWorkLog.projectId, projectId));
+  const outcome = {
+    request_id: randomUUID(), status: 'in_progress', category: 'Design', summary: 'Drafted the navigation flow.',
+    decisions: ['Keep one navigation bar.'], outputs: ['Three mockups.'],
+  };
+  return { owner, userId, outcome, run, credential, entries };
+}
+
+it('finish_run saves a ticketless outcome for the authenticated agent once and only after a successful close', async () => {
+  const { owner, run, outcome, entries, credential } = await outcomeFixture('outcome-report');
+  const run_id = await run();
+  const finish = (input: Record<string, unknown>, token = owner.token) => call('finish_run', input, token);
+  expect((await finish({ outcome })).isError).toBe(true);
+  for (const change of [{ agent: 'bob' }, { run_id }, { project: 'other' }, { status: undefined }, { request_id: undefined }]) {
+    expect((await finish({ run_id, outcome: { ...outcome, ...change } })).isError).toBe(true);
+  }
+  for (const token of [alice, bob, (await credential()).token, (await credential('analyst')).token]) {
+    expect((await finish({ run_id, outcome }, token)).isError).toBe(true);
+  }
+  expect((await finish({ run_id: await run(owner.id, null), outcome })).isError).toBe(true);
+  const mismatch = await finish({ run_id, outcome, checkpoint: testedCheckpoint() });
+  expect(mismatch.text).toMatch(/does not match/);
+  expect(await entries()).toHaveLength(0);
+  const finished = await finish({ run_id, outcome });
+  expect(finished.isError, finished.text).toBe(false);
+  expect(finished.data).toMatchObject({ status: 'completed', replayed: false, outcome: {
+    saved: true, replayed: false, entry: { agent: 'codex-alice', installationId: owner.id, runId: run_id,
+      status: 'in_progress', decisions: outcome.decisions, outputs: outcome.outputs },
+  } });
+  expect((await finish({ run_id, outcome })).data.outcome).toMatchObject({ saved: true, replayed: true });
+  for (const change of [{ request_id: randomUUID() }, { outputs: ['Different output'] }]) {
+    expect((await finish({ run_id, outcome: { ...outcome, ...change } })).data.outcome.saved).toBe(false);
+  }
+  expect(await entries()).toHaveLength(1);
+});
+
+it('finish_run keeps a paired run closed on a stale outcome and guides a revision-safe log_project_work retry', async () => {
+  const { owner, userId, run, outcome, entries } = await outcomeFixture('outcome-retry');
+  const [adapter] = await srv.db.insert(agentInstallations).values({
+    userId, name: 'adapter', capabilities: [LOCAL_ADAPTER_CAPABILITY], companionOf: owner.id, deviceFingerprint: randomUUID(),
+  }).returning();
+  const earlier = await call('log_project_work', outcome, owner.token);
+  const run_id = await run(adapter!.id);
+  const update = { ...outcome, status: 'completed', request_id: randomUUID(), log_id: earlier.data.entry.logId, expected_revision: 2 };
+  const result = await call('finish_run', { run_id, outcome: update }, owner.token);
+  expect(result.isError, result.text).toBe(false);
+  expect(result.data).toMatchObject({ status: 'completed', replayed: false, outcome: { saved: false } });
+  expect(result.data.outcome.error).toMatch(/revision changed/i);
+  expect(result.data.outcome.recovery).toContain('log_project_work');
+  expect(await entries()).toHaveLength(1);
+  const corrected = await call('log_project_work', { ...update, request_id: randomUUID(), expected_revision: 1, run_id }, owner.token);
+  expect(corrected.data.entry).toMatchObject({ runId: run_id, installationId: owner.id, revision: 2, status: 'completed' });
+  expect((await call('finish_run', { run_id }, owner.token)).data.replayed).toBe(true);
+  expect(await entries()).toHaveLength(2);
 });

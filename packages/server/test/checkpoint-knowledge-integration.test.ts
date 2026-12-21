@@ -642,6 +642,7 @@ it('carries checkpoint and Knowledge context through handoff, then requires exac
     repositoryIdentity: REPOSITORY,
     commitSha: SHA.handoffTested,
     basis: 'observed_checkout',
+    reproducibility: { mode: 'strict', status: 'unchecked', differences: [] },
   });
   expect(resumed.data.knowledgeUpdate).toMatchObject({
     changed: true,

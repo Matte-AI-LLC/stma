@@ -693,16 +693,17 @@ export async function createWork(
         title: external?.title ?? input.contract.title ?? '',
         goal: external?.goal ?? input.contract.goal ?? '',
       };
+      const content = contentFromCreate({ contract }, criteria);
       await writeRevision(tx, {
         workId,
         revision: 1,
-        content: contentFromCreate({ contract }, criteria),
+        content,
         actor: principal,
         source: external?.source,
         now: ctx.now,
       });
       const events: WorkEventDraft[] = [
-        { workId, type: 'work_created', payload: { key: displayKey, revision: 1, criteria: criteria.length } },
+        { workId, type: 'work_created', payload: { key: displayKey, revision: 1, criteria: content.criteria.length } },
       ];
       if (external) events.push(await external.attach(tx, workId));
       return { events, created: [workId], resultRef: workId };
@@ -895,6 +896,10 @@ async function patchWork(tx: Db, ctx: WorkOpContext, p: WorkCommandOf<'patch'>['
     const criteria =
       p.criteria !== undefined ? buildCriteria(p.criteria, await usedCriterionIds(tx, work.id), 'payload.') : undefined;
     next = applyContractPatch(current, p.contract, criteria);
+    if (principal.kind === 'agent' && current.acceptancePolicy.check_template &&
+        canonicalJson(next.acceptancePolicy) !== canonicalJson(current.acceptancePolicy)) {
+      throw refuse('FORBIDDEN', 'Only a person with contract authority can change a pinned review template or its acceptance policy.');
+    }
     if (revisionContentHash(next) !== revisionContentHash(current)) {
       revised = true;
       changedContract = changedContractFields(current, next);

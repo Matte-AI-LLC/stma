@@ -1,5 +1,19 @@
+import { connectionJs } from './connectionFlow';
 /** Small vanilla-JS layer served as /app.js: copy buttons, tabs, confirm dialog, toasts. */
 export const clientJs = `(function () {
+${connectionJs}
+  // Only project log links carry a time zone. No need for a per-user setting.
+  var logLinks = document.querySelectorAll('a[data-log-zone]');
+  if (logLinks.length && window.Intl) {
+    var localZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (localZone) logLinks.forEach(function (link) {
+      var target = new URL(link.href);
+      if (!target.searchParams.has('time_zone')) {
+        target.searchParams.set('time_zone', localZone);
+        link.href = target.href;
+      }
+    });
+  }
   var railToggle = document.querySelector('.rail-nav-toggle');
   if (railToggle && window.matchMedia) {
     var rail = railToggle.closest('.rail');
@@ -16,6 +30,11 @@ export const clientJs = `(function () {
   if (launchStatus) {
     var launchChecks = 0;
     var checkLaunch = async function () {
+      // A background two-agent test must never reload an open setup form.
+      if (connectionPage && !launchStatus.getClientRects().length) {
+        window.addEventListener('hashchange', checkLaunch, { once: true });
+        return;
+      }
       if (document.hidden || ++launchChecks > 24) {
         launchStatus.textContent = 'Automatic checks paused. Refresh status when your agents are ready.';
         return;
@@ -24,6 +43,10 @@ export const clientJs = `(function () {
         var response = await fetch(launchStatus.getAttribute('data-launch-status'), { credentials: 'same-origin', cache: 'no-store', signal: AbortSignal.timeout(4000) });
         if (!response.ok) { launchStatus.textContent = 'Access or connection changed. Refresh or sign in again.'; return; }
         var status = await response.json();
+        if (connectionPage && !launchStatus.getClientRects().length) {
+          window.addEventListener('hashchange', checkLaunch, { once: true });
+          return;
+        }
         if (status.exchanged || (launchStatus.hasAttribute('data-launch-first') && String(status.first) !== launchStatus.getAttribute('data-launch-first'))) {
           // The test is a section of a longer page: keep the reader on it. Assigning
           // an address that differs only by its fragment would scroll, not reload.

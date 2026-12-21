@@ -2,11 +2,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { noteKey, renderNews, unseenNotes, type News } from '../../cli/src/news';
 import { generatePat } from '../src/auth/pat';
-import { projectNotes, projects, teams, tokens, users } from '../src/db/schema';
+import { agentInstallations, projectNotes, projectWorkLog, projects, teams, tokens, users } from '../src/db/schema';
+import { dayBounds } from '../src/domain/projectWorkLog';
 import { checkNoteLink, NOTE_LIMITS } from '../src/domain/projectNotes';
 import { loadEnv } from '../src/env';
 import { startServer, type StartedServer } from '../src/server';
@@ -296,5 +297,175 @@ describe('the prompt hook and project notes', () => {
   it('says nothing about notes to a server that sends none', () => {
     expect(renderNews([], 0, undefined, { notes: unseenNotes({ ...base, projectNotes: undefined }, {}) })).toBeUndefined();
     expect(unseenNotes({ ...base, projectNotes: [{ ...note, id: 'not-a-uuid' }] }, {})).toEqual([]);
+  });
+});
+
+describe('project work log', () => {
+  async function connection(username: string, display: string, slug = projectSlug) {
+    const [user] = await srv.db.select().from(users).where(eq(users.username, username));
+    const [project] = await srv.db.select().from(projects).where(eq(projects.slug, slug));
+    const pat = generatePat();
+    const [token] = await srv.db.insert(tokens).values({
+      userId: user!.id, name: display, scope: 'project', teamId: project!.teamId, projectId: project!.id,
+      tokenHash: pat.hash, prefix: pat.prefix, activatedAt: new Date(),
+    }).returning();
+    const [agent] = await srv.db.insert(agentInstallations).values({
+      userId: user!.id, tokenId: token!.id, name: display, clientType: 'codex', deviceFingerprint: randomUUID(),
+    }).returning();
+    return { credential: pat.token, id: agent!.id };
+  }
+
+  it('attributes a report to the authenticated installation and account, even with a misleading agent name', async () => {
+    const writer = await connection('noter', 'codex-note-mate');
+    const other = await connection('noter', 'second-device');
+    const mate = await connection('note-mate', 'codex-noter');
+    const outside = await connection('noter', 'other-project', otherSlug);
+    const input = { category: 'Tasarım', summary: 'UI SSOT Canva’da hazırlanıyor', status: 'in_progress', request_id: randomUUID() };
+    const write = (params: Record<string, unknown>, token = writer.credential) => call('log_project_work', params, token);
+    for (const field of ['username', 'agent', 'owner', 'via', 'installation_id', 'user_id']) {
+      expect((await write({ ...input, [field]: mate.id })).isError).toBe(true);
+    }
+    expect((await write({ ...input, team: teamSlug, project: projectSlug }, laptop)).isError).toBe(true);
+    expect((await write({ ...input, link: 'javascript:alert(1)' })).isError).toBe(true);
+    expect((await write({ ...input, link: 'https://user:secret@example.org' })).isError).toBe(true);
+    expect((await write({ ...input, project: otherSlug })).isError).toBe(true);
+    const first = await write(input);
+    expect(first.isError, first.text).toBe(false);
+    const { logId } = first.data.entry;
+    expect(first.data.entry).toMatchObject({ username: 'noter', agent: 'codex-noter', installationId: writer.id, revision: 1 });
+    expect((await write(input)).data.replayed).toBe(true);
+    expect((await write({ ...input, status: 'completed' })).isError).toBe(true);
+    const edit = { ...input, log_id: logId, expected_revision: 1, summary: 'UI SSOT Canva’ya işlendi', status: 'completed',
+      request_id: randomUUID(), link: 'https://www.canva.com/design/example' };
+    for (const wrong of [mate, other, outside]) expect((await write(edit, wrong.credential)).isError).toBe(true);
+    const replies = await Promise.all([write(edit), write({ ...edit, request_id: randomUUID() })]);
+    expect(replies.filter((r) => r.isError)).toHaveLength(1);
+    expect(replies.find((r) => r.isError)?.text).toMatch(/revision changed/i);
+    expect((await write(input)).data.entry.revision).toBe(1);
+    const read = (params = {}, token = mate.credential) => call('list_project_work_log', params, token);
+    expect((await read({ status: 'in_progress' })).data.items).toEqual([]);
+    expect((await read({ log_id: logId }, outside.credential)).data.items).toEqual([]);
+    expect((await read({ project: otherSlug })).isError).toBe(true);
+    expect((await read({ log_id: logId })).data.items.map((r: any) => r.revision)).toEqual([2, 1]);
+    const current = (await read({ category: input.category, username: 'noter', agent: 'codex-noter' })).data.items;
+    expect(current).toHaveLength(1);
+    expect(current[0]).toMatchObject({ status: 'completed', revision: 2, summary: edit.summary });
+    const team = `/app/teams/${teamSlug}`;
+    const root = `${team}/projects/${projectSlug}`;
+    for (const path of [root, `${root}/work`, `${team}/work`, `${root}/work-log`, `${root}/work-log?log_id=${logId}`]) {
+      const response = await fetch(srv.url + path, { headers: memberCookie });
+      expect(response.status).toBe(200);
+      const html = await response.text();
+      expect(html).toContain(edit.summary);
+      expect(html).toContain('codex-noter');
+      expect(html).toContain('Completed');
+      expect(html.includes(input.summary)).toBe(path.includes('log_id'));
+      if (path !== root) expect(html).toMatch(/class="rail-link active"[^>]*>\s*Work\s*</);
+      if (path === `${root}/work`) {
+        expect(html).toContain('id="work-log"');
+        expect(html).toContain(`href="${root}/work-log?day=today"`);
+        expect(html).toContain(`href="${root}/work-log">All updates`);
+        expect(html).toContain(`href="${root}/work-log?log_id=${logId}"`);
+      }
+    }
+    const secret = 'stma_' + 'a'.repeat(40);
+    const clean = await write({ ...input, request_id: randomUUID(), summary: 'Removed ' + secret });
+    expect(clean.data.redacted).toBe(true);
+    expect(JSON.stringify(await srv.db.select().from(projectWorkLog))).not.toContain(secret);
+    await srv.db.update(agentInstallations).set({ revokedAt: new Date() }).where(eq(agentInstallations.id, writer.id));
+    expect((await write({ ...input, request_id: randomUUID() })).data?.entry).toBeUndefined();
+    expect((await read({ log_id: logId })).data.items).toHaveLength(2);
+  });
+
+  it('recovers the last report on a local day after a later revision, including decisions and outputs', async () => {
+    const writer = await connection('noter', 'day-history');
+    const report = { summary: 'Preparing test environment', category: 'Infrastructure', status: 'in_progress',
+      decisions: ['Use the test subscription'], outputs: ['Preview ready'], request_id: randomUUID() };
+    const saved = await call('log_project_work', report, writer.credential);
+    expect(saved.isError, saved.text).toBe(false);
+    const logId = saved.data.entry.logId;
+    const edit = { ...report, log_id: logId, expected_revision: 1, status: 'completed', request_id: randomUUID(),
+      summary: 'Test environment ready', outputs: ['71 product tests passed'], decisions: ['Keep test data isolated'] };
+    expect((await call('log_project_work', edit, writer.credential)).isError).toBe(false);
+    for (const [revision, at] of [[1, '2026-12-18T20:59:59Z'], [2, '2026-12-18T21:00:00Z']] as const) {
+      await srv.db.update(projectWorkLog).set({ createdAt: new Date(at) })
+        .where(and(eq(projectWorkLog.logId, logId), eq(projectWorkLog.revision, revision)));
+    }
+    const read = (day: string, time_zone = 'Europe/Istanbul') => call('list_project_work_log',
+      { day, time_zone, category: report.category }, writer.credential);
+    const yesterday = await read('2026-12-18');
+    expect(yesterday.data.items).toHaveLength(1);
+    expect(yesterday.data.items[0]).toMatchObject({ status: 'in_progress', outputs: report.outputs, decisions: report.decisions });
+    expect((await read('2026-12-19')).data.items[0]).toMatchObject({ status: 'completed', outputs: edit.outputs, decisions: edit.decisions });
+    expect((await read('2026-12-18', 'UTC')).data.items.map((r: any) => r.revision)).toEqual([2]);
+    expect((await read('2026-02-30')).isError).toBe(true);
+    expect((await read('2026-12-19', 'Unknown/Invalid')).isError).toBe(true);
+    expect((await call('log_project_work', { ...report, run_id: randomUUID(), request_id: randomUUID() }, writer.credential)).isError).toBe(true);
+    const path = `${srv.url}/app/teams/${teamSlug}/projects/${projectSlug}/work-log?time_zone=Europe%2FIstanbul&day=`;
+    const html = await (await fetch(path + '2026-12-19', { headers: memberCookie })).text();
+    expect(html).toContain('Progress on 2026-12-19');
+    expect(html).toContain('71 product tests passed');
+    expect(html).toContain('Keep test data isolated');
+    expect(html).not.toContain('Preparing test environment');
+    expect((await fetch(path + '2026-99-90', { headers: memberCookie })).status).toBe(400);
+    const short = dayBounds('2026-03-08', 'America/New_York');
+    expect(short.end.getTime() - short.start.getTime()).toBe(23 * 3600_000);
+  });
+
+  it('shows recent ticket-free reports in Work within the selected project or workspace', async () => {
+    const team = `/app/teams/${teamSlug}`;
+    const project = `${team}/projects/${otherSlug}`;
+    const page = async (path: string) => {
+      const response = await fetch(srv.url + path, { headers: memberCookie });
+      expect(response.status).toBe(200);
+      return response.text();
+    };
+    const report = async (credential: string, summary: string) => {
+      const saved = await call('log_project_work', {
+        category: 'Testing', summary, status: 'in_progress', request_id: randomUUID(),
+      }, credential);
+      expect(saved.isError, saved.text).toBe(false);
+    };
+    const writer = await connection('noter', 'other-tests', otherSlug);
+    for (let i = 1; i <= 5; i++) await report(writer.credential, `Validating batch ${i}`);
+    await report((await connection('noter', 'notes-tests')).credential, 'Testing the notes editor');
+    await form(`${srv.url}/app/teams`, { name: 'Private lab' }, ownerCookie);
+    await form(`${srv.url}/app/projects`, { team: 'private-lab', project: 'internal' }, ownerCookie);
+    await report((await connection('noter', 'private-tests', 'internal')).credential, 'Testing a private release');
+
+    const work = await page(project + '/work');
+    expect(work.match(/Validating batch \d/g)).toEqual([5, 4, 3, 2].map(i => `Validating batch ${i}`));
+    expect(work).toContain('In progress');
+    expect(work).toContain('All items<span class="tab-n">0</span>');
+    expect(work).not.toContain('No unarchived work');
+    expect(work).toContain(`href="${project}/work?archived=1">Show archived`);
+    expect(work).not.toContain('Testing the notes editor');
+    expect(await page(project + '/work-log')).toContain('Validating batch 1');
+    for (const tab of ['board', 'mine', 'dispatched']) {
+      const filtered = await page(`${project}/work?tab=${tab}`);
+      expect(filtered).toContain(`href="${project}/work-log"`);
+      expect(filtered).not.toContain('Validating batch');
+    }
+    const queue = await page(team + '/work');
+    expect(queue).toContain('Testing the notes editor');
+    expect(queue).toContain('Validating batch 5');
+    expect(queue).toContain(`href="${project}/work-log"`);
+    expect(queue).toContain(`href="${team}/projects/${projectSlug}/work-log"`);
+    expect(queue).not.toContain('Testing a private release');
+    expect(queue).not.toContain('Validating batch 2');
+    expect(queue).toContain(`href="${team}/work?page=2"`);
+    const older = await page(team + '/work?page=2');
+    expect(older).toContain('Validating batch 2');
+    expect(older).not.toContain('Validating batch 3');
+    expect(older).not.toContain('Testing a private release');
+
+    const ticket = await call('create_work', {
+      request_id: randomUUID(), contract: { title: 'Review validation results' },
+    }, writer.credential);
+    expect(ticket.isError, ticket.text).toBe(false);
+    const mixed = await page(project + '/work');
+    expect(mixed).toContain('Review validation results');
+    expect(mixed).toContain('All items<span class="tab-n">1</span>');
+    expect(mixed).toContain('Validating batch 5');
   });
 });

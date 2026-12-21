@@ -1,3 +1,5 @@
+import { changeProjectControls, renderProjectControls } from './projectControls';
+import { PolicyPreview } from '../ui/PolicyPreview';
 import { snapshotSchema, type PolicyDocument } from '@bridge/shared';
 import { and, count, desc, eq } from 'drizzle-orm';
 import { Hono, type Context } from 'hono';
@@ -103,6 +105,10 @@ const PolicyDoc = ({ document }: { document: PolicyDocument }) => (
     <Rules label="Required checks" items={document.requiredChecks} />
     <Rules label="Protected paths" items={document.protectedPaths} />
     <Rules label="Required env vars" items={document.environment.requiredEnvVarNames} />
+    <Rules label="Handoff checks" items={[document.environment.handoffMode ?? 'strict (default)']} />
+    {document.environment.handoffRequired?.length ? (
+      <Rules label="Required handoff inputs" items={document.environment.handoffRequired} />
+    ) : null}
     <Rules
       label="Runtimes"
       items={Object.entries(document.environment.runtimes).map(
@@ -152,7 +158,7 @@ const PolicyByOrigin = ({ origins, only }: { origins: PolicyOrigins; only?: Rule
         <div class="step">
           <span class="steplabel">{section.label}</span>
           {section.rules.length === 0 ? (
-            <span class="muted small">none</span>
+            <span class="muted small">{section.key === 'handoffMode' ? 'strict (default)' : 'none'}</span>
           ) : (
             <>
               <Group origin="workspace" rules={section.rules.filter((rule) => rule.origin === 'workspace')} />
@@ -562,6 +568,7 @@ const governancePage = async (c: Context<AppEnv>) => {
         <a href="#effective-policy" data-open-details="effective-policy">
           Policy <span>{visibleScopes.length}</span>
         </a>
+        {scopeProject ? <a href="#project-controls" data-open-details="project-controls">Usage and suggestions</a> : null}
         <a href="#policy-receipts" data-open-details="policy-receipts">
           Receipts <span>{receipts.length}</span>
         </a>
@@ -722,6 +729,7 @@ const governancePage = async (c: Context<AppEnv>) => {
                   </div>
                 </div>
                 <PolicyByOrigin origins={projectOrigins} />
+                <PolicyPreview document={(ownScope ?? teamScope)!.document} />
               </div>
             ) : (
               visibleScopes.map((scope) => (
@@ -748,7 +756,7 @@ const governancePage = async (c: Context<AppEnv>) => {
                     </div>
                   </div>
                   {scope.isTeam ? (
-                    <PolicyDoc document={scope.document} />
+                    <><PolicyDoc document={scope.document} /><PolicyPreview document={scope.document} /></>
                   ) : (
                     <PolicyByOrigin origins={policyOrigins(teamDocument, scope.own)} only="project" />
                   )}
@@ -758,6 +766,8 @@ const governancePage = async (c: Context<AppEnv>) => {
           </>
         )}
       </details>
+
+      {scopeProject ? await renderProjectControls(c, scopeProject, team.slug, user.id, isOwner, limits) : null}
 
       <details class="card fold-card" id="policy-receipts">
         <summary class="card-head">
@@ -891,6 +901,12 @@ const governancePage = async (c: Context<AppEnv>) => {
           </div>
           <FoldCount n={checks.length} />
         </summary>
+        <div class="card-pad muted small">
+          <strong>Agent surface</strong> · Compare the approved tool catalog, project configuration and hooks with
+          <code> stma env preflight --team {team.slug} --project PROJECT --surface</code>.
+          TOOL_DEF_DRIFT means the same reported version exposed different tools. Check the client and connection scope.
+          A new hook or MCP server needs review. Partial coverage leaves some checks unknown.
+        </div>
         {checks.length === 0 ? (
           <div class="card-pad muted small">
             No preflight has run yet. An agent checks in with <code>check_environment</code>{' '}
@@ -1169,6 +1185,7 @@ const governancePage = async (c: Context<AppEnv>) => {
   );
 };
 
+governanceRoutes.post('/app/teams/:slug/projects/:project/governance/controls', changeProjectControls);
 governanceRoutes.get('/app/teams/:slug/governance', governancePage);
 governanceRoutes.get('/app/teams/:slug/projects/:project/governance', governancePage);
 

@@ -1,7 +1,7 @@
 /**
  * Linear, as a tracker a lead can pick a ticket from (2026-12-05): verify a
  * connection, read one issue, list and search open issues. STMA never writes
- * to Linear.
+ * to Linear from the assignment path. A separate owner action posts reviewed comments.
  *
  * One endpoint, `https://api.linear.app/graphql`, a literal: nothing a person
  * types picks the host, so there is no SSRF surface to close. A personal API
@@ -15,6 +15,7 @@
  * Measured only against that recorder: the first real workspace connected is
  * the first real check, which is why the connection is verified at the form.
  */
+import { createHash } from 'node:crypto';
 import type { Env } from '../env';
 import { logLine } from './log';
 
@@ -31,6 +32,7 @@ export interface LinearConfig {
 export type LinearResult<T> = { ok: true; value: T } | { ok: false; error: string };
 
 export interface LinearIssue {
+  id?: string;
   identifier: string;
   title: string;
   url: string;
@@ -125,8 +127,11 @@ function fake(operation: string, variables: Record<string, unknown>): { status: 
   if (operation === 'StmaViewer') {
     return { status: 200, body: { data: { viewer: { name: 'Test Person' }, organization: { name: 'Acme', urlKey: 'acme' } } } };
   }
+  if (operation === 'StmaComment') return { status: 200, body: { data: { commentCreate: { success: true } } } };
   if (operation === 'StmaIssue') {
-    const found = seeded.find((issue) => issue.identifier === String(variables.id).toUpperCase());
+    const found = seeded.map((row) => ({ ...row,
+      id: 'ee753009-63f0-4c1a-9652-' + createHash('sha256').update(row.identifier).digest('hex').slice(0, 12) }))
+      .find((issue) => issue.identifier === String(variables.id).toUpperCase() || issue.id === variables.id);
     return found
       ? { status: 200, body: { data: { issue: found } } }
       : { status: 200, body: { data: null, errors: [{ message: 'Entity not found: Issue', extensions: { code: 'INVALID_INPUT' } }] } };
@@ -161,6 +166,7 @@ async function graphql<T>(env: Env, token: string, operation: string, query: str
       const res = await fetch(LINEAR_API, {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json', authorization: token, 'user-agent': 'stma' },
+        redirect: 'error',
         body: JSON.stringify({ query, variables, operationName: operation }),
         signal: AbortSignal.timeout(8_000),
       });
@@ -184,11 +190,12 @@ async function graphql<T>(env: Env, token: string, operation: string, query: str
   return { ok: true, value: parsed.data };
 }
 
-const ISSUE_FIELDS = 'identifier title url updatedAt state { name type } team { key }';
+const ISSUE_FIELDS = 'id identifier title url updatedAt state { name type } team { key }';
 
-type WireIssue = { identifier: string; title: string; url: string; updatedAt?: string | null; state?: { name?: string; type?: string } | null; team?: { key?: string } | null };
+type WireIssue = { id?: string; identifier: string; title: string; url: string; updatedAt?: string | null; state?: { name?: string; type?: string } | null; team?: { key?: string } | null };
 
 const issueOf = (wire: WireIssue): LinearIssue => ({
+  ...(wire.id && { id: wire.id }),
   identifier: wire.identifier,
   title: wire.title,
   url: wire.url,
@@ -253,6 +260,13 @@ export async function listLinearIssues(env: Env, config: LinearConfig, limit: nu
   );
   if (!result.ok) return result;
   return { ok: true, value: (result.value.issues?.nodes ?? []).map(issueOf) };
+}
+
+export async function postLinearComment(env: Env, config: LinearConfig, id: string, body: string) {
+  const result = await graphql<{ commentCreate: { success: boolean } }>(env, config.token, 'StmaComment',
+    'mutation StmaComment($input: CommentCreateInput!) { commentCreate(input: $input) { success } }',
+    { input: { issueId: id, body } });
+  return result.ok && result.value.commentCreate?.success === true;
 }
 
 /** The sentence an owner reads at the form, by what went wrong. */

@@ -48,6 +48,8 @@ Collect the following on THIS machine, then call the \`push_snapshot\` tool with
 
 ## Then push
 
+Optionally run \u0060stma env surface\u0060 and attach its digest-only JSON under \u0060agentSurface\u0060. Use trusted CLI settings. Never substitute raw MCP configs, commands or tool responses.
+
 Call \`push_snapshot\` with:
 - \`repo\`: a stable repository identifier — use the last path segment of the origin remote (e.g. "billing-api" for git@github.com:acme/billing-api.git).
 - \`team\`: your team slug (optional if you belong to exactly one team).

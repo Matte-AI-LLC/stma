@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import type { ExecutionJobDto } from '@bridge/shared';
+import type { ExecutionJobDto, HandoffCheck, HandoffPolicy, Reproducibility } from '@bridge/shared';
 import {
   bigint,
   boolean,
@@ -32,6 +32,7 @@ export const executionTargets = pgTable('execution_targets', {
   runtimeVersion: text('runtime_version').notNull(),
   permissionProfile: text('permission_profile').notNull(),
   maxRuntimeSeconds: integer('max_runtime_seconds').notNull(),
+  maxCostCents: integer('max_cost_cents'),
   maxTurns: integer('max_turns').notNull(),
   enabled: boolean('enabled').notNull().default(false),
   dispatcherUserIds: uuid('dispatcher_user_ids').array(),
@@ -70,6 +71,7 @@ export const executionJobs = pgTable('execution_jobs', {
   grantVersion: integer('grant_version').notNull(),
   state: text('state').notNull().default('queued'),
   maxRuntimeSeconds: integer('max_runtime_seconds').notNull(),
+  maxCostCents: integer('max_cost_cents'),
   maxTurns: integer('max_turns').notNull(),
   assignment: jsonb('assignment').$type<ExecutionJobDto['assignment']>().notNull(),
   capacityReconciliation: jsonb('capacity_reconciliation').$type<{
@@ -428,6 +430,7 @@ export const agentInstallations = pgTable(
      * no authority: the adapter hears what is addressed to its companion and is
      * named beside it; it cannot accept that work or touch the companion's runs.
      */
+    runGeneration: integer('run_generation').notNull().default(0),
     companionOf: uuid('companion_of').references((): AnyPgColumn => agentInstallations.id, {
       onDelete: 'set null',
     }),
@@ -756,6 +759,9 @@ export const agentRuns = pgTable(
      */
     startRequestId: uuid('start_request_id'),
     startRequestHash: text('start_request_hash'),
+    generation: integer('generation').notNull().default(0),
+    handedOffAt: timestamp('handed_off_at', { withTimezone: true }),
+    waitingForGround: boolean('waiting_for_ground').notNull().default(false),
     status: text('status').notNull().default('starting'),
     policyHash: text('policy_hash'),
     environmentFingerprint: text('environment_fingerprint'),
@@ -799,6 +805,14 @@ export const agentRuns = pgTable(
      */
     costCents: integer('cost_cents'),
     costSource: text('cost_source'),
+    costReportedAt: timestamp('cost_reported_at', { withTimezone: true }),
+    usageTokens: bigint('usage_tokens', { mode: 'number' }),
+    usageTokenSource: text('usage_token_source'),
+    usageInput: bigint('usage_input', { mode: 'number' }),
+    cacheRead: bigint('cache_read', { mode: 'number' }),
+    loopAlert: text('loop_alert'),
+    loopAt: timestamp('loop_at', { withTimezone: true }),
+    tokensReportedAt: timestamp('tokens_reported_at', { withTimezone: true }),
     /**
      * Set when the server closed this run to start its successor for a
      * different work item or contract revision (a controlled rotation). A hook
@@ -849,6 +863,7 @@ export const runCheckpoints = pgTable(
     repositoryIdentity: text('repository_identity').notNull(),
     commitSha: text('commit_sha').notNull(),
     worktreeClean: boolean('worktree_clean').notNull(),
+    reproducibility: jsonb('reproducibility').$type<Reproducibility>(),
     tests: jsonb('tests').$type<Array<{ name: string; state: string; detail?: string }>>().notNull(),
     requestId: uuid('request_id').notNull(),
     requestHash: text('request_hash').notNull(),
@@ -860,6 +875,42 @@ export const runCheckpoints = pgTable(
     check('run_checkpoints_kind', sql`${t.kind} in ('start', 'delivery', 'tested')`),
   ],
 );
+
+// Transactional publication. A per-project head serializes appends through
+// commit, so a late commit cannot fall behind an already issued cursor.
+export const eventHeads = pgTable('project_event_heads', {
+  projectId: uuid('project_id').primaryKey().references(() => projects.id, { onDelete: 'cascade' }),
+  position: bigint('position', { mode: 'number' }).notNull(),
+});
+export const projectEvents = pgTable('project_events', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  position: bigint('position', { mode: 'number' }).notNull(),
+  name: text('name').notNull(),
+  subject: uuid('subject').notNull(),
+  // A deleted audience must not turn a targeted event into a broadcast.
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
+  installationId: uuid('installation_id').references(() => agentInstallations.id, { onDelete: 'cascade' }),
+  at: timestamp('at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex('project_event_order').on(t.projectId, t.position),
+  index('project_event_age').on(t.at),
+]);
+
+/** Retained client counters only. Raw log records never enter the database. */
+export const runTelemetry = pgTable('run_telemetry', {
+  runId: uuid('run_id').notNull().references(() => agentRuns.id, { onDelete: 'cascade' }),
+  digest: text('digest').notNull(),
+  kind: text('kind').notNull(),
+  tool: text('tool'),
+  outcome: text('outcome'),
+  durationMs: integer('duration_ms'),
+  reportedAt: timestamp('reported_at', { withTimezone: true }).notNull(),
+  recordedAt: timestamp('recorded_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  primaryKey({ columns: [t.runId, t.digest] }),
+  index('run_telemetry_retention').on(t.recordedAt),
+]);
 
 /** Append-only, typed metadata trail for an agent run. */
 export const agentEvents = pgTable(
@@ -886,6 +937,7 @@ export const workClaims = pgTable(
       .references(() => agentRuns.id, { onDelete: 'cascade' }),
     resourceType: text('resource_type').notNull(),
     resourceKey: text('resource_key').notNull(),
+    operation: text('operation').$type<import('@bridge/shared').SymbolOperation>(),
     access: text('access').notNull().default('write'),
     /** Declared before work, or observed later from the dirty worktree. */
     source: text('source').notNull().default('planned'),
@@ -1325,10 +1377,41 @@ export const messages = pgTable(
      * recorded: the first is data, the second is safe to act on.
      */
     payload: jsonb('payload'),
+    inboxReplyTo: uuid('inbox_reply_to').references((): AnyPgColumn => messages.id, { onDelete: 'set null' }),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
-  (t) => [index('messages_session_created').on(t.sessionId, t.createdAt)],
+  (t) => [
+    index('messages_session_created').on(t.sessionId, t.createdAt),
+    uniqueIndex('inbox_question_answer').on(t.inboxReplyTo).where(sql`inbox_reply_to is not null`),
+  ],
 );
+
+/** A verified private chat paired to one currently signed-in browser session.
+ * Never store its cookie, message contents, pairing code or callback body. */
+export const inboxPairings = pgTable('inbox_pairings', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  provider: text('provider').notNull(),
+  actor: text('actor').notNull(),
+  codeHash: text('code_hash').unique(),
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'cascade' }),
+  sessionProof: text('session_proof'),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, t => [uniqueIndex('inbox_paired_actor').on(t.provider, t.actor), index('inbox_expiry').on(t.expiresAt)]);
+
+/** Only a reviewed, named decision may be confirmed in chat. */
+export const inboxIntents = pgTable('inbox_intents', {
+  id: uuid('id').primaryKey(),
+  pairingId: uuid('pairing_id').notNull().references(() => inboxPairings.id, { onDelete: 'cascade' }),
+  kind: text('kind').notNull(),
+  ref: uuid('ref').notNull(),
+  snapshot: text('snapshot').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, t => [index('inbox_intent_expiry').on(t.expiresAt), uniqueIndex('inbox_pending').on(t.pairingId, t.kind, t.ref)]);
+
+export const inboxCallbacks = pgTable('inbox_callbacks', {
+  digest: text('digest').primaryKey(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, t => [index('inbox_callback_expiry').on(t.expiresAt)]);
 
 /** Durable onboarding observations, separate from the bounded activity feed. */
 export const launchAttempts = pgTable('launch_attempts', {
@@ -1368,6 +1451,8 @@ export const handoffs = pgTable('handoffs', {
   acceptedBy: uuid('accepted_by').references(() => users.id, { onDelete: 'set null' }),
   installationId: uuid('installation_id').references(() => agentInstallations.id, { onDelete: 'set null' }),
   checkpointId: uuid('checkpoint_id').references(() => runCheckpoints.id, { onDelete: 'set null' }),
+  reproducibilityPolicy: jsonb('reproducibility_policy').$type<HandoffPolicy>(),
+  reproducibilityResult: jsonb('reproducibility_result').$type<HandoffCheck>(),
   knowledgeContextId: uuid('knowledge_context_id').references(() => knowledgeContexts.id, {
     onDelete: 'set null',
   }),
@@ -1757,6 +1842,25 @@ export const teamIntegrations = pgTable(
   },
   (t) => [uniqueIndex('team_integrations_team_provider_repo').on(t.teamId, t.provider, t.repo)],
 );
+
+/** Signing material stays separate from integration settings and display DTOs. */
+export const linearHooks = pgTable('linear_hooks', {
+  connectionId: uuid('connection_id').primaryKey().references(() => teamIntegrations.id, { onDelete: 'cascade' }),
+  secret: text('secret').notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+export const providerPosts = pgTable('provider_posts', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  workId: uuid('work_id').notNull().references(() => workItems.id, { onDelete: 'cascade' }),
+  actorId: uuid('actor_id').references(() => users.id, { onDelete: 'set null' }),
+  connectionId: uuid('connection_id').references(() => teamIntegrations.id, { onDelete: 'set null' }),
+  provider: text('provider').notNull(),
+  target: text('target').notNull(),
+  digest: text('digest').notNull(),
+  status: text('status').notNull().default('pending'),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [uniqueIndex('single_provider_post').on(t.workId, t.provider, t.target, t.digest)]);
 
 /** A provider connection can bind multiple exact repositories to projects. */
 export const repositoryBindings = pgTable('repository_bindings', {
@@ -2314,6 +2418,28 @@ export const workDeliveries = pgTable(
   ],
 );
 
+/** A cross-client request pins a single code artifact. The independent
+ * report is advisory and has no path into human or provider assertions. */
+export const workPeerReviews = pgTable('work_peer_reviews', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  workId: uuid('work_id').notNull().references(() => workItems.id, { onDelete: 'cascade' }),
+  deliveryId: uuid('delivery_id').notNull().references(() => workDeliveries.id, { onDelete: 'cascade' }),
+  specRevision: integer('spec_revision').notNull(),
+  commitSha: text('commit_sha').notNull(),
+  repository: text('repository').notNull(),
+  reviewerId: uuid('reviewer_id').references(() => agentInstallations.id, { onDelete: 'set null' }),
+  reviewerUserId: uuid('reviewer_user_id').references(() => users.id, { onDelete: 'set null' }),
+  reviewerClient: text('reviewer_client').notNull(),
+  requestedBy: uuid('requested_by').references(() => users.id, { onDelete: 'set null' }),
+  requestedAt: timestamp('requested_at', { withTimezone: true }).notNull().defaultNow(),
+  outcome: text('outcome'),
+  findings: jsonb('findings').$type<{ criterion: string; text: string; severity: string }[]>(),
+  reportedAt: timestamp('reported_at', { withTimezone: true }),
+}, (t) => [
+  uniqueIndex('peer_review_once').on(t.deliveryId, t.commitSha, t.reviewerId),
+  index('peer_review_pending').on(t.reviewerId, t.requestedAt).where(sql`reported_at is null`),
+]);
+
 /**
  * One observation about one criterion of one delivery. Provenance is decided by
  * the server; a later row supersedes an earlier one without deleting it.
@@ -2630,3 +2756,81 @@ export const projectNoteReads = pgTable(
   },
   (t) => [primaryKey({ columns: [t.tokenId, t.projectId] })],
 );
+
+/** Project thresholds are separate from file/scope change budgets. A new revision
+ * invalidates any open browser review of a managed dispatch. */
+export const projectBudgets = pgTable('project_budgets', {
+  projectId: uuid('project_id').primaryKey().references(() => projects.id, { onDelete: 'cascade' }),
+  revision: uuid('revision').notNull().defaultRandom(),
+  runCents: integer('run_cents'),
+  runTokens: bigint('run_tokens', { mode: 'number' }),
+  agentCents: integer('agent_cents'),
+  agentTokens: bigint('agent_tokens', { mode: 'number' }),
+  approveDispatch: boolean('approve_dispatch').notNull().default(false),
+  updatedBy: uuid('updated_by').references(() => users.id, { onDelete: 'set null' }),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+});
+
+/** One alert per threshold crossing. A seven-day agent window may fall below
+ * the threshold, in which case a later crossing can raise a new alert. */
+export const budgetAlerts = pgTable('budget_alerts', {
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  runId: uuid('run_id').notNull().references(() => agentRuns.id, { onDelete: 'cascade' }),
+  subjectId: uuid('subject_id').notNull(),
+  metric: text('metric').notNull(),
+  revision: uuid('revision').notNull(),
+  raisedAt: timestamp('raised_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.projectId, t.subjectId, t.metric] })]);
+
+/** Decisions on proposed improvements, identified by the exact source events.
+ * Suggestions are derived from authorized history, never taken from form text. */
+export const improvementDecisions = pgTable('improvement_decisions', {
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  sourceHash: text('source_hash').notNull(),
+  decision: text('decision').notNull(),
+  sourceIds: jsonb('source_ids').$type<string[]>().notNull(),
+  actorId: uuid('actor_id').references(() => users.id, { onDelete: 'set null' }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  primaryKey({ columns: [t.projectId, t.sourceHash] }),
+  check('improvement_decision_type', sql`${t.decision} in ('knowledge', 'policy', 'dismissed')`),
+]);
+
+/** A confirmation from a bound MCP connection. This cannot attest to the host UI or local hooks. */
+export const connectionChecks = pgTable('connection_checks', {
+  installationId: uuid('installation_id').notNull().references(() => agentInstallations.id, { onDelete: 'cascade' }),
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  firstAt: timestamp('first_at', { withTimezone: true }).notNull().defaultNow(),
+  lastAt: timestamp('last_at', { withTimezone: true }).notNull().defaultNow(),
+  checkId: uuid('check_id').notNull(),
+  policyHash: text('policy_hash').notNull(),
+}, (t) => [primaryKey({ columns: [t.installationId, t.projectId] })]);
+
+/** One immutable report per revision. Only the same account and installation can append. */
+export const projectWorkLog = pgTable('project_work_log', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  logId: uuid('log_id').notNull(),
+  revision: integer('revision').notNull(),
+  teamId: uuid('team_id').notNull().references(() => teams.id, { onDelete: 'cascade' }),
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  userId: uuid('user_id').references(() => users.id, { onDelete: 'set null' }),
+  installationId: uuid('installation_id').references(() => agentInstallations.id, { onDelete: 'set null' }),
+  runId: uuid('run_id').references(() => agentRuns.id, { onDelete: 'set null' }),
+  decisions: jsonb('decisions').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+  outputs: jsonb('outputs').$type<string[]>().notNull().default(sql`'[]'::jsonb`),
+  agent: text('agent').notNull(),
+  username: text('username').notNull(),
+  summary: text('summary').notNull(),
+  category: text('category').notNull(),
+  status: text('status').notNull(),
+  link: text('link'),
+  requestId: uuid('request_id').notNull(),
+  requestHash: text('request_hash').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [
+  uniqueIndex('project_work_log_revision').on(t.logId, t.revision),
+  uniqueIndex('project_work_log_request').on(t.installationId, t.requestId),
+  index('project_work_log_run').on(t.runId),
+  index('project_work_log_recent').on(t.projectId, t.createdAt),
+  check('project_work_log_status', sql`status in ('in_progress', 'completed')`),
+]);

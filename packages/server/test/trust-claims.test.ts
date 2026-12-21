@@ -126,7 +126,7 @@ describe('what the collector sends', () => {
     expect(Object.keys(snapshotSchema.shape).sort()).toEqual(
       [
         'schemaVersion', 'os', 'shell', 'runtimes', 'packageManagers', 'lockfiles',
-        'envVarNames', 'git', 'locale', 'timezone', 'collectedAt',
+        'envVarNames', 'git', 'locale', 'timezone', 'collectedAt', 'agentSurface',
       ].sort(),
     );
     expect(snapshotSchema.safeParse(valid).success).toBe(true);

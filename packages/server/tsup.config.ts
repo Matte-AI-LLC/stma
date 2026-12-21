@@ -14,5 +14,5 @@ export default defineConfig({
   // otpauth and uqr are devDependencies bundled here, so the published
   // package's dependency list does not change. otpauth's node build uses
   // node:crypto, so nothing of @noble/hashes reaches the bundle.
-  noExternal: [/^@bridge\//, 'smol-toml', 'zod', 'otpauth', 'uqr'],
+  noExternal: [/^@bridge\//, 'smol-toml', 'zod', 'otpauth', 'uqr', 'jose'],
 });

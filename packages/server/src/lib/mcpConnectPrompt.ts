@@ -1,4 +1,5 @@
 import { quotePeerText } from './peerText';
+import { sha256hex } from './crypto';
 export type SupportedMcpClient = 'codex' | 'claude-code';
 
 export interface McpConnectPromptInput {
@@ -7,6 +8,8 @@ export interface McpConnectPromptInput {
   teamSlug?: string;
   projectSlug?: string;
   projectName?: string;
+  /** Alternate Codex name for another host or a colliding project slug. */
+  distinguishServer?: boolean;
 }
 
 const normalizeAliasPart = (value: string) =>
@@ -18,12 +21,16 @@ const normalizeAliasPart = (value: string) =>
 
 /**
  * A readable per-scope alias avoids one global `stma` entry replacing another
- * project. Codex keeps MCP servers in its user config, so this is also the one
- * Codex identity per machine. For Claude Code it is only the legacy
+ * project. Codex keeps MCP servers in its user config across checkouts.
+ * For Claude Code it is only the legacy
  * machine-wide name the checkout request refuses to stack on top of.
  */
-export function mcpServerAlias(input: Pick<McpConnectPromptInput, 'teamSlug' | 'projectSlug'>) {
+export function mcpServerAlias(input: Pick<McpConnectPromptInput, 'teamSlug' | 'projectSlug' | 'distinguishServer'> & { baseUrl?: string }) {
   const scope = normalizeAliasPart(input.projectSlug || input.teamSlug || '');
+  if (input.distinguishServer && input.baseUrl) {
+    const key = JSON.stringify([input.baseUrl.replace(/\/+$/, ''), input.teamSlug, input.projectSlug]);
+    return `stma-${scope.slice(0, 24) || 'project'}-${sha256hex(key).slice(0, 8)}`;
+  }
   return scope ? `stma-${scope}` : 'stma';
 }
 
@@ -91,7 +98,7 @@ The native OAuth flow should open STMA in my browser. Do not approve the browser
 
 After the native command reports a successful login, do not run "codex mcp status" and do not launch a nested or non-interactive "codex exec" to test it. This running task may not hot-load a newly added MCP server. Tell me once to reload or restart this Codex task, then stop. In the reloaded task, when I ask to check STMA, call the newly loaded STMA whoami tool directly and report the workspace, project scope and non-secret installation identity. If this Codex build cannot add or authenticate a remote OAuth MCP server, stop and tell me the exact unsupported step; do not fall back to a custom installer or copied token.
 
-Codex keeps this entry in its user configuration, so every Codex task on this machine shares this one STMA identity.`;
+Codex loads this entry across checkouts in this user configuration. Other named connections can point elsewhere. Use only ${alias} at ${mcpUrl} for this request. After reloading, the Verify in your chat step in Agent connections checks the chosen connection and project.`;
   }
 
   return `Connect this Claude Code agent to STMA, as the agent for this Git checkout.

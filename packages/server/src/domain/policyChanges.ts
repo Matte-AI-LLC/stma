@@ -1,4 +1,10 @@
-import { CLAIM_RESOURCE_TYPES, policyDocumentSchema, type PolicyDocument } from '@bridge/shared';
+import {
+  CLAIM_RESOURCE_TYPES,
+  handoffRequirementsSchema,
+  policyDocumentSchema,
+  type HandoffMode,
+  type PolicyDocument,
+} from '@bridge/shared';
 import { and, count, desc, eq, inArray } from 'drizzle-orm';
 import { z } from 'zod/v3';
 import type { Db } from '../db';
@@ -38,6 +44,7 @@ export const POLICY_LISTS = [
   'required_checks',
   'protected_paths',
   'required_env_var_names',
+  'handoff_required',
   'require_approval_for',
 ] as const;
 export type PolicyList = (typeof POLICY_LISTS)[number];
@@ -56,6 +63,8 @@ function listOf(document: PolicyDocument, list: PolicyList): string[] {
       return document.protectedPaths;
     case 'required_env_var_names':
       return document.environment.requiredEnvVarNames;
+    case 'handoff_required':
+      return (document.environment.handoffRequired ??= []);
     case 'require_approval_for':
       return document.autonomy.requireApprovalFor as string[];
   }
@@ -75,6 +84,9 @@ const listShape = {
     .array(line(200))
     .max(500)
     .describe('Environment variable names, never values (document.environment.requiredEnvVarNames).'),
+  handoff_required: handoffRequirementsSchema.describe(
+    'One input per entry, such as fixtures:tests/users.json, schemas:db/schema.sql, seeds:db/seed.sql, lockfiles:package-lock.json, runtimes:node, sdks:dotnet, envVarNames:DATABASE_URL, platform, arch or timezone. Never include values or file contents.',
+  ),
   require_approval_for: z
     .array(z.enum(CLAIM_RESOURCE_TYPES))
     .max(8)
@@ -104,10 +116,13 @@ export const changeBudgetSchema = z
   .partial()
   .strict();
 
+type HandoffChoice = HandoffMode | 'inherit';
+
 export interface PolicyChanges {
   add?: z.infer<typeof policyAddSchema>;
   remove?: z.infer<typeof policyRemoveSchema>;
   changeBudget?: z.infer<typeof changeBudgetSchema>;
+  handoffMode?: HandoffChoice;
 }
 
 type Lines = Partial<Record<PolicyList | 'runtimes', string[]>>;
@@ -120,6 +135,7 @@ export interface AppliedPolicyChanges {
   /** Lines `remove` named that the scope's own document does not hold. */
   notFound: Lines;
   changeBudget: Partial<Record<'max_scope_items' | 'max_paths', { from: number; to: number }>>;
+  handoffMode?: { from: HandoffChoice; to: HandoffChoice };
   changed: boolean;
 }
 
@@ -131,7 +147,8 @@ export function namesAChange(changes: PolicyChanges): boolean {
     Object.values(value ?? {}).some((entry) =>
       Array.isArray(entry) ? entry.length > 0 : entry && typeof entry === 'object' && Object.keys(entry).length > 0,
     );
-  return lists(changes.add) || lists(changes.remove) || Object.keys(changes.changeBudget ?? {}).length > 0;
+  return lists(changes.add) || lists(changes.remove) ||
+    changes.handoffMode !== undefined || Object.keys(changes.changeBudget ?? {}).length > 0;
 }
 
 /**
@@ -194,6 +211,14 @@ export function applyPolicyChanges(
     note(applied.added, 'runtimes', shown(name, version));
   }
 
+  if (!document.environment.handoffRequired?.length) delete document.environment.handoffRequired;
+  const from = document.environment.handoffMode ?? 'inherit';
+  if (changes.handoffMode && from !== changes.handoffMode) {
+    applied.handoffMode = { from, to: changes.handoffMode };
+    if (changes.handoffMode === 'inherit') delete document.environment.handoffMode;
+    else document.environment.handoffMode = changes.handoffMode;
+  }
+
   const budget = document.changeBudget;
   for (const [field, key] of [
     ['max_scope_items', 'maxScopeItems'],
@@ -206,6 +231,7 @@ export function applyPolicyChanges(
   }
 
   applied.changed =
+    Boolean(applied.handoffMode) ||
     Object.keys(applied.added).length > 0 ||
     Object.keys(applied.removed).length > 0 ||
     Object.keys(applied.changeBudget).length > 0;
@@ -229,7 +255,7 @@ export async function publishPolicyChanges(
   grant?: AgentGrant,
 ) {
   if (!namesAChange(input.changes)) {
-    return { error: 'Nothing to change: name at least one rule in add or remove, or a change_budget value. Nothing was published.' } as const;
+    return { error: 'Nothing to change. Name a rule in add or remove, a handoff_mode or a change_budget value. Nothing was published.' } as const;
   }
   const badRuntime = [...Object.keys(input.changes.add?.runtimes ?? {}), ...(input.changes.remove?.runtimes ?? [])].find(
     (name) => !RUNTIME_NAME.test(name.trim()),

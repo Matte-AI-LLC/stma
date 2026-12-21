@@ -41,6 +41,7 @@ import {
 } from '../src/domain/workEvidence';
 import { blockingState } from '../src/domain/workGraph';
 import { getWork } from '../src/domain/workRead';
+import { loadRevision } from '../src/domain/workRevisions';
 import { agentPrincipal, humanPrincipal, type WorkPrincipal, type WorkResult } from '../src/domain/workTypes';
 import { adoOutbox } from '../src/lib/azureDevops';
 import * as github from '../src/lib/github';
@@ -421,6 +422,112 @@ const criterionOf = (readiness: any, id: string) => readiness.criteria.find((c: 
 const readinessOf = async (principal: WorkPrincipal, workId: string) =>
   ((ok(await readEvidence(srv.db, principal, workId)) as any).readiness);
 const workRow = async (workId: string) => (await srv.db.select().from(workItems).where(eq(workItems.id, workId)))[0]!;
+
+describe('revision-bound review templates', () => {
+  const ci = { kind: 'ci_review_v1', provider: 'github', subject: 'CI' };
+
+  it('keeps a local change report separate from the required CI observation on the delivery', async () => {
+    const { workId, version } = await readyWork([], { acceptance_policy: { check_template: ci } });
+    await run(agentA, workId);
+    const head = commit();
+    const integrity = {
+      version: 1, repository_identity: REPO, base_sha: commit(), head_sha: head, total_paths: 1,
+      files: [{ path: 'src/parcel.ts', scan: 'text', skips_added: 0, assertions_removed: 0, suppressions_added: 0 }],
+    };
+    ok(await submit(agentA, workId, version, { artifacts: [code(head, { integrity })] }));
+    expect((await readinessOf(bob, workId)).ready_for_review).toBe(false);
+    expect(refusal(await decide(bob, workId, 'accept')).fields).toEqual(['criteria.template-ci-v1']);
+    expect(await srv.db.select().from(workEvidence).where(eq(workEvidence.workId, workId))).toHaveLength(0);
+    await observe(head, { subjectId: randomUUID(), name: 'CI', state: 'success' });
+    expect((await readinessOf(bob, workId)).ready_for_review).toBe(true);
+    expect(ok(await decide(bob, workId, 'accept'))).toMatchObject({ state: 'accepted' });
+  });
+
+  it('waits for CI on this exact delivery, every required check and a human decision, including on an owner override', async () => {
+    const { workId, version } = await readyWork([
+      { text: 'Tests ran.' },
+      { id: 'looked', text: 'Label inspected.', evidence_kinds: ['human_check'] },
+    ], { acceptance_policy: { check_template: ci } });
+    await run(agentA, workId);
+    const sha = commit();
+    const delivered = ok(await submit(agentA, workId, version, { artifacts: [code(sha)] })) as any;
+    const checked = { human_checks: [{ criterion_id: 'looked', assertion: 'pass', artifact_ref: sha, note: 'Printed one.' }] };
+    await observe(commit(), { subjectId: randomUUID(), name: 'CI', state: 'success' });
+    expect(refusal(await decide(lead, workId, 'accept', { ...checked, reason: 'Covering for Bob.' })).fields)
+      .toEqual(['criteria.template-ci-v1']);
+    expect(refusal(await decide(bob, workId, 'request_changes', { ...checked, reason: 'Inspect again.' })).fields)
+      .toEqual(['criteria.template-ci-v1']);
+    expect(await srv.db.select().from(workEvidence).where(eq(workEvidence.workId, workId))).toHaveLength(0);
+
+    await observe(sha, { subjectId: randomUUID(), name: 'CI', state: 'success' });
+    expect(criterionOf(await readinessOf(bob, workId), 'template-ci-v1').result).toBe('pass');
+    expect(refusal(await decide(bob, workId, 'accept', checked)).fields).toEqual(['criteria.c1']);
+    expect(refusal(await decide(bob, workId, 'request_changes', {
+      ...checked, reason: 'Rerun.', criteria: ['c1'],
+    })).fields).toEqual(['criteria.c1']);
+    ok(await report(agentA, workId, (await workRow(workId)).version.toString(), delivered.delivery_id, {}));
+    expect((await workRow(workId)).state).toBe('in_review');
+    expect(ok(await decide(bob, workId, 'accept', checked))).toMatchObject({ state: 'accepted' });
+  });
+
+  it('never reuses a prior delivery’s passing check and allows a request for changes while waiting', async () => {
+    const { workId, version } = await readyWork([], { acceptance_policy: { check_template: ci } });
+    await run(agentA, workId);
+    const sha = commit();
+    ok(await submit(agentA, workId, version, { artifacts: [code(sha)] }));
+    await observe(sha, { subjectId: randomUUID(), name: 'CI', state: 'success' });
+    expect((await readinessOf(bob, workId)).ready_for_review).toBe(true);
+    ok(await submit(agentA, workId, (await workRow(workId)).version.toString()));
+    expect(refusal(await decide(bob, workId, 'accept')).fields).toEqual(['criteria.template-ci-v1']);
+    expect(ok(await decide(bob, workId, 'request_changes', {
+      reason: 'Resubmit after CI.', criteria: ['template-ci-v1'],
+    }))).toMatchObject({ state: 'in_progress' });
+  });
+
+  it('requires a versioned artifact and its report before a person can accept', async () => {
+    const { workId, version } = await readyWork([], {
+      artifact_kind: 'document', acceptance_policy: { check_template: { kind: 'artifact_review_v1' } },
+    });
+    await run(agentA, workId);
+    const uri = 'https://docs.example.com/manual';
+    const evidence = [{ criterion_id: 'template-artifact-v1', assertion: 'pass', source_kind: 'artifact', source_ref: uri }];
+    const loose = ok(await submit(agentA, workId, version, { artifacts: [{ kind: 'document', uri }], evidence })) as any;
+    expect(refusal(await decide(bob, workId, 'accept')).fields).toEqual(['criteria.template-artifact-v1']);
+    ok(await submit(agentA, workId, loose.version, { artifacts: [{ kind: 'document', uri, version_id: 'v5' }], evidence }));
+    expect(ok(await decide(bob, workId, 'accept'))).toMatchObject({ state: 'accepted' });
+  });
+
+  it('pins the selector across criteria edits, rejects weakening it and requires a new revision to retire it', async () => {
+    const { workId, version } = await readyWork([], { acceptance_policy: { check_template: ci, require_independent_acceptor: true } });
+    const patch = (v: string, payload: Record<string, unknown>) => updateWork(srv.db, lead, {
+      request_id: randomUUID(), work_id: workId, expected_version: v, operation: 'patch', payload,
+    });
+    expect(refusal(await patch(version, { criteria: [{ id: 'template-ci-v1', text: 'Skip it.', required: false }] })).code)
+      .toBe('INVALID_INPUT');
+    const revised = ok(await patch(version, { criteria: [{ text: 'Also run the suite.' }] }));
+    const second = await loadRevision(srv.db, workId, 2);
+    expect(second?.criteria.map((row) => row.id)).toEqual(['template-ci-v1', 'c1']);
+    expect(second?.acceptancePolicy.check_template).toEqual(ci);
+    ok(await patch(revised.version, { contract: { acceptance_policy: { check_template: null } } }));
+    const third = await loadRevision(srv.db, workId, 3);
+    expect(third?.criteria.map((row) => row.id)).toEqual(['c1']);
+    expect(third?.acceptancePolicy).toEqual({ require_independent_acceptor: true });
+    expect((await loadRevision(srv.db, workId, 1))?.acceptancePolicy.check_template).toEqual(ci);
+  });
+
+  it('prevents the agent that filed a draft from removing its pinned review template', async () => {
+    const made = ok(await createWork(srv.db, agentA, {
+      request_id: randomUUID(), project: 'alpha',
+      contract: { title: 'Verify print', artifact_kind: 'code', acceptance_policy: { check_template: ci } },
+    }));
+    const result = await updateWork(srv.db, agentA, {
+      request_id: randomUUID(), work_id: made.work_id, expected_version: made.version, operation: 'patch',
+      payload: { contract: { acceptance_policy: { check_template: null } } },
+    });
+    expect(refusal(result).code).toBe('FORBIDDEN');
+    expect((await workRow(made.work_id)).specRevision).toBe(1);
+  });
+});
 
 describe('submitting a delivery', () => {
   it('refuses a wrong commit, a wrong repository, a checkpoint from another project and an unlinked run, and writes nothing', async () => {

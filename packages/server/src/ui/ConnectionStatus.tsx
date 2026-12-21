@@ -48,7 +48,10 @@ const TASK_WORDS: Record<string, string> = {
   waiting_for_person: 'waiting for a person',
 };
 
-export const ConnectionStatus = ({ state }: { state: ConnectionState }) => {
+export const ConnectionStatus = ({ state, chatCheck }: {
+  state: ConnectionState;
+  chatCheck?: { href: string; at: Date | null };
+}) => {
   const { authorization, adapter, lastContact, task, nextStep } = state;
   const isConsole = state.kind === 'console';
   const kindWords =
@@ -67,6 +70,15 @@ export const ConnectionStatus = ({ state }: { state: ConnectionState }) => {
             </>
           ) : null}
         </dd>
+        {chatCheck ? (
+          <>
+            <dt>Chat check</dt>
+            <dd>
+              {chatCheck.at ? <>Matching call <When at={chatCheck.at} fallback="" /></> : 'Pending'} ·{' '}
+              <a href={chatCheck.href}>Verify in your chat</a>
+            </dd>
+          </>
+        ) : null}
         {isConsole ? null : (
           <>
             <dt>Local adapter</dt>

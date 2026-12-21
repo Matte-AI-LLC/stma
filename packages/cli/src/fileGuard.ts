@@ -2,9 +2,36 @@ import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import type { WorkClaim } from '@bridge/shared';
 
+// A pinned runtime already has a checkout identity. Claude may run every
+// subsequent hook from a directory it entered while working. Never discover
+// a profile by searching parents or by trusting a cwd supplied in stdin.
+export function nativeHookRoot(runtime: string, directory: string): string {
+  if (path.basename(path.dirname(runtime)) !== '.stma' ||
+      !/^runtime-[a-f0-9]{64}\.mjs$/.test(path.basename(runtime))) return directory;
+  const realpath = process.platform === 'win32' ? realpathSync.native : realpathSync;
+  const root = realpath(path.dirname(path.dirname(runtime)));
+  const relative = path.relative(root, realpath(directory));
+  if (relative === '..' || relative.startsWith('..' + path.sep) || path.isAbsolute(relative)) {
+    throw new Error('checkout_mismatch');
+  }
+  const git = lstatSync(path.join(root, '.git'));
+  if (!git.isDirectory() && !git.isFile()) throw new Error('checkout_mismatch');
+  let current = root;
+  for (const part of relative ? relative.split(path.sep) : []) {
+    current = path.join(current, part);
+    if (/^\.git$/i.test(part) || lstatSync(path.join(current, '.git'), { throwIfNoEntry: false })) {
+      throw new Error('checkout_mismatch');
+    }
+  }
+  return root;
+}
+
 /** One client-supplied file name → a checkout-relative path, or a refusal. */
-function checkoutRelativePath(root: string, canonicalRoot: string, name: string): string {
+export function checkoutRelativePath(root: string, canonicalRoot: string, name: string, from = root): string {
   if (/[\0\r\n*?\[\]]/.test(name)) throw new Error('unsupported_path');
+  // Relative tool paths refer to the invoking directory. Profile state,
+  // policy matching and the resulting claim always use the checkout root.
+  if (from !== root && !path.isAbsolute(name)) name = path.resolve(from, name);
   const lexicalRoot = path.resolve(root);
   const inputPath = path.isAbsolute(name) && name.startsWith(lexicalRoot + path.sep)
     ? path.relative(lexicalRoot, name) : name;
@@ -26,9 +53,10 @@ function checkoutRelativePath(root: string, canonicalRoot: string, name: string)
   if (!relative || relative === '..' || relative.startsWith('../') || path.isAbsolute(relative)) throw new Error('outside_checkout');
   if (/^(?:\.git|\.stma|\.codex|\.claude|\.cursor)(?:\/|$)/i.test(relative)) throw new Error('coordination_config_requires_owner');
   let current = file;
-  while (current !== canonicalRoot) {
+  while (path.relative(canonicalRoot, current)) {
     try {
       const state = lstatSync(current);
+      if (state.isDirectory() && lstatSync(path.join(current, '.git'), { throwIfNoEntry: false })) throw new Error('checkout_mismatch');
       if (state.isSymbolicLink() || (state.isFile() && state.nlink !== 1)) throw new Error('aliased_path');
     } catch (error: any) { if (error.code !== 'ENOENT') throw error; }
     current = path.dirname(current);
@@ -38,7 +66,7 @@ function checkoutRelativePath(root: string, canonicalRoot: string, name: string)
 
 /** Extract only paths. File contents, patches, tool responses and prompt bodies
  * must never enter the durable hook outbox or the coordination request. */
-export function fileToolClaims(root: string, payload: Record<string, unknown>): WorkClaim[] {
+export function fileToolClaims(root: string, payload: Record<string, unknown>, from = root): WorkClaim[] {
   const input = payload.tool_input as Record<string, unknown> | undefined;
   const name = payload.tool_name;
   let names: string[] = [];
@@ -50,7 +78,7 @@ export function fileToolClaims(root: string, payload: Record<string, unknown>): 
   }
   if (!names.length || names.length > 200) throw new Error('unrecognized_file_operation');
   const canonicalRoot = realpathSync(root);
-  return [...new Set(names.map((name) => checkoutRelativePath(root, canonicalRoot, name)))]
+  return [...new Set(names.map((name) => checkoutRelativePath(root, canonicalRoot, name, from)))]
     .map((resourceKey) => ({ resourceType: 'path', resourceKey, access: 'write' }));
 }
 
@@ -72,6 +100,7 @@ export const MAX_SCANNED_CHARS = 2_000_000;
 export function fileToolAddedText(
   root: string,
   payload: Record<string, unknown>,
+  from = root,
 ): Array<{ path: string; text: string }> {
   const input = payload.tool_input as Record<string, unknown> | undefined;
   const name = String(payload.tool_name);
@@ -79,7 +108,7 @@ export function fileToolAddedText(
   const added = new Map<string, string[]>();
   const add = (file: unknown, text: unknown) => {
     if (typeof file !== 'string' || typeof text !== 'string' || text.length === 0) return;
-    const key = checkoutRelativePath(root, canonicalRoot, file);
+    const key = checkoutRelativePath(root, canonicalRoot, file, from);
     added.set(key, [...(added.get(key) ?? []), text]);
   };
   if (name === 'apply_patch' && typeof input?.command === 'string') {

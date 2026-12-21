@@ -16,7 +16,8 @@ import {
   tokens,
 } from '../db/schema';
 import { grantAllowsProject, type AgentGrant } from '../lib/grants';
-import { verifyCheckpointResume } from './checkpoints';
+import { checkHandoffInputs, type HandoffCheck, type Reproducibility } from '@bridge/shared';
+import { handoffInputRefusal, verifyCheckpointResume } from './checkpoints';
 import { getKnowledgeContext, knowledgeContextReference, knowledgeContextReferenceFor, retainedContextReplayError } from './knowledge';
 import { handoffWorkRefusal, workOfHandoff } from './workLinks';
 import { fingerprintJson } from '../lib/canonical';
@@ -251,7 +252,7 @@ export async function transitionHandoff(
   userId: string,
   grant: AgentGrant | undefined,
   action: (typeof HANDOFF_ACTIONS)[number],
-  observed?: { repositoryIdentity: string; commitSha: string; worktreeClean: boolean },
+  observed?: { repositoryIdentity: string; commitSha: string; worktreeClean: boolean; reproducibility?: Reproducibility },
   receiverRunId?: string,
 ) {
   return db.transaction(async (tx) => {
@@ -372,12 +373,17 @@ export async function transitionHandoff(
           repositoryIdentity: string;
           commitSha: string;
           basis: 'observed_checkout' | 'receiving_run_start' | 'earlier_resume';
+          reproducibility: HandoffCheck;
         }
       | { verified: false; reason: string }
       | undefined;
     // The receiving run's own record of where it began, when that is what verified the resume.
     let verifiedByStart = false;
     if (action === 'resume') {
+      // ON DELETE SET NULL must not turn a code offer into a branchless brief.
+      if (offer.reproducibilityPolicy && !offer.checkpointId) {
+        return { error: 'The handoff checkpoint is no longer available.' };
+      }
       if (offer.checkpointId && offer.resumedAt) {
         // The checkpoint is verified once, by the resume that begins the work. A
         // later resume (the way back from needs_attention, or a repeat) continues
@@ -400,6 +406,9 @@ export async function transitionHandoff(
           repositoryIdentity: checkpoint.repositoryIdentity,
           commitSha: checkpoint.commitSha,
           basis: 'earlier_resume',
+          reproducibility: offer.reproducibilityResult ?? {
+            mode: 'strict', status: 'unchecked', differences: [],
+          },
         };
       } else if (offer.checkpointId) {
         if (!observed) {
@@ -442,12 +451,21 @@ export async function transitionHandoff(
           }
           verifiedByStart = true;
         }
+        // The run's start can establish the original Git commit only. Even a
+        // receiver that has since committed must supply its own current inputs.
+        const reproducibility = checkHandoffInputs(
+          offer.reproducibilityPolicy ?? { mode: 'strict', required: [] },
+          checkpoint.reproducibility,
+          observed.reproducibility,
+        );
+        if (reproducibility.status === 'blocked') return { error: handoffInputRefusal(reproducibility) };
         verification = {
           verified: true,
           checkpointId: checkpoint.id,
           repositoryIdentity: checkpoint.repositoryIdentity,
           commitSha: checkpoint.commitSha,
           basis: verifiedByStart ? 'receiving_run_start' : 'observed_checkout',
+          reproducibility,
         };
       } else {
         verification = {
@@ -704,6 +722,9 @@ export async function transitionHandoff(
         // When the work began: a resume back from needs_attention is not a new start.
         ...(action === 'resume'
           ? { resumedAt: offer.resumedAt ?? now, resumedKnowledgeContextId: resumedKnowledgeContextId ?? null }
+          : {}),
+        ...(action === 'resume' && !offer.resumedAt && verification?.verified
+          ? { reproducibilityResult: verification.reproducibility }
           : {}),
         ...(action === 'complete' ? { completedAt: now } : {}),
       })

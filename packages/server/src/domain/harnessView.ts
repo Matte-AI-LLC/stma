@@ -1,4 +1,4 @@
-import { ACTIVE_AGENT_RUN_STATUSES, type WorkArtifact } from '@bridge/shared';
+import { ACTIVE_AGENT_RUN_STATUSES, type HandoffMode, type WorkArtifact } from '@bridge/shared';
 import { and, asc, desc, eq, inArray, isNull } from 'drizzle-orm';
 import type { Db } from '../db';
 import {
@@ -121,6 +121,7 @@ export type ResumeOutlook =
   | 'closed'
   | 'accepted_now'
   | 'accepted_by_start'
+  | 'inputs_pending'
   | 'resumed_before'
   | 'refused'
   | 'no_report'
@@ -523,6 +524,7 @@ export function firstStep(input: FirstStepInput): NextStep {
  */
 export function resumeOutlook(input: {
   checkpoint: { repositoryIdentity: string; commitSha: string } | null;
+  inputMode?: HandoffMode;
   report: { repositoryIdentity: string; commitSha: string; worktreeClean: boolean } | null;
   /** Start checkpoints of the receiver's live runs here, newest per run. */
   starts: { runId: string; repositoryIdentity: string; commitSha: string; worktreeClean: boolean }[];
@@ -545,8 +547,13 @@ export function resumeOutlook(input: {
       text: 'No current checkout report from the receiving agent: STMA has not seen where its checkout is. The resume compares what the agent reports when it sends it.',
     };
   }
+  const pending = (git: string) => ({
+    state: 'inputs_pending' as const,
+    text: `${git} The first resume compares the receiver’s fixture and environment report under the pinned ${input.inputMode} policy.`,
+  });
   const checked = verifyCheckpointResume(input.checkpoint, input.report);
   if (!('error' in checked)) {
+    if (input.inputMode) return pending('The reported checkout matches.');
     return { state: 'accepted_now', text: 'Its newest report is the handed-over repository and commit in a clean checkout: a resume from there is accepted.' };
   }
   const sameRepository = canonicalRepositoryIdentity(input.report.repositoryIdentity) === input.checkpoint.repositoryIdentity;
@@ -567,6 +574,7 @@ export function resumeOutlook(input: {
   // (run_id) is read, so the page says which one proves it.
   const began = input.starts.filter((start) => !('error' in verifyCheckpointResume(input.checkpoint!, start)));
   if (began.length) {
+    if (input.inputMode) return pending('The run start can prove the commit. Name that run on resume.');
     return {
       state: 'accepted_by_start',
       text:
@@ -999,7 +1007,15 @@ export async function readHarnessView(db: Db, input: HarnessInput): Promise<Harn
         starts,
         liveRuns: liveRuns.length,
         resumedBefore: Boolean(offer.resumedAt),
+        inputMode: handover?.checkpoint.reproducibility ? offer.reproducibilityPolicy?.mode ?? 'strict' : undefined,
       });
+    }
+    if (offer.reproducibilityPolicy && !offer.checkpointId && !['completed', 'cancelled', 'declined'].includes(offer.state)) {
+      outlook = { state: 'refused', text: 'The original checkpoint is unavailable. Ask the sender to reissue this handoff.' };
+    }
+    if (offer.reproducibilityResult) {
+      const { mode, status } = offer.reproducibilityResult;
+      outlook.text += ` Fixture and environment check (${mode}) was ${status === 'unchecked' ? 'skipped because the sender supplied no manifest' : status === 'warning' ? 'accepted with differences' : 'a match for the reported inputs'}.`;
     }
     const tests = handover?.checkpoint.tests ?? [];
     handovers.push({

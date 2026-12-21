@@ -9,6 +9,8 @@ import {
   parseWorkKey,
   workFilterSchema,
   type WorkDetailSection,
+  type WorkArtifact,
+  type WorkScope,
   type WorkFilter,
   type WorkState,
   type WorkView,
@@ -33,6 +35,7 @@ import {
   workRevisions,
 } from '../db/schema';
 import { isCanonicalUuid } from '../lib/ids';
+import { changeReports } from './changeReports';
 import { memberByUsername } from './access';
 import { adapterListeningFor } from './companions';
 import {
@@ -44,7 +47,7 @@ import {
   mayReadyOwnDraft,
   workAccess,
 } from './workAccess';
-import { hiddenItemIds } from './knowledgeAccess';
+import { visibleLinkedKnowledge } from './knowledgeAccess';
 import { NO_EVIDENCE, evidenceState, evidenceValidity } from './workEvidence';
 import { NO_EXTERNAL, describeExternalRef, externalState } from './workExternal';
 import { NOT_BLOCKED, blockedWorkSql, blockingState } from './workGraph';
@@ -353,6 +356,31 @@ class Names {
 // One work item.
 // ---------------------------------------------------------------------------
 
+// The project timeline and an individual task share the same actor resolver.
+// Select only fields needed for presentation, never raw before/after snapshots.
+export async function projectWorkHistory(
+  db: Db, principal: WorkPrincipal, teamId: string, projectId: string,
+  window: { limit: number; offset: number }, key?: string,
+) {
+  if (!(await workAccess(db, principal, teamId, projectId))) return null;
+  const events = await db.select({
+    key: workItems.displayKey, version: workEvents.workVersion, type: workEvents.type,
+    actorKind: workEvents.actorKind, actorId: workEvents.actorId, userId: workEvents.actorUserId,
+    payload: workEvents.payload, at: workEvents.createdAt,
+  }).from(workEvents).innerJoin(workItems, eq(workItems.id, workEvents.workId))
+    .where(and(eq(workEvents.teamId, teamId), eq(workEvents.projectId, projectId),
+      eq(workItems.projectId, projectId), key ? eq(workItems.displayKey, key) : undefined))
+    .orderBy(desc(workEvents.projectSeq)).limit(window.limit).offset(window.offset);
+  const names = new Names();
+  for (const row of events) names.actor(row.actorKind, row.actorId, row.userId);
+  await names.load(db);
+  return events.map(row => ({
+    key: row.key, version: String(row.version), type: row.type, at: row.at,
+    actor: names.label(row.actorKind, row.actorId, row.userId),
+    payload: row.payload as Record<string, unknown>,
+  }));
+}
+
 export type WorkRef = string | { projectId: string; key: string };
 
 export interface GetWorkOptions {
@@ -405,7 +433,7 @@ export async function getWork(
     const limit = Math.min(Math.max(options.sectionLimit ?? SECTION_DEFAULT, 1), SECTION_MAX);
     const sections: Record<string, unknown> = {};
     for (const section of requested) {
-      sections[section] = await readSection(db, row, section, limit, options.cursors?.[section], principal.userId);
+      sections[section] = await readSection(db, row, section, limit, options.cursors?.[section], principal);
     }
     return { ...compact, view: 'detail', sections };
   } catch (error) {
@@ -536,7 +564,7 @@ async function readSection(
   section: WorkDetailSection,
   limit: number,
   cursor: string | undefined,
-  readerId: string,
+  principal: WorkPrincipal,
 ): Promise<unknown> {
   const offset = decodeOffset(cursor, `cursors.${section}`);
   const names = new Names();
@@ -615,12 +643,14 @@ async function readSection(
       await names.load(db);
       // A link to a Knowledge record restricted from this reader keeps its row
       // (it is the work's history) and loses the record's id.
-      const hidden = await hiddenItemIds(db, readerId, rows.map((link) => link.knowledgeItemId ?? '').filter(Boolean));
+      const visible = await visibleLinkedKnowledge(db, row.teamId, row.projectId,
+        principal.kind === 'agent' && principal.grant.scope === 'project', principal.userId,
+        rows.map((link) => link.knowledgeItemId ?? '').filter(Boolean));
       return page(
         rows.map((link) => ({
           id: link.id,
           kind: link.kind,
-          target_id: link.runId ?? link.handoffId ?? (link.knowledgeItemId && !hidden.has(link.knowledgeItemId) ? link.knowledgeItemId : null),
+          target_id: link.runId ?? link.handoffId ?? (link.knowledgeItemId && visible.has(link.knowledgeItemId) ? link.knowledgeItemId : null),
           spec_revision: link.specRevision,
           created_by: names.label(link.createdByKind, link.createdById),
           created_at: link.createdAt.toISOString(),
@@ -703,20 +733,25 @@ async function readSection(
     }
     case 'deliveries': {
       const rows = await db
-        .select()
+        .select({ delivery: workDeliveries, scope: workRevisions.scope })
         .from(workDeliveries)
+        .leftJoin(workRevisions, and(
+          eq(workRevisions.workId, workDeliveries.workId),
+          eq(workRevisions.revision, workDeliveries.specRevision),
+        ))
         .where(eq(workDeliveries.workId, row.id))
         .orderBy(desc(workDeliveries.sequence))
         .limit(limit + 1)
         .offset(offset);
-      for (const delivery of rows) names.actor(delivery.submittedByKind, delivery.submittedById, delivery.submittedByUserId);
+      for (const { delivery } of rows) names.actor(delivery.submittedByKind, delivery.submittedById, delivery.submittedByUserId);
       await names.load(db);
       return page(
-        rows.map((delivery) => ({
+        rows.map(({ delivery, scope }) => ({
           id: delivery.id,
           sequence: delivery.sequence,
           spec_revision: delivery.specRevision,
           artifacts: delivery.artifacts,
+          ...changeReports(delivery.artifacts as WorkArtifact[], scope as WorkScope | null),
           artifact_set_hash: delivery.artifactSetHash,
           run_id: delivery.runId,
           note: delivery.note,

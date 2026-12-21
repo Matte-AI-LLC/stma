@@ -400,8 +400,14 @@ describe('the API surface is additive', () => {
     // project notes
     'share_project_note',
     'list_project_notes',
+    'log_project_work',
+    'list_project_work_log',
+    'verify_connection',
     // where the work in a project stands
     'get_continuation',
+    'history_for',
+    'get_peer_review',
+    'submit_peer_review',
     // snapshots and environment
     'get_snapshot_checklist',
     'push_snapshot',

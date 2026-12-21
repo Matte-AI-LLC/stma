@@ -396,11 +396,26 @@ describe('the demo workspace', () => {
     });
     const notes = await works('list_project_notes', { team: t, project: 'parcel-desk' });
     expect(notes.notes?.[0]?.title).toBe('Review walkthrough notes');
+    await works('log_project_work', {
+      team: t, project: 'parcel-desk', category: 'Review', summary: 'Tried the walkthrough', status: 'completed', request_id: randomUUID(),
+    });
+    const updates = await works('list_project_work_log', { team: t, project: 'parcel-desk' });
+    expect(updates.items[0].summary).toBe('Tried the walkthrough');
+    await refuses('verify_connection', {
+      check: 'no-browser-prompt', installation_id: randomUUID(), project_id: existingProject.id,
+      repository_identity: existingProject.repositoryIdentity, policy_hash: '0'.repeat(64),
+    }, /connection|check|scope|verification/i);
     // The demo's three agents are the reviewer's own, so the newest run on
     // another machine is one of theirs, and nothing here is carried as code.
     const continuation = await works('get_continuation', { team: t, project: 'parcel-desk' });
     expect(continuation.lastWork?.agent).toBeTruthy();
     expect(continuation.notCarried.length).toBeGreaterThan(0);
+    expect((await works('get_peer_review', { team: t, project: 'parcel-desk' })).packets).toEqual([]);
+    await refuses('submit_peer_review', { work_id: randomUUID(), delivery_id: randomUUID(), review_id: randomUUID(),
+      spec_revision: 1, commit_sha: 'a'.repeat(40), expected_version: '1', request_id: randomUUID(),
+      outcome: 'unable_to_verify', findings: [] }, /NOT_FOUND/i);
+    const history = await works('history_for', { team: t, project: 'parcel-desk', path: 'src/labels.ts' });
+    expect(history.deliveries).toBeInstanceOf(Array);
 
     const snapshot = { os: { platform: 'darwin', arch: 'arm64' }, runtimes: { node: '22.4.0' }, envVarNames: ['DATABASE_URL'] };
     await works('push_snapshot', { team: t, device: 'review-laptop', repo: 'parcel-desk', snapshot });
@@ -571,7 +586,9 @@ describe('the demo workspace', () => {
       'list_clickup_tasks',
       'list_issues',
       'record_work_evidence',
+      'submit_peer_review',
       'submit_work',
+      'verify_connection',
     ]);
   }, 180_000);
 

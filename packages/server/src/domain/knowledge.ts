@@ -65,7 +65,7 @@ import {
 import { projectForTeam, teamForUser } from './access';
 import { adapterListensFor } from './companions';
 import { authorizeSecurity, criticalAudit, membershipUser } from '../lib/securityHooks';
-import { hiddenItemIds, knowledgeReadableBy, manifestForReader } from './knowledgeAccess';
+import { audienceCondition, currentKnowledgeFor as currentFor, hiddenItemIds, knowledgeReadableBy, manifestForReader } from './knowledgeAccess';
 import { canonicalRepositoryIdentity } from '../lib/projects';
 
 export const KNOWLEDGE_RESOLVER_VERSION = 'lexical-v1';
@@ -215,42 +215,6 @@ async function resolveAudienceProjects(
     names.push(project.name);
   }
   return { ids, names };
-}
-
-function audienceCondition(
-  teamId: string,
-  projectId: string | null,
-  projectCredential: boolean,
-): SQL {
-  const selected = projectId
-    ? sql`exists (
-        select 1 from ${knowledgeAudienceProjects}
-        where ${knowledgeAudienceProjects.versionId} = ${knowledgeVersions.id}
-          and ${knowledgeAudienceProjects.teamId} = ${teamId}
-          and ${knowledgeAudienceProjects.projectId} = ${projectId}
-      )`
-    : sql`false`;
-  if (projectCredential) {
-    // A project credential is intentionally narrower than a human/team token:
-    // workspace_members is not inherited merely because its owner is a member.
-    return and(eq(knowledgeVersions.audienceType, 'selected_projects'), selected)!;
-  }
-  return projectId
-    ? or(eq(knowledgeVersions.audienceType, 'workspace_members'), selected)!
-    : eq(knowledgeVersions.audienceType, 'workspace_members');
-}
-
-function currentFor(teamId: string, projectId: string | null, projectCredential: boolean, readerId: string | null): SQL[] {
-  return [
-    eq(knowledgeItems.teamId, teamId),
-    eq(knowledgeItems.state, 'active'),
-    eq(knowledgeVersions.status, 'published'),
-    or(isNull(knowledgeVersions.validUntil), gt(knowledgeVersions.validUntil, new Date()))!,
-    audienceCondition(teamId, projectId, projectCredential),
-    // Restriction is a second gate on top of the audience, in SQL, so it holds
-    // before any count, page or snippet is taken.
-    knowledgeReadableBy(readerId),
-  ];
 }
 
 function currentConditions(scope: KnowledgeScope, grant?: KnowledgeAccess): SQL[] {

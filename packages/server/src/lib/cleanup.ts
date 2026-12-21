@@ -4,6 +4,9 @@ import {
   activity,
   agentEnrollments,
   agentEvents,
+  projectEvents,
+  runTelemetry,
+  inboxCallbacks, inboxIntents, inboxPairings,
   agentRuns,
   authCodes,
   debugSessions,
@@ -313,6 +316,10 @@ export async function runCleanupOnce(db: Db, env: Env): Promise<void> {
   }
   counts.activityCapped = await trimActivity(db);
   counts.agentEventsCapped = await trimAgentEvents(db);
+  for (const table of [inboxCallbacks, inboxIntents, inboxPairings])
+    await db.delete(table).where(lt(table.expiresAt, new Date()));
+  await db.delete(runTelemetry).where(lt(runTelemetry.recordedAt, new Date(Date.now() - 7 * 86_400_000)));
+  await db.delete(projectEvents).where(lt(projectEvents.at, new Date(Date.now() - 7 * 86_400_000)));
   // Closed rate-limit and quota windows carry no information. Missing a sweep
   // costs disk, never correctness: an expired key is simply never read again.
   counts.counters = await sweepCounters(db);

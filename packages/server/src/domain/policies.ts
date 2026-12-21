@@ -283,7 +283,7 @@ export async function recordPolicyReceipt(
   reportedHash?: string,
 ) {
   const found = await runForOwner(db, runId, userId);
-  if (!found) return undefined;
+  if (!found || found.run.handedOffAt) return undefined;
   // A run a rotation closed answers with its successor, as every other run
   // door does. Written here, the receipt landed on a completed run while the
   // live run carrying the work kept the copy made at rotation, and Governance

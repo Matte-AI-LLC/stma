@@ -3,7 +3,7 @@
   "name": "ai.stma/stma",
   "title": "STMA · Speak to my Agent",
   "description": "Mission control for your team's coding agents: see, coordinate, govern and prove their work.",
-  "version": "0.24.4",
+  "version": "0.26.0",
   "websiteUrl": "https://stma.ai/docs",
   "repository": {
     "url": "https://github.com/Matte-AI-LLC/stma",

@@ -139,7 +139,8 @@ export async function superviseWorker(config: WorkerConfig, directory: string, d
       if (control === 'pause') { await sleep(500); continue; }
       journal('claiming');
       let claimed: ExecutionClaimDto | { job: null };
-      try { claimed = await dependencies.request('/api/agent/worker/claim', { target_id: config.targetId, worker_id: owner }); }
+      try { claimed = await dependencies.request('/api/agent/worker/claim', { target_id: config.targetId, worker_id: owner,
+        ...(config.maxUsd !== undefined ? { supports_usd_limit: true } : {}) }); }
       catch (error) {
         // A failed claim started nothing here: no attempt identity or credential arrived, so no
         // process can exist and the checkout stays usable. A lease the server granted while its
@@ -177,6 +178,11 @@ export async function superviseWorker(config: WorkerConfig, directory: string, d
       ensureWorkerPrivateDirectory(attemptDir);
       const context: WorkerHookContext = { schema: 1, checkout: config.checkout, server: config.server, token: claim.attempt_token, sessionId: claim.attempt.provider_session_id, installationId: config.installationId, attemptId: claim.attempt.id, startCall: claim.job.assignment.start_call, repositoryIdentity: claim.job.assignment.repository_identity, branch: claim.job.assignment.branch };
       if (config.runtime === 'codex-read-only-v1') {
+        if (claim.job.max_usd !== undefined || config.maxUsd !== undefined) {
+          await event('needs_input', 'permission_required', true);
+          journal('terminal', { ...identity, reason: 'unsupported_spend_limit' });
+          return;
+        }
         if (!claim.child_token) { keepLock = true; journal('quarantined', { ...identity, reason: 'missing_child_credential' }); return; }
         const home = dependencies.codexHome ?? path.join(os.homedir(), '.stma-codex-worker'); ensureWorkerPrivateDirectory(home);
         const launch: CodexLaunch = { executable: config.executable, model: codexWorkerModel(config.codexModel), checkout: config.checkout, codexHome: home, workerDirectory: directory, server: config.server, token: claim.child_token, apiKey: dependencies.apiKey,
@@ -266,6 +272,8 @@ export async function superviseWorker(config: WorkerConfig, directory: string, d
       writeWorkerJson(mcpFile, { mcpServers: { [WORKER_MCP_ALIAS]: { type: 'http', url: config.server + '/mcp', headers: { Authorization: `Bearer ${claim.attempt_token}` } } } });
       const launch: RuntimeLaunch = { executable: config.executable, cwd: config.checkout, sessionId: context.sessionId,
         configDirectory, settingsFile, mcpFile, hookContext: contextFile, apiKey: dependencies.apiKey,
+        ...(config.maxUsd !== undefined || claim.job.max_usd !== undefined
+          ? { maxUsd: Math.min(config.maxUsd ?? Infinity, claim.job.max_usd ?? Infinity) } : {}),
         maxTurns: Math.min(config.maxTurns, claim.job.max_turns), prompt: workerAssignmentPrompt(claim.job) };
       let child: WorkerRuntimeHandle | undefined;
       let exit: { code: number | null; signal: string | null } | undefined;
@@ -379,16 +387,19 @@ export async function workerCommand(action: string | undefined, flags: WorkerFla
     if (runtime !== 'codex-read-only-v1' && option(flags, 'model')) throw new Error('--model is supported only by the Codex read-only worker.');
     const executable = nativeWorkerExecutable(option(flags, 'runtime-executable') ?? '');
     const runtimeVersion = runtime === 'codex-read-only-v1' ? inspectCodexWorker(executable) : inspectWorkerRuntime(executable);
-    const input = executionConfigureSchema.parse({ checkout_path: checkout, checkout_fingerprint: checkoutFingerprint(checkout), runtime, runtime_version: runtimeVersion, permission_profile: runtime === 'codex-read-only-v1' ? 'sandbox-read-only-v1' : 'restricted-files-v1', max_runtime_seconds: Number(option(flags, 'max-runtime-seconds') ?? 300), max_turns: Number(option(flags, 'max-turns') ?? (runtime === 'codex-read-only-v1' ? 1 : 10)), dedicated: true });
+    const input = executionConfigureSchema.parse({ checkout_path: checkout, checkout_fingerprint: checkoutFingerprint(checkout), runtime, runtime_version: runtimeVersion, permission_profile: runtime === 'codex-read-only-v1' ? 'sandbox-read-only-v1' : 'restricted-files-v1', max_runtime_seconds: Number(option(flags, 'max-runtime-seconds') ?? (option(flags, 'max-minutes') ? 3600 : 300)),
+      ...(option(flags, 'max-minutes') !== undefined ? { max_minutes: Number(option(flags, 'max-minutes')) } : {}),
+      ...(option(flags, 'max-usd') !== undefined ? { max_usd: Number(option(flags, 'max-usd')) } : {}), max_turns: Number(option(flags, 'max-turns') ?? (runtime === 'codex-read-only-v1' ? 1 : 10)), dedicated: true });
     if (runtime === 'codex-read-only-v1' && input.max_turns !== 1) throw new Error('Codex read-only supports one turn; tool iterations are bounded by runtime, not by a turn count.');
     if (options.sourceFile.endsWith('.ts')) throw new Error('Build the standalone CLI before configuring a worker.');
     prepareWorkerDirectory(checkout);
     const hookRuntime = installWorkerHookRuntime(directory, options.sourceFile);
     const approved = await options.connect(option(flags, 'profile'), server);
     if (serverOrigin(approved.server) !== server) throw new Error('Selected credential belongs to another server.');
-    console.log(`Configuring disabled target for ${checkout}; ${input.permission_profile}, ${input.max_runtime_seconds}s, ${input.max_turns} turn(s). Service installation is separate; explicit API auth via ${apiKeyEnv}.`);
+    input.max_runtime_seconds = Math.min(input.max_runtime_seconds, (input.max_minutes ?? 60) * 60);
+    console.log(`Configuring disabled target for ${checkout}; ${input.permission_profile}, ${input.max_runtime_seconds}s, ${input.max_usd ? `USD ${input.max_usd} estimated cap, ` : ''}${input.max_turns} turn(s). Service installation is separate; explicit API auth via ${apiKeyEnv}.`);
     const reply = await workerAttemptRequest<{ target: ExecutionTargetDto }>(approved, '/api/agent/worker/configure', input);
-    const config: WorkerConfig = { schema: 1, checkout, fingerprint: input.checkout_fingerprint, targetId: reply.target.id, installationId: reply.target.installation_id, server, executable, runtimeVersion, apiKeyEnv, hookRuntime, profile: option(flags, 'profile'), runtime: input.runtime, ...(codexModel ? { codexModel } : {}), maxRuntimeSeconds: input.max_runtime_seconds, maxTurns: input.max_turns };
+    const config: WorkerConfig = { schema: 1, checkout, fingerprint: input.checkout_fingerprint, targetId: reply.target.id, installationId: reply.target.installation_id, server, executable, runtimeVersion, apiKeyEnv, hookRuntime, profile: option(flags, 'profile'), runtime: input.runtime, ...(codexModel ? { codexModel } : {}), maxRuntimeSeconds: input.max_runtime_seconds, ...(input.max_usd ? { maxUsd: input.max_usd } : {}), maxTurns: input.max_turns };
     writeWorkerJson(configFile, config);
     console.log(JSON.stringify({ target_id: config.targetId, enabled: reply.target.enabled, enable_url: `${server}/app/execution-targets/${config.targetId}`, next_step: 'The installation owner must enable this target in Agent connections before worker start can claim work.' })); return;
   }

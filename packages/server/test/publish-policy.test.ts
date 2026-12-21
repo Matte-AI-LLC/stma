@@ -290,6 +290,37 @@ describe('publish_policy over MCP', () => {
     expect(await versions()).toEqual([1, 2]);
   });
 
+  it('lets only owners choose a handoff mode, validates names and supports returning to the default', async () => {
+    const change = {
+      team: team.slug,
+      handoff_mode: 'reproducible',
+      add: { handoff_required: ['fixtures:data/orders.json', 'envVarNames:API_KEY'] },
+    };
+    await refused(memberPat, 'publish_policy', change, /Only a team owner/);
+    for (const entry of ['envVarNames:API_KEY=leak', 'fixtures:../secret.json', 'fixtures:.env']) {
+      const bad = await call(ownerPat, 'publish_policy', { team: team.slug, add: { handoff_required: [entry] } });
+      expect(bad.isError).toBe(true);
+    }
+    const configured = await ok(ownerPat, 'publish_policy', change);
+    expect(configured).toMatchObject({
+      published: true,
+      handoffMode: { from: 'inherit', to: 'reproducible' },
+      added: change.add,
+    });
+    expect((await ok(ownerPat, 'publish_policy', change)).published).toBe(false);
+    expect((await ok(ownerPat, 'get_policy', { team: team.slug })).document.environment).toMatchObject({
+      handoffMode: 'reproducible',
+      handoffRequired: change.add.handoff_required,
+    });
+    const cleared = await ok(ownerPat, 'publish_policy', {
+      team: team.slug, handoff_mode: 'inherit', remove: change.add,
+    });
+    expect(cleared.document.environment).not.toHaveProperty('handoffMode');
+    expect(cleared.document.environment).not.toHaveProperty('handoffRequired');
+    const strict = await ok(ownerPat, 'publish_policy', { team: team.slug, handoff_mode: 'strict' });
+    expect(strict.document.environment.handoffMode).toBe('strict');
+  });
+
   it('is listed with hints that say it writes and is safe to repeat', async () => {
     const response = await fetch(server.url + '/mcp', {
       method: 'POST',

@@ -1,4 +1,4 @@
-import type { PolicyDocument } from '@bridge/shared';
+import { mergePolicyDocuments, type PolicyDocument } from '@bridge/shared';
 
 /**
  * Where each rule of an effective policy comes from.
@@ -75,6 +75,7 @@ function budget(label: string, base: number, added: number | undefined): OriginR
 }
 
 export function policyOrigins(workspace: PolicyDocument, project?: PolicyDocument): PolicyOrigins {
+  const mode = mergePolicyDocuments(workspace, project).environment.handoffMode;
   const runtimes: OriginRule[] = [];
   const projectRuntimes = project?.environment.runtimes ?? {};
   for (const [runtime, version] of Object.entries(workspace.environment.runtimes)) {
@@ -110,6 +111,16 @@ export function policyOrigins(workspace: PolicyDocument, project?: PolicyDocumen
       rules: list(workspace.environment.requiredEnvVarNames, project?.environment.requiredEnvVarNames),
     },
     { key: 'runtimes', label: 'Runtimes', rules: runtimes },
+    {
+      key: 'handoffMode',
+      label: 'Handoff checks',
+      rules: mode ? [{ text: mode, origin: mode === workspace.environment.handoffMode ? 'workspace' : 'project' }] : [],
+    },
+    {
+      key: 'handoffRequired',
+      label: 'Required handoff inputs',
+      rules: list(workspace.environment.handoffRequired ?? [], project?.environment.handoffRequired),
+    },
     {
       key: 'autonomy',
       label: 'A person must approve',

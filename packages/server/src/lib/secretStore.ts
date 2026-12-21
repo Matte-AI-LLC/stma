@@ -134,6 +134,9 @@ export async function resealAuthSecret(reference: string, userId: string): Promi
   return sealed;
 }
 
+/** Shared by the Linear webhook receiver and the operator rotation tool. */
+export const linearHookContext = (connectionId: string) => `linear-hook:${connectionId}`;
+
 /** Strict integration sealing for features that cannot accept plaintext compatibility mode. */
 export function integrationSecretKeyAvailable() {
   try {

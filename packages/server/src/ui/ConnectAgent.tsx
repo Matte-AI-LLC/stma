@@ -1,6 +1,8 @@
 import type { AgentClientType } from '@bridge/shared';
 import { TERMINAL_CONNECT_TTL_MINUTES } from '../domain/enrollments';
 import { grantLabel, type TokenScope } from '../lib/grants';
+import { mcpConnectPrompt, mcpServerAlias, type SupportedMcpClient } from '../lib/mcpConnectPrompt';
+import { connectionsHref } from '../lib/scope';
 
 /**
  * Connecting a checkout from a workspace's Agent connections page.
@@ -39,7 +41,6 @@ export interface ConnectHere {
 export interface ConnectTyped {
   name?: string;
   device?: string;
-  client?: string;
   access?: string;
 }
 
@@ -59,7 +60,7 @@ export const ConnectCheckoutForm = ({
   projectsHref,
   needsOrigin,
   canSetOrigin,
-  idPrefix = 'tc',
+  client,
 }: {
   action: string;
   here?: ConnectHere;
@@ -73,25 +74,22 @@ export const ConnectCheckoutForm = ({
   projectsHref?: string;
   needsOrigin?: boolean;
   canSetOrigin?: boolean;
-  /** Two forms can share a page, so ids must not collide. */
-  idPrefix?: string;
+  client: SupportedMcpClient;
 }) => {
+  const idPrefix = 'tc-' + client;
+  const isCodex = client === 'codex';
   const choices = (teams ?? []).filter((team) => team.projects.length > 0);
   return (
     <div class="card card-pad" style="display:flex;flex-direction:column;gap:16px">
       <div>
         <span class="overline">Fastest · one terminal command</span>
-        <div class="card-title" style="margin-top:4px">Connect a Claude Code or Codex checkout</div>
+        <div class="card-title" style="margin-top:4px">{isCodex ? 'Codex' : 'Claude Code'} · Connect this checkout</div>
         {!needsOrigin ? <div class="card-note">
-          Choose the {here ? 'agent' : 'project'} here, where you are already signed in, and get one
-          command. You run it in a terminal inside the checkout; no browser consent, no login step
-          and no model handles the code. It adds the MCP entry for that checkout, installs the
-          ignored local hooks and file guard, and gives the agent and its hooks <b>one</b> identity,
-          so assigned work reaches the prompt hook with nothing to pair. The credential is stored in
-          the client's own configuration (Claude Code: that checkout's local entry; Codex: its user{' '}
-          <code>config.toml</code>) and, protected for your OS user, in <code>~/.stma</code>. It is
-          scoped to {here ? <b>{here.project.name}</b> : 'the project you choose'} and you can revoke
-          it below. Other clients use the OAuth path.
+          Run the command yourself in the project terminal. It adds MCP, local hooks and the file
+          guard under one project identity. {isCodex
+            ? <>Codex keeps the entry in its user configuration across checkouts. Review hook trust in <code>/hooks</code>.</>
+            : <>Claude Code keeps the entry in this checkout.</>} The credential stays in the client
+          configuration and, protected for your OS user, in <code>~/.stma</code>.
         </div> : null}
       </div>
       {needsOrigin ? (
@@ -104,7 +102,7 @@ export const ConnectCheckoutForm = ({
           This workspace has no project yet, and a command is issued for one project because its
           hooks belong to one checkout.{' '}
           {projectsHref ? <a href={projectsHref}>Create the project</a> : 'Create the project'} first,
-          or connect through OAuth below; the first agent that reports a snapshot also creates it.
+          or <a href={'#' + client + '-oauth'}>connect through OAuth</a>.
         </p>
       ) : (
         <form class="authform" method="post" action={action}>
@@ -118,7 +116,7 @@ export const ConnectCheckoutForm = ({
               id={`${idPrefix}-name`}
               type="text"
               name="name"
-              placeholder="claude-backend"
+              placeholder={isCodex ? 'codex-backend' : 'claude-backend'}
               value={typed?.name}
               maxlength={80}
               required
@@ -138,22 +136,7 @@ export const ConnectCheckoutForm = ({
               required
             />
           </div>
-          <div class="field">
-            <label for={`${idPrefix}-client`}>Client</label>
-            <select class="in" id={`${idPrefix}-client`} name="client" required>
-              <option value="claude-code" selected={typed?.client !== 'codex'}>
-                Claude Code · one agent per checkout
-              </option>
-              <option value="codex" selected={typed?.client === 'codex'}>
-                Codex · one agent per machine
-              </option>
-            </select>
-            <span class="help">
-              Claude Code keeps the entry with the checkout. Codex loads its user configuration in
-              every checkout, so it gets one STMA identity per machine and the command refuses a
-              second one; its hooks also need your trust in <code>/hooks</code>.
-            </span>
-          </div>
+          <input type="hidden" name="client" value={client} />
           {here ? (
             <div class="field">
               <span class="help m0">
@@ -165,6 +148,7 @@ export const ConnectCheckoutForm = ({
             <div class="field">
               <label for={`${idPrefix}-access`}>Project</label>
               <select class="in" id={`${idPrefix}-access`} name="access" required>
+                <option value="">Select a project</option>
                 {choices.map((team) =>
                   team.projects.map((project) => (
                     <option
@@ -198,6 +182,7 @@ export const ConnectCheckoutForm = ({
  */
 export const ConnectCommand = ({
   command,
+  expires,
   agent,
   device,
   client,
@@ -206,6 +191,7 @@ export const ConnectCommand = ({
   projectName,
 }: {
   command: string;
+  expires: number;
   agent: string;
   device: string;
   client: AgentClientType;
@@ -219,9 +205,8 @@ export const ConnectCommand = ({
       <div>
         <div class="reveal-title">Run this in a terminal, inside the checkout</div>
         <div class="reveal-sub">
-          Paste it yourself, in a terminal opened at the Git checkout the agent works in. Do
-          not paste it into the agent: the code is a one-use secret and a careful agent will
-          refuse it. It is shown only now, works once and expires in{' '}
+          There is nothing to send to your agent. Paste this command yourself in the project terminal. Do
+          not paste it into the agent. The code is a one-use secret. It is shown only now, works once and expires in{' '}
           {TERMINAL_CONNECT_TTL_MINUTES} minutes. The command shows the workspace and project
           and asks before it connects anything.
         </div>
@@ -229,7 +214,7 @@ export const ConnectCommand = ({
     </div>
     <div class="cmd setup-prompt">
       <code>{command}</code>
-      <button class="copybtn solid" type="button" data-copy={command}>
+      <button class="copybtn solid" type="button" data-copy={command} data-check-expires={expires}>
         Copy command
       </button>
     </div>
@@ -240,3 +225,147 @@ export const ConnectCommand = ({
     </div>
   </div>
 );
+
+export const ConnectionPicker = () => (
+  <>
+    <div class="cx-options">
+      <div><a href="#codex">Codex</a><small>Work in a project checkout.</small></div>
+      <div><a href="#claude-code">Claude Code</a><small>Connect one Git checkout at a time.</small></div>
+      <div><a href="#other-client">Cursor or another MCP client</a><small>Use your client’s remote server settings.</small></div>
+      <div><a href="#claude-app">Claude app</a><small>Ask about work in Claude on web, desktop or mobile.</small></div>
+      <div><a href="#chatgpt">ChatGPT</a><small>Use STMA from a ChatGPT conversation.</small></div>
+      <div><a href="#grok-bot">Grok Bot</a><small>Connect STMA to your bots.</small></div>
+    </div>
+    <details>
+      <summary>Advanced setup</summary>
+      <div class="row" style="margin-top:12px">
+        <a href="#local-adapter">Local hooks after OAuth</a>
+        <a href="#analyst-credential">Read-only analyst</a>
+        <a href="#legacy-prompt">Legacy client</a>
+      </div>
+    </details>
+  </>
+);
+
+const labelFor = (client: SupportedMcpClient) => client === 'codex' ? 'Codex' : 'Claude Code';
+
+export const PickMethod = ({ client, baseUrl, project, team, existing }: {
+  client: SupportedMcpClient;
+  baseUrl: string;
+  team: string;
+  project?: string;
+  existing?: { total: number; elsewhere: number };
+}) => (
+  <section class="cx-panel" id={client}>
+    <a href="#connect">← Change application</a>
+    <header>
+      <h2>How will you use {labelFor(client)}?</h2>
+      <p class="card-note">Server <code>{baseUrl}</code> · {team}{project && ' / ' + project}</p>
+    </header>
+    <div class="cx-options">
+      <a href={'#' + client + '-terminal'}>
+        <b>Track work and guard edits</b>
+        <small>Run one command yourself in the project terminal. Includes local hooks and project-only access.</small>
+      </a>
+      <a href={'#' + client + '-oauth'}>
+        <b>Connect from chat</b>
+        <small>Paste a setup request into {labelFor(client)} and approve in your browser. Hooks are optional.</small>
+      </a>
+    </div>
+    {existing && (
+      <p class="cx-note">
+        {existing.total} {labelFor(client)} {existing.total === 1 ? 'registration' : 'registrations'} in this workspace on this server.{' '}
+        {existing.elsewhere > 0 && <>{existing.elsewhere} limited to other projects. </>}
+        {existing.total > existing.elsewhere && <><a href="#verify">Check an existing connection</a> before adding another.</>}
+      </p>
+    )}
+    <details open={Boolean(existing)}>
+      <summary>Already using STMA on this machine?</summary>
+      {client === 'codex' ? (
+        <ul>
+          <li>Codex loads its user configuration across checkouts. The terminal command refuses a duplicate entry name or the same MCP address, even for another project.</li>
+          <li>A separate project or server, such as Stage and Production, can use a differently named OAuth entry if the client supports it. Check the server and project at approval. If the name is taken, leave it intact and use the alternate name on the chat path.</li>
+          <li>A checkout may already have a local profile or hooks. Check with <code>stma adapter doctor</code> there. Codex also needs your trust in <code>/hooks</code>.</li>
+        </ul>
+      ) : (
+        <p>Use a separate local name for each checkout. A user-wide entry can also load there. The setup request stops if it finds a conflicting name.</p>
+      )}
+      <p class="small muted m0">This page cannot inspect local settings or other servers. Existing entries are never replaced by the setup request.</p>
+    </details>
+  </section>
+);
+
+type SetupScope = {
+  baseUrl: string;
+  teamSlug: string;
+  projectSlug?: string;
+  projectName?: string;
+};
+
+export const ChatSetup = ({ client, scope, alternate = false, choices }: {
+  client: SupportedMcpClient;
+  scope: SetupScope;
+  alternate?: boolean;
+  choices: { id: string; name: string }[];
+}) => {
+  const codex = client === 'codex';
+  const args = { ...scope, client, distinguishServer: alternate };
+  const alias = mcpServerAlias(args);
+  const link = connectionsHref(scope.teamSlug, scope.projectSlug);
+  const label = labelFor(client);
+  const id = client + (alternate ? '-alternate' : '-oauth');
+  return (
+    <>
+      {!scope.projectSlug && choices.length > 0 ? (
+        <section class="cx-panel" id={id}>
+          <a href={'#' + client}>← Change method</a>
+          <header><h2>Which project should {label} reach?</h2></header>
+          <form class="card card-pad authform" action={link + '#' + id} method="get">
+            <label for={id + '-scope'}>Project only</label>
+            <select class="in" id={id + '-scope'} name="project" required>
+              <option value="">Select a project</option>
+              {choices.map((p) => <option value={p.id}>{p.name}</option>)}
+            </select>
+            <button type="submit" class="btn btn-primary">Continue</button>
+          </form>
+          <a href={'#' + id + '-workspace'}>Use the entire workspace instead</a>
+        </section>
+      ) : null}
+      <section class="cx-panel" id={!scope.projectSlug && choices.length ? id + '-workspace' : id}>
+        <a href={'#' + client}>← Change method</a>
+        <div class="card card-pad cx-stack">
+          <div>
+            <span class="overline">{label} · OAuth</span>
+            <h2 class="m0">Paste this request into your {label} chat</h2>
+            <p class="card-note">Review access in the browser. Confirm <b>{scope.teamSlug}</b> · {scope.projectName ? <b>Project only · {scope.projectName}</b> : <b>Entire workspace, including future projects</b>} on <code>{scope.baseUrl}</code>.</p>
+          </div>
+          {codex ? <p class="m0 small">Entry name <code>{alias}</code> · Existing entries are left untouched.</p> : (
+            <p class="m0 small">Claude Code 2.1.186+ uses a separate name in each checkout. If your chat has no interactive terminal, finish login in that folder’s terminal.</p>
+          )}
+          <div class="row">
+            <button class="copybtn solid" type="button" data-copy={mcpConnectPrompt(args)}>
+              {codex ? 'Copy Codex setup request' : 'Copy Claude setup request'}
+            </button>
+            {codex && !alternate ? <a href="#codex-alternate">Name already taken?</a> : null}
+          </div>
+          <p class="small m0">Approve one login yourself. This connects MCP only. After login, reload or restart the target task once and <a href={link + '#verify'} data-check-refresh="">verify in that chat</a>.</p>
+          <details>
+            <summary>Manual fallback</summary>
+            <p>In a terminal inside this checkout, run the following command only if the name is free.</p>
+            {codex ? (
+              <>
+                <code>{`codex mcp add ${alias} --url ${scope.baseUrl}/mcp`}</code>
+                <p>If Add did not start OAuth itself, run <code>{`codex mcp login ${alias}`}</code>. Never start a second login while one is open.</p>
+              </>
+            ) : (
+              <>
+                <code>{`claude mcp add --transport http --scope local NAME ${scope.baseUrl}/mcp`}</code>
+                <p>Replace NAME with a unique name for this checkout, then run <code>claude mcp login NAME</code> here.</p>
+              </>
+            )}
+          </details>
+        </div>
+      </section>
+    </>
+  );
+};

@@ -1,3 +1,4 @@
+import { publishProjectEvent } from './projectEvents';
 import type { WorkClaim } from '@bridge/shared';
 import { quotePeerText } from '../lib/peerText';
 import { and, desc, eq, isNull, ne, or } from 'drizzle-orm';
@@ -298,7 +299,7 @@ export function assignmentRecord(
     ...(branch ? { branch } : {}),
     ...(scope.length > 0
       ? {
-          scope: scope.map((c) => ({ type: c.resourceType, key: c.resourceKey, access: c.access })),
+          scope: scope.map((c) => ({ type: c.resourceType, key: c.resourceKey, access: c.access, ...(c.operation && { operation: c.operation }) })),
         }
       : {}),
     agent: agent.name,
@@ -390,7 +391,7 @@ export function assignmentRecord(
     project: project?.name ?? null,
     reason: 'assignment',
     steps: cleanSteps,
-    scope: scope.map((c) => ({ type: c.resourceType, key: c.resourceKey, access: c.access })),
+    scope: scope.map((c) => ({ type: c.resourceType, key: c.resourceKey, access: c.access, ...(c.operation && { operation: c.operation }) })),
     checkpoint: null,
     knowledgeContext: null,
     knowledge,
@@ -457,6 +458,8 @@ export async function writeAssignment(
     actorId: draft.assignedBy.id,
     at,
   });
+  if (draft.project) await publishProjectEvent(tx, draft.project.id, 'work.assigned', ids.sessionId,
+    { userId: draft.agent.ownerId, installationId: draft.agent.installationId });
   return { sessionId: ids.sessionId, handoffId: ids.handoffId, title, at, startCall, briefRedacted };
 }
 

@@ -24,8 +24,8 @@ export const providerObservationSchema = z.object({
    */
   subjectDefinition: z.string().min(1).max(100).optional(),
   commitSha: z.string().regex(/^[a-f0-9]{40,64}$/i),
-  kind: z.enum(['workflow', 'pull_request']),
-  state: z.enum(['success', 'failure', 'open', 'merged', 'closed', 'unknown']),
+  kind: z.enum(['workflow', 'pull_request', 'merge_group']),
+  state: z.enum(['success', 'failure', 'open', 'merged', 'closed', 'unknown', 'checks_requested']),
   attempt: z.number().int().positive().max(1_000_000).default(1),
   observedAt: z.coerce.date(),
 });

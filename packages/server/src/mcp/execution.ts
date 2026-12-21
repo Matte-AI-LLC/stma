@@ -26,6 +26,7 @@ function jobSummary(job: ExecutionJobDto) {
     work_id: job.work_id,
     spec_revision: job.spec_revision,
     max_runtime_seconds: job.max_runtime_seconds,
+    ...(job.max_usd !== undefined ? { max_usd: job.max_usd } : {}),
     max_turns: job.max_turns,
     created_at: job.created_at,
   };
@@ -62,6 +63,7 @@ export function registerExecutionTools(server: McpServer, db: Db, user: User, gr
         readiness: target.readiness,
         reason: target.reason,
         max_runtime_seconds: target.max_runtime_seconds,
+        ...(target.max_usd !== undefined ? { max_usd: target.max_usd } : {}),
         max_turns: target.max_turns,
         last_seen: target.last_seen,
       })),

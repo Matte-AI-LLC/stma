@@ -1,3 +1,4 @@
+import { HANDOFF_MODES } from '@bridge/shared';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod/v3';
 import type { Db } from '../db';
@@ -22,7 +23,7 @@ export function registerPolicyTools(server: McpServer, db: Db, user: User, env: 
       title: 'Publish policy changes',
       description:
         "Publishes a new version of the workspace's policy, or of one project's additions to it, by adding and removing rules: guidance, denied actions, " +
-        'actions that need approval, required checks, protected paths, required environment variable names, expected runtimes, the claim types a person ' +
+        'actions that need approval, required checks, protected paths, required environment variable names, expected runtimes, handoff checks, the claim types a person ' +
         'must agree to, and the change budget. A line in add that the policy already holds, or in remove that it does not, changes nothing, and a call ' +
         'that changes nothing publishes no version, so repeating a call is harmless. With expected_version the call is refused when the policy was ' +
         "published again after that version was read. Only a workspace owner's connection can publish; a project-scoped connection publishes its own " +
@@ -48,6 +49,9 @@ export function registerPolicyTools(server: McpServer, db: Db, user: User, env: 
             "Rules to remove, list by list, matched exactly as get_policy returns them. A line this policy does not hold is reported as not found and left alone; for a project that includes every workspace rule, which only the workspace policy can remove.",
           ),
         change_budget: changeBudgetSchema.optional().describe('Sets the change budget. 0 means no budget.'),
+        handoff_mode: z.enum(['inherit', ...HANDOFF_MODES]).optional().describe(
+          'Controls fixture and environment checks at resume. An explicit workspace mode is a minimum. Use inherit to clear the local choice. The default is strict.',
+        ),
         expected_version: z
           .number()
           .int()
@@ -69,7 +73,7 @@ export function registerPolicyTools(server: McpServer, db: Db, user: User, env: 
         {
           team: resolved.team.slug,
           project: input.project,
-          changes: { add: input.add, remove: input.remove, changeBudget: input.change_budget },
+          changes: { add: input.add, remove: input.remove, changeBudget: input.change_budget, handoffMode: input.handoff_mode },
           expectedVersion: input.expected_version,
         },
         grant,
@@ -99,6 +103,7 @@ export function registerPolicyTools(server: McpServer, db: Db, user: User, env: 
         alreadyThere: result.applied.alreadyThere,
         notFound: result.applied.notFound,
         changeBudget: result.applied.changeBudget,
+        handoffMode: result.applied.handoffMode,
         document: result.document,
         contentRules: contentRuleNote(result.document.permissions.deny),
         note: result.published
@@ -113,5 +118,5 @@ export function registerPolicyTools(server: McpServer, db: Db, user: User, env: 
 }
 
 export const POLICY_TOOL_PARAMS: Record<string, readonly string[]> = {
-  publish_policy: ['team', 'project', 'add', 'remove', 'change_budget', 'expected_version'],
+  publish_policy: ['team', 'project', 'add', 'remove', 'change_budget', 'handoff_mode', 'expected_version'],
 };

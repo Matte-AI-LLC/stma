@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { WORK_ARTIFACT_KINDS, WORK_PRIORITIES, WORK_RISK_TIERS } from '@bridge/shared';
+import { WORK_ARTIFACT_KINDS, WORK_PRIORITIES, WORK_RISK_TIERS, WORK_STATES, humanCheckCanPass, type WorkCheckTemplate } from '@bridge/shared';
 import type { Child } from 'hono/jsx';
 import { timeAgo } from '../lib/format';
 import { connectionsHref, sectionHref } from '../lib/scope';
@@ -8,9 +8,12 @@ import {
   NEW_CRITERIA_ROWS, PROVIDERS, rowField, type CriterionRow,
 } from '../lib/workForm';
 import type { WorkExecutionRow } from '../lib/workExecution';
+import type { AttemptComparison, WavePlan } from '../lib/workPlanning';
+import type { BoardSignal } from '../lib/workBoard';
 import type { QueueRow, WorkQueue } from '../lib/workQueue';
 import type { User } from '../types';
 import type { HarnessView } from '../domain/harnessView';
+import type { ChangeReport } from '../domain/changeReports';
 import { AgentAssist } from './AgentAssist';
 import { Band, Field, PageHead, teamTrail, scopedTrail } from './Console';
 import { FlowEmpty } from './ProductFlow';
@@ -378,7 +381,7 @@ const TABS = [
   { key: 'ready', label: 'Ready' },
   { key: 'in_progress', label: 'In progress' },
   { key: 'in_review', label: 'In review' },
-  { key: 'all', label: 'All' },
+  { key: 'all', label: 'All items' },
 ] as const;
 
 export function tabHref(base: string, tab: string, extra: { archived?: boolean; cursor?: string | null } = {}): string {
@@ -404,6 +407,8 @@ export const WorkTabs = ({
   archived?: boolean;
 }) => (
   <nav class="tabs wk-tabs" aria-label="Work views">
+    <a class={`tab${active === 'board' ? ' active' : ''}`} href={tabHref(base, 'board', { archived })}
+      aria-current={active === 'board' ? 'page' : undefined}>Board</a>
     {TABS.map((tab) => (
       <a
         class={`tab${active === tab.key ? ' active' : ''}`}
@@ -425,6 +430,7 @@ export const WorkTabs = ({
       Dispatched
       <span class="tab-n">{dispatched} open</span>
     </a>
+    <a class="tab" data-log-zone="" href={`${base}-log`}>Work log</a>
   </nav>
 );
 
@@ -462,9 +468,12 @@ export interface RowExtras {
   waiting: string;
   /** Evidence freshness in words. */
   evidence: string;
+  signal?: BoardSignal;
 }
 
 export interface WorkListProps {
+  waves?: WavePlan;
+  workLog?: Child;
   managedAnalyst?: boolean;
   user: User;
   team: { slug: string; name: string };
@@ -480,14 +489,92 @@ export interface WorkListProps {
 }
 
 const EMPTY_TAB: Record<string, string> = {
+  board: 'No work items on the board yet.',
   mine: 'Nothing is yours yet. Work you own or accept appears here.',
   needs_decision: 'Nothing is waiting for a decision.',
   blocked: 'Nothing is blocked.',
   ready: 'Nothing is ready and waiting to start.',
-  in_progress: 'Nothing is in progress.',
+  in_progress: 'No work items are in progress.',
   in_review: 'Nothing is in review.',
-  all: 'No unarchived work is in this project.',
+  all: 'No unarchived work items in this project.',
 };
+
+const WorkFlags = ({ item }: { item: ListItem }) => (
+  <div class="wk-flags">
+    {item.archived ? <span class="pill pill-muted">Archived</span> : null}
+    {item.flags.needs_decision ? <span class="pill pill-warn">Needs decision</span> : null}
+    {item.flags.blocked ? <span class="pill pill-danger">Blocked</span> : null}
+    {item.flags.acceptance_stale ? <span class="pill pill-danger">Acceptance stale</span> : null}
+    {item.flags.stale_evidence && !item.flags.acceptance_stale ? <span class="pill pill-warn">Evidence stale</span> : null}
+    {item.flags.dependency_changed ? <span class="pill pill-warn">Upstream changed</span> : null}
+    {item.flags.external_change_pending ? <span class="pill pill-info">Remote change pending</span> : null}
+    {item.priority === 'high' || item.priority === 'urgent' ? (
+      <span class="pill pill-muted">{PRIORITY_LABEL[item.priority]}</span>
+    ) : null}
+  </div>
+);
+
+/** A single placement per durable work item. Links, conflicts and blockers
+ * annotate it and never move it. Only the Work lifecycle chooses the column. */
+const WorkBoard = ({ page }: { page: WorkListProps }) => (
+  <section aria-label="Work board">
+    <div class="wk-board-summary small muted">
+      <span>Showing {page.items.length} of {page.counts.all} items · columns follow work status · <span data-freeze-state="poll 30s">poll 30s</span></span>
+      <button type="button" class="btn btn-sm" data-freeze="t">Freeze view</button>
+    </div>
+    {page.waves ? (
+      <details class="card card-pad" data-wave-plan="">
+        <summary>Plan parallel work · {page.waves.waves.length} waves · {page.waves.held.length} on hold</summary>
+        <p class="small muted">Ready work across this project, grouped by declared paths, contracts and components.
+          Check again before starting a wave. This view reserves nothing.</p>
+        {page.waves.incomplete ? <p class="small">Partial plan. There are more ready items, claims or comparisons than this view can check. Recheck scope before dispatch.</p> : null}
+        {!page.waves.waves.length && !page.waves.held.length && !page.waves.incomplete ? <p>No ready work yet.</p> : null}
+        {page.waves.waves.map((wave, i) => <div class="wk-stack">
+          <strong>Wave {i + 1}</strong>
+          <ul>{wave.map((job) => <li><a href={workItemHref(page.team.slug, page.project.slug, job.key)}>{job.key} · {job.title}</a></li>)}</ul>
+        </div>)}
+        {page.waves.held.length ? <div><strong>On hold</strong>
+          <ul>{page.waves.held.map(({job, reason}) => <li><a href={workItemHref(page.team.slug, page.project.slug, job.key)}>{job.key}</a> · {reason}</li>)}</ul>
+        </div> : null}
+      </details>
+    ) : null}
+    <div class="wk-board" tabindex={0} role="region" aria-label="Work by status, newest updates first">
+      {WORK_STATES.map((state) => {
+        const cards = page.items.filter((item) => item.state === state);
+        return (
+          <section class="wk-lane" data-work-state={state}>
+            <h2><StatePill state={state} /><span class="mono muted">{cards.length}</span></h2>
+            {cards.length ? cards.map((item) => {
+              const extra = page.extras.get(item.id);
+              const signal = extra?.signal;
+              return (
+                <article class="card wk-ticket" data-work-key={item.key}>
+                  <div class="wk-board-summary small muted"><span class="mono">{item.key}</span><time datetime={item.updated_at}>{ago(item.updated_at)}</time></div>
+                  <h3><a href={workItemHref(page.team.slug, page.project.slug, item.key)}>{item.title}</a></h3>
+                  <WorkFlags item={item} />
+                  <div class="small">Owner · {item.owner ?? 'Unassigned'}</div>
+                  {item.state === 'in_review' ? <div class="small">Acceptor · {item.acceptor ?? 'Unassigned'}</div> : null}
+                  {extra?.agents.map((line) => <div class="small muted">{line}</div>)}
+                  {signal ? (
+                    <div class="wk-actions small">
+                      <a href={sectionHref(page.team.slug, page.project.slug, 'agents')}>
+                        {signal.claims} active {signal.claims === 1 ? 'claim' : 'claims'}
+                      </a>
+                      {signal.overlap === 'write' ? <span class="pill pill-danger">Write conflict</span> : null}
+                      {signal.overlap === 'read' ? <span class="pill pill-warn">Read overlap</span> : null}
+                    </div>
+                  ) : null}
+                  {extra?.waiting ? <div class="small wk-hold">{extra.waiting}</div> : null}
+                  {extra?.evidence ? <div class="small muted wk-proof">{extra.evidence}</div> : null}
+                </article>
+              );
+            }) : <p class="small muted">No cards on this page</p>}
+          </section>
+        );
+      })}
+    </div>
+  </section>
+);
 
 export const WorkListPage = (p: WorkListProps) => {
   const base = workIndexHref(p.team.slug, p.project.slug);
@@ -500,7 +587,7 @@ export const WorkListPage = (p: WorkListProps) => {
         <PageHead
           trail={scopedTrail({ team: p.team, project: p.project }, 'Work')}
           title="Work"
-          sub="Durable units of work for this project: a contract, who owns and accepts it, the agents and runs that touch it, and the evidence for what was delivered. A person decides; evidence never accepts anything by itself."
+          sub="Follow agent reports in the work log. Use work items to assign tasks, review evidence and accept deliveries."
           actions={
             <>
               <a class="btn btn-primary" href={`${base}/new`}>
@@ -514,7 +601,7 @@ export const WorkListPage = (p: WorkListProps) => {
           }
         />
       }
-      keysNote="Live: the list reloads when work in this workspace changes"
+      keysNote={p.tab === 'board' ? 'Read-only board · only a human decision can accept a delivery' : 'Live: the list reloads when work in this workspace changes'}
     >
       <div data-autorefresh="30" style="display:none"></div>
       <div class="wk-stack">
@@ -523,10 +610,16 @@ export const WorkListPage = (p: WorkListProps) => {
             {OK_TEXT[p.ok]}
           </Band>
         ) : null}
+        {p.workLog}
         <WorkTabs base={base} active={p.tab} counts={p.counts} dispatched={p.dispatched} archived={p.archived} />
-        {p.items.length === 0 ? (
+        {p.workLog && p.items.length === 0 ? (
+          <div class="wk-actions small muted">
+            <span>Agents can report work without a ticket. Use New work to assign a task or request review.</span>
+            <a href={tabHref(base, p.tab, { archived: true })}>Show archived</a>
+          </div>
+        ) : p.items.length === 0 ? (
           <FlowEmpty
-            title={p.tab === 'all' && p.archived ? 'No work is in this project.' : EMPTY_TAB[p.tab] ?? 'Nothing here.'}
+            title={p.tab === 'all' && p.archived ? 'No work items in this project.' : EMPTY_TAB[p.tab] ?? 'Nothing here.'}
           >
             <p>
               A work item starts as a draft. It becomes ready once it has an owner, an acceptor, a goal, a target kind and at
@@ -545,6 +638,7 @@ export const WorkListPage = (p: WorkListProps) => {
           </FlowEmpty>
         ) : (
           <div class="card">
+            {p.tab === 'board' ? <WorkBoard page={p} /> : (
             <div class="scroll-x">
               <table class="tbl wk-tbl">
                 <thead>
@@ -570,17 +664,7 @@ export const WorkListPage = (p: WorkListProps) => {
                           <div class="name">
                             <a href={workItemHref(p.team.slug, p.project.slug, item.key)}>{item.title}</a>
                           </div>
-                          <div class="wk-flags">
-                            {item.archived ? <span class="pill pill-muted">Archived</span> : null}
-                            {item.flags.needs_decision ? <span class="pill pill-warn">Needs decision</span> : null}
-                            {item.flags.blocked ? <span class="pill pill-danger">Blocked</span> : null}
-                            {item.flags.acceptance_stale ? <span class="pill pill-danger">Acceptance stale</span> : null}
-                            {item.flags.dependency_changed ? <span class="pill pill-warn">Upstream changed</span> : null}
-                            {item.flags.external_change_pending ? <span class="pill pill-info">Remote change pending</span> : null}
-                            {item.priority === 'high' || item.priority === 'urgent' ? (
-                              <span class="pill pill-muted">{PRIORITY_LABEL[item.priority]}</span>
-                            ) : null}
-                          </div>
+                          <WorkFlags item={item} />
                         </td>
                         <td>
                           <StatePill state={item.state} />
@@ -600,7 +684,7 @@ export const WorkListPage = (p: WorkListProps) => {
                   })}
                 </tbody>
               </table>
-            </div>
+            </div>)}
             <div class="wk-foot small muted">
               {p.nextCursor ? (
                 <a href={tabHref(base, p.tab, { archived: p.archived, cursor: p.nextCursor })}>Older work</a>
@@ -666,10 +750,12 @@ export const WorkQueuePage = ({
   user,
   team,
   queue,
+  workLog,
 }: {
   user: User;
   team: { slug: string; name: string };
   queue: WorkQueue;
+  workLog?: Child;
 }) => {
   const parts: { id?: string; title: string; note: string; section: WorkQueue['mine']; empty: string }[] = [
     {
@@ -707,7 +793,7 @@ export const WorkQueuePage = ({
         <PageHead
           trail={teamTrail(team, { label: 'Work' })}
           title="Work"
-          sub="What needs a person across every project in this workspace. Open a project's Work to file, assign or review one item."
+          sub="See what agents reported across projects and which work items need your attention."
           actions={
             <a class="btn" href={`/app/handoffs?team=${encodeURIComponent(team.slug)}`}>
               Dispatched assignments and handoffs
@@ -718,6 +804,7 @@ export const WorkQueuePage = ({
     >
       <div data-autorefresh="30" style="display:none"></div>
       <div class="wk-stack">
+        {workLog}
         {parts.map((part) => (
           <section class="card" id={part.id}>
             <div class="card-head">
@@ -840,6 +927,7 @@ export interface ContractValues {
   risk_tier: string;
   artifact_kind: string;
   independent: boolean;
+  checkTemplate?: WorkCheckTemplate;
 }
 
 /** A value a form offers, and what a person reads it as (`domain/formOptions.ts`). */
@@ -1124,8 +1212,47 @@ const ContractFields = ({
       <input type="checkbox" name="independent" checked={typed.on(formId, 'independent', values.independent)} />
       Accept only by somebody who did not deliver or run any of it (an independent acceptor)
     </label>
+    <ReviewTemplateFields formId={formId} typed={typed} template={values.checkTemplate} />
   </>
 );
+
+const ReviewTemplateFields = ({ formId, typed, template }: {
+  formId: string;
+  typed: Typed;
+  template?: WorkCheckTemplate;
+}) => {
+  const kind = typed.v(formId, 'check_template', template?.kind ?? '');
+  const ci = template?.kind === 'ci_review_v1' ? template : undefined;
+  return (
+    <details class="wk-template" open={Boolean(kind)}>
+      <summary>Review template {kind ? '· pinned to this contract' : '· optional'}</summary>
+      <div class="wk-crits">
+        <Field id={`${formId}-template`} label="Checks before human review"
+          help="A template adds a required check to this revision. A delivery can wait for evidence. Only a person can accept it.">
+          <select class="in wk-template-choice" id={`${formId}-template`} name="check_template"
+            aria-describedby={`${formId}-template-help`}>
+            <Options options={[
+              { value: '', label: 'Use only the criteria below' },
+              { value: 'ci_review_v1', label: 'Code · provider CI on each commit → human review' },
+              { value: 'artifact_review_v1', label: 'Artifact · agent check on an exact version → human review' },
+            ]} selected={kind} />
+          </select>
+        </Field>
+        <div class="wk-crit-row wk-ci-inputs">
+          <Field id={`${formId}-check-provider`} label="CI provider">
+            <select class="in" name="check_provider" id={`${formId}-check-provider`}>
+              <Options options={PROVIDERS} selected={typed.v(formId, 'check_provider', ci?.provider ?? 'github')} />
+            </select>
+          </Field>
+          <Field id={`${formId}-check-subject`} label="Exact workflow or pipeline name">
+            <input class="in" id={`${formId}-check-subject`} name="check_subject" list={SUBJECTS_LIST}
+              maxlength={200} placeholder="e.g. CI" value={typed.v(formId, 'check_subject', ci?.subject ?? '')} />
+          </Field>
+        </div>
+      </div>
+    </details>
+  );
+};
 
 export interface Member {
   username: string;
@@ -1435,6 +1562,14 @@ export interface AgentChoice {
 }
 
 export interface DetailProps {
+  linear?: string;
+  posts?: Awaited<ReturnType<typeof import('../domain/providerPosts').providerTargets>> & { status: { body: string; digest: string } };
+  stamps?: Awaited<ReturnType<typeof import('../domain/deliveryStamp').deliveryStamps>>;
+  reviews?: Awaited<ReturnType<typeof import('../domain/peerReviews').peerPanel>>;
+  routing?: Awaited<ReturnType<typeof import('../domain/peerReviews').routingPanel>>;
+  attempts?: AttemptComparison;
+  checkTemplate?: WorkCheckTemplate;
+  managedCheckId?: string;
   user: User;
   team: { slug: string; name: string };
   project: { slug: string; name: string };
@@ -1474,6 +1609,59 @@ const Card = ({ title, note, actions, children, id }: { title: string; note?: st
 
 const Text = ({ value }: { value: string | null | undefined }) =>
   value ? <p class="wk-text">{value}</p> : <p class="muted small wk-tight">Nothing written.</p>;
+
+function ChangeReportReview({ report, artifact }: { report: ChangeReport; artifact: Rec }) {
+  const flags = report.skips_added + report.assertions_removed + report.suppressions_added;
+  const review = flags || report.outside_scope.length || !report.total_paths;
+  const incomplete = report.scanned < report.total_paths || (report.scope_declared && report.scope_unknown > 0);
+  return (
+    <div class="wk-report wk-stack" data-change-report={report.artifact_index}>
+      <div>
+        <b>Change report</b> · artifact {report.artifact_index + 1} · submitted by the client{' '}
+        {review ? <span class="pill pill-warn">Review changes</span> : null}{' '}
+        {incomplete ? <span class="pill pill-muted">Partial coverage</span> : null}
+      </div>
+      <p class="small wk-tight">
+        <code title={report.base_sha}>{report.base_sha.slice(0, 12)}</code> → <code title={report.head_sha}>{report.head_sha.slice(0, 12)}</code>
+        {' · '}{report.scanned} of {report.total_paths} changed paths scanned for line patterns.
+        {report.omitted ? ` ${report.omitted} paths omitted from the report.` : ''}
+      </p>
+      {!report.total_paths ? <b>No changes between the reported commits. Check the base and the delivery.</b> : null}
+      {report.outside_scope.length ? (
+        <div class="small">
+          <b>Outside scope ({report.outside_scope.length})</b>{' '}
+          {report.outside_scope.slice(0, 3).map((path) => <code style="overflow-wrap:anywhere">{path} </code>)}
+          {report.outside_scope.length > 3 ? 'See all paths below.' : null}
+        </div>
+      ) : null}
+      {!report.scope_declared ? <span class="small">No contract paths to compare.</span>
+        : report.scope_unknown ? <span class="small">Scope unknown for {report.scope_unknown} paths.</span> : null}
+      {report.scanned ? (
+        <p class="small wk-tight">
+          Added test skips <b>{report.skips_added}</b> · Removed assertion lines <b>{report.assertions_removed}</b> · Added type suppressions <b>{report.suppressions_added}</b>
+        </p>
+      ) : null}
+      {artifact.integrity.files.length ? (
+        <details>
+          <summary>Reported paths and signals</summary>
+          <ul class="wk-rows">
+            {artifact.integrity.files.map((file: Rec) => (
+              <li class="wk-row small">
+                <code style="overflow-wrap:anywhere">{file.path}</code>
+                {report.outside_scope.includes(file.path) ? ' · Outside scope' : ''}
+                {file.scan !== 'text' ? ` · ${file.scan}` : ''}
+                {file.skips_added ? ` · skips added ${file.skips_added}` : ''}
+                {file.assertions_removed ? ` · assertion lines removed ${file.assertions_removed}` : ''}
+                {file.suppressions_added ? ` · suppressions added ${file.suppressions_added}` : ''}
+              </li>
+            ))}
+          </ul>
+        </details>
+      ) : null}
+      <p class="small muted wk-tight">Check the diff before deciding. Line patterns can miss changes or flag a refactor. They do not affect CI evidence or acceptance.</p>
+    </div>
+  );
+}
 
 function artifactLine(artifact: Rec, index: number): { head: string; version: string; exact: boolean; href: string | null } {
   switch (artifact.kind) {
@@ -1580,7 +1768,7 @@ function externalTail(payload: Rec): string {
   }
 }
 
-function eventSentence(type: string, payload: Rec): string {
+export function eventSentence(type: string, payload: Rec): string {
   switch (type) {
     case 'work_created':
       return 'created the work item';
@@ -1611,8 +1799,25 @@ function eventSentence(type: string, payload: Rec): string {
       return `recorded a blocker (${String(payload.kind ?? 'other').replace(/_/g, ' ')})`;
     case 'work_blocker_resolved':
       return `resolved a blocker (${String(payload.kind ?? 'other').replace(/_/g, ' ')})`;
-    case 'work_delivered':
-      return `submitted delivery ${payload.sequence ?? ''}`.trim();
+    case 'peer_review_routing':
+      return payload.enabled ? 'enabled automatic independent review for revision ' + payload.spec_revision : 'disabled automatic independent review';
+    case 'peer_review_requested':
+      return 'requested an independent review';
+    case 'peer_review_reported':
+      return 'reported an independent review';
+    case 'linear_link':
+      return 'linked a Linear issue';
+    case 'linear_detach':
+      return 'detached the Linear issue';
+    case 'linear_refresh':
+      return 'refreshed the Linear reference';
+    case 'work_delivered': {
+      const status = payload.independent_review?.status;
+      const routing = status === 'queued' ? ' and queued independent review' :
+        status === 'unavailable' ? ' · review routing unavailable' :
+        status === 'no_match' ? ' · no matching independent reviewer' : '';
+      return `submitted delivery ${payload.sequence ?? ''}`.trim() + routing;
+    }
     case 'work_evidence_recorded':
       return 'recorded evidence';
     case 'evidence_observed':
@@ -1638,7 +1843,7 @@ function eventSentence(type: string, payload: Rec): string {
   }
 }
 
-const actorWords = (actor: Rec | null | undefined): string => {
+export const actorWords = (actor: Rec | null | undefined): string => {
   if (!actor) return 'someone';
   if (actor.kind === 'human') return actor.username ?? 'a person';
   if (actor.kind === 'agent') return `${actor.agent ?? 'an agent'}${actor.owner ? ` (for ${actor.owner})` : ''}`;
@@ -1769,6 +1974,22 @@ const LinkRecordFields = ({
     </>
   );
 };
+
+const PostForms = ({ page, here, digest, repository }: { page: DetailProps; here: string; digest: string; repository?: string }) => (
+  <>
+    {page.posts?.targets.filter((target) => !target.repository || target.repository === repository).map((target) => (
+      <form class="wk-form" action={here + '/provider-comment'} method="post" data-confirm="This sends the previewed text outside STMA using the workspace connection." data-confirm-action="Send comment">
+        <Hidden name="target_id" value={target.id} />
+        <Hidden name="connection_version" value={target.connectionVersion} />
+        <Hidden name="expected_version" value={page.work.version} />
+        <Hidden name="digest" value={digest} />
+        {target.repository ? <label>Pull request number at {target.name}<input class="in" name="pr_number" inputmode="numeric" pattern={'[1-9][0-9]{0,8}'} required /></label> : null}
+        <label><input type="checkbox" name="confirm" value="yes" required /> Share this exact text with {target.name} using the workspace’s {target.provider} connection</label>
+        <button type="submit" class="btn btn-sm">Send comment</button>
+      </form>
+    ))}
+  </>
+);
 
 export const WorkDetailPage = (p: DetailProps) => {
   const { work, evidence } = p;
@@ -1932,6 +2153,11 @@ export const WorkDetailPage = (p: DetailProps) => {
             governanceHref={sectionHref(p.team.slug, p.project.slug, 'governance')}
             notesHref={`/app/teams/${p.team.slug}/projects/${encodeURIComponent(p.project.slug)}/notes`}
           />
+        ) : null}
+
+        {p.checkTemplate && p.managedCheckId ? (
+          <ReviewPath page={p} template={p.checkTemplate} checkId={p.managedCheckId}
+            readiness={readiness} decidedCurrent={decidedCurrent} />
         ) : null}
 
         <div class="grid2">
@@ -2157,7 +2383,49 @@ export const WorkDetailPage = (p: DetailProps) => {
 
             {p.harness ? <HandoverCard view={p.harness} runHref={(runId) => `/app/teams/${p.team.slug}/runs/${runId}`} /> : null}
 
+            {p.attempts && (p.attempts.items.length || p.attempts.truncated) ? (
+              <details class="card card-pad" id="attempts">
+                <summary>Compare attempts · revision {p.work.spec_revision}</summary>
+                <p class="small muted">Each group compares one owner’s runs in separate worktrees. Criteria show the latest reports for each delivery. Costs show measured amounts only.</p>
+                {p.attempts.truncated ? <p>Partial comparison of recent attempts.</p> : null}
+                <div class="wk-attempts">
+                  {p.attempts.items.map((a) => <section class="wk-attempt small">
+                    <div class="muted">Group {a.group} · {a.status.replaceAll('_', ' ')}</div>
+                    <a href={`/app/teams/${p.team.slug}/runs/${a.runId}`}><strong>{a.agent}</strong> · {a.runId.slice(0,8)}</a>
+                    <dl>
+                      <dt>Delivery</dt><dd>{a.sequence ? '#' + a.sequence : 'None yet'}</dd>
+                      <dt>Criteria</dt><dd>{a.criteria.map((c) => <div>{c.id} · {c.report ?? 'unknown'}</div>)}</dd>
+                      <dt>Changes</dt><dd>{a.changes?.map((r) => <div>
+                        <code>{r.commit.slice(0,8)}</code> · {r.scanned}/{r.paths} scanned<br/>
+                        {r.outside === null ? 'Scope unchecked' : r.outside + ' outside scope' + (r.unknown ? ' · ' + r.unknown + ' unknown' : '')}
+                        <br/>{r.flags} {r.flags === 1 ? 'signal' : 'signals'}
+                      </div>) ?? 'No report'}</dd>
+                      <dt>Cost</dt><dd>{a.cost === null ? 'Unknown' : 'USD ' + (a.cost / 100).toFixed(2)}</dd>
+                    </dl>
+                  </section>)}
+                </div>
+              </details>
+            ) : null}
+
             <Card title="Delivery review" id="delivery-review" note="Review the exact artifact versions, evidence and human decision together.">
+              {p.routing ? <details class="card-pad" id="review-routing">
+                <summary>Automatic independent review · {p.routing.active ? 'Enabled' : p.routing.status === 'unavailable' ? 'Unavailable' : 'Off'}</summary>
+                <p class="small">For future code deliveries on revision {work.spec_revision}, queue each matching commit for this project agent.
+                  Codex reviews Claude Code and vice versa. Each must belong to a different account.
+                  This shares the contract and commit reference. It launches no process and does not send source code.</p>
+                {p.routing.status === 'unavailable' ? <p>The previous choice is unavailable. Choose again to resume routing.</p> : null}
+                {p.routing.options.length || p.routing.status ? <form class="wk-form" method="post" action={here + '/peer-review'}>
+                  <Hidden name="action" value="routing" />
+                  <Hidden name="request_id" value={randomUUID()} />
+                  <Hidden name="expected_version" value={work.version} />
+                  <Hidden name="spec_revision" value={work.spec_revision} />
+                  <label>Review future deliveries<select name="reviewer">
+                    <option value="off" selected={!p.routing.active}>Off</option>
+                    {p.routing.options.map(option => <option value={option.id} selected={p.routing!.active === option.id}>{option.label}</option>)}
+                  </select></label>
+                  <button class="btn" type="submit">Save for revision {work.spec_revision}</button>
+                </form> : <p class="small muted">Connect a project-scoped Codex or Claude Code agent to enable this option.</p>}
+              </details> : null}
               {!deliveryMatches ? (
                 <div class="card-pad muted small">The delivery or evidence changed while this page loaded. <a href={`${here}#delivery-review`}>Reload the review</a>.</div>
               ) : null}
@@ -2173,6 +2441,39 @@ export const WorkDetailPage = (p: DetailProps) => {
                   </p>
                   {current.run_id ? <p class="small wk-tight"><a href={`/app/teams/${p.team.slug}/runs/${current.run_id}`}>Run linked to this delivery</a></p> : null}
                   {current.note ? <p class="wk-text small">{current.note}</p> : null}
+                  {p.stamps?.filter((stamp) => stamp.deliveryId === current.id && stamp.workVersion === work.version &&
+                    stamp.epoch === String(evidence.evidence_epoch)).map((stamp) => (
+                    <details class="wk-report">
+                      <summary>Verification stamp · artifact {stamp.index + 1} · {stamp.sha.slice(0, 12)}</summary>
+                      <pre style="white-space:pre-wrap;overflow-wrap:anywhere;user-select:all">{stamp.body}</pre>
+                      <PostForms page={p} here={here} digest={stamp.digest} repository={stamp.repository} />
+                      <p class="muted small">Check the audience before copying. The checksum covers the lines above it joined by LF. It identifies this text and does not attest to its origin.</p>
+                    </details>
+                  ))}
+                  {p.reviews?.deliveryId === current.id && p.reviews ? (
+                    <details class="wk-row" open={p.reviews.rows.length > 0}>
+                      <summary>Independent review · {p.reviews.rows.length} requested</summary>
+                      <p class="small muted">A different account and client inspect this commit without prior findings in their packet. Reports are advisory. Requesting a review starts no process.</p>
+                      {p.reviews.rows.map((review) => <div class="wk-text small">
+                        <strong>{review.reviewerClient} · {review.commitSha.slice(0, 12)} · {review.outcome?.replaceAll('_', ' ') ?? 'pending'}</strong>
+                        {(review.findings ?? []).map((finding) => <p>{finding.criterion} · {finding.severity} · {finding.text}</p>)}
+                      </div>)}
+                      {p.reviews.heads.length && p.reviews.options.length ? (
+                        <form method="post" action={here + '/peer-review'} class="wk-form">
+                          <Hidden name="request_id" value={randomUUID()} />
+                          <Hidden name="expected_version" value={work.version} />
+                          <Hidden name="spec_revision" value={work.spec_revision} />
+                          <Hidden name="delivery_id" value={current.id} />
+                          <label>Commit<select name="commit_sha">{p.reviews.heads.map((head) => <option value={head}>{head}</option>)}</select></label>
+                          <label>Reviewer<select name="reviewer">{p.reviews.options.map((option) => <option value={option.id}>{option.label}</option>)}</select></label>
+                          <button class="btn" type="submit">Request independent review</button>
+                        </form>
+                      ) : p.isAuthority && work.state === 'in_review' ? <p class="muted small">Requires a current code delivery and an eligible agent on a different account.</p> : null}
+                    </details>
+                  ) : null}
+                  {(current.change_reports as ChangeReport[] | undefined)?.map((report) => (
+                    <ChangeReportReview report={report} artifact={current.artifacts[report.artifact_index]} />
+                  ))}
                   <ul class="wk-rows">
                     {(current.artifacts as Rec[]).map((artifact, index) => {
                       const line = artifactLine(artifact, index);
@@ -2190,6 +2491,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                             {!line.exact ? ' a mutable link is never exact-version evidence' : ''}
                           </div>
                           {artifact.checkpoint_id ? <div class="small muted" style="overflow-wrap:anywhere">Reported checkpoint <code>{artifact.checkpoint_id}</code></div> : null}
+                          {artifact.kind === 'code' && !artifact.integrity ? <div class="small muted">No local change report supplied.</div> : null}
                           {artifact.note ? <div class="small wk-text">{artifact.note}</div> : null}
                         </li>
                       );
@@ -2559,8 +2861,20 @@ export const WorkDetailPage = (p: DetailProps) => {
               </div>
             </Card>
 
+            {p.posts && (p.posts.recent.length || p.posts.targets.some((t) => t.provider === 'linear')) ? (
+                <Card title="Provider comments" id="provider-comments">
+                  <div class="card-pad">
+                    {p.posts.targets.some((t) => t.provider === 'linear') ? <details>
+                      <summary>Preview Linear status comment</summary>
+                      <p>{p.posts.status.body}</p>
+                      <PostForms page={p} here={here} digest={p.posts.status.digest} />
+                    </details> : null}
+                    {p.posts.recent.map((post) => <p class="small">{post.provider} · {post.target} · {post.status} · {ago(post.at.toISOString())}</p>)}
+                  </div>
+                </Card>
+              ) : null}
             {externals.length || (can('reconcile_external') && !archived && state !== 'cancelled') ? (
-              <ExternalCard refs={externals} ctx={ctx} canChange={can('reconcile_external')} state={state} refused={p.refused} />
+              <ExternalCard linear={p.linear} here={here} refs={externals} ctx={ctx} canChange={can('reconcile_external')} state={state} refused={p.refused} />
             ) : null}
 
             <Card title="Timeline" note="The last 50 events, newest first.">
@@ -2886,6 +3200,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                             risk_tier: String(contract.risk_tier ?? 'medium'),
                             artifact_kind: String(contract.artifact_kind ?? ''),
                             independent: p.independent,
+                            checkTemplate: p.checkTemplate,
                           }}
                         />
                         <CriteriaRows
@@ -2966,12 +3281,15 @@ const RemoteLink = ({ record }: { record: Rec }) =>
  * things that can be done to it. No form here writes to GitHub.
  */
 function ExternalCard({
+  linear, here,
   refs,
   ctx,
   canChange,
   state,
   refused,
 }: {
+  linear?: string;
+  here: string;
   refs: Rec[];
   ctx: CommandCtx;
   canChange: boolean;
@@ -2982,13 +3300,37 @@ function ExternalCard({
   const live = refs.find((record) => !record.detached_at) ?? null;
   const old = refs.filter((record) => record.detached_at);
   return (
-    <Card title="External reference" id="external" note="An item in another tracker. STMA reads it and never writes back to it.">
+    <Card title="External reference" id="external" note="A linked tracker record. Reading it leaves the remote issue unchanged.">
       <div class="card-pad wk-prose">
-        {live ? (
+        {live?.provider === 'linear' ? (
+          <div>
+            <p><b>Linear</b> · <a href={live.remote_url} rel="noreferrer">{live.remote?.title ?? 'Linked issue'}</a>
+              {' · '}{live.remote?.state ?? 'unknown'} · {live.remote_revision}</p>
+            <p class="muted small">Reference only. Remote updates leave the contract and acceptance unchanged.</p>
+            {canChange ? <form method="post" action={here + '/linear'}>
+              <Hidden name="request_id" value={randomUUID()} />
+              <Hidden name="expected_version" value={ctx.version} />
+              <Hidden name="ref_id" value={live.id} />
+              {linear ? <button class="btn btn-sm" name="action" value="refresh">Read latest issue</button> : null}{' '}
+              <button class="btn btn-sm" name="action" value="detach">Detach Linear issue</button>
+            </form> : null}
+          </div>
+        ) : live ? (
           <LiveExternal record={live} ctx={ctx} canChange={canChange} state={state} refused={refused} />
         ) : (
           <p class="small muted wk-tight">This work is not tied to a tracker record.</p>
         )}
+        {!live && canChange && linear && state !== 'cancelled' ? (
+          <details><summary>Link a Linear issue</summary>
+            <form method="post" action={here + '/linear'}>
+              <Hidden name="request_id" value={randomUUID()} />
+              <Hidden name="expected_version" value={ctx.version} />
+              <Hidden name="action" value="link" />
+              <label>Issue in {linear}<input class="in" name="identifier" placeholder="ENG-42" required maxlength={250} /></label>
+              <button class="btn btn-sm">Link as reference</button>
+            </form>
+          </details>
+        ) : null}
         {!live && canChange && state !== 'cancelled' ? (
           <details open={refused?.formId === 'ext-attach'}>
             <summary>Tie it to a GitHub issue</summary>
@@ -3230,18 +3572,49 @@ function LiveExternal({
 // The decision.
 // ---------------------------------------------------------------------------
 
-/**
- * Would a human check passed in the decision make this criterion pass: its
- * rule has a human check selector and nothing else in it stands in the way
- * (`all`: every other selector passes; `any`: no other selector fails, since a
- * fail anywhere is the criterion's result). The decision reads the evidence
- * again after the check, so this is what accepting in the same form can do.
- */
-function humanCheckCanPass(readiness: Rec | undefined): boolean {
-  const selectors: Rec[] = readiness?.selectors ?? [];
-  if (!selectors.some((s) => s.source === 'human_check')) return false;
-  const others = selectors.filter((s) => s.source !== 'human_check');
-  return readiness?.mode === 'any' ? !others.some((s) => s.result === 'fail') : others.every((s) => s.result === 'pass');
+function ReviewPath({ page, template, checkId, readiness, decidedCurrent }: {
+  page: DetailProps;
+  template: WorkCheckTemplate;
+  checkId: string;
+  readiness: Rec;
+  decidedCurrent: boolean;
+}) {
+  const { work } = page;
+  const accepted = work.state === 'accepted';
+  const closed = work.archived || work.state === 'cancelled';
+  const delivered = Boolean(readiness.delivery_id && readiness.delivery_spec_revision === work.spec_revision &&
+    (accepted || (work.state === 'in_review' && !decidedCurrent)));
+  const rows: Rec[] = readiness.criteria;
+  const check = rows.find((row) => row.id === checkId);
+  const passed = delivered && check?.result === 'pass';
+  const remaining = rows.filter((row) => row.id !== checkId && row.required &&
+    row.result !== 'pass' && !humanCheckCanPass(row));
+  const evidence = passed && !remaining.length && !work.flags?.blocked;
+  const current = closed || accepted ? -1 : !delivered ? 0 : !passed ? 1 : !evidence ? 2 : 3;
+  const stages = [
+    { name: 'Delivery', done: delivered, text: delivered ? 'Submitted' : decidedCurrent ? 'Needs a new delivery' : 'Awaiting delivery' },
+    { name: template.kind === 'ci_review_v1' ? `Provider CI · ${template.subject}` : 'Versioned artifact · agent report',
+      done: passed, text: delivered ? RESULT_LABEL[check?.result] ?? 'Unknown' : 'Waiting' },
+    { name: 'Required evidence', done: evidence,
+      text: !passed ? 'Waiting' : work.flags?.blocked ? 'Blocked' : remaining.length ? `${remaining.length} outstanding` : 'Ready for a person' },
+    { name: 'Human decision', done: accepted && !work.flags?.acceptance_stale,
+      text: accepted ? work.flags?.acceptance_stale ? 'Acceptance stale' : 'Accepted' : evidence ? work.acceptor ?? 'Awaiting a person' : 'Acceptance locked' },
+  ];
+  return (
+    <section class="card card-pad wk-prose" id="review-path">
+      <h2 class="wk-h">Review template · revision {work.spec_revision}</h2>
+      <ol class="wk-review-path">
+        {stages.map((stage, index) => (
+          <li aria-current={current === index ? 'step' : undefined} data-passed={stage.done ? 'yes' : undefined}>
+            <b>{index + 1}. {stage.name}</b><div class="small">{stage.text}</div>
+          </li>
+        ))}
+      </ol>
+      {closed ? <p class="small muted wk-tight">The work is closed.</p> : current === 1 && check?.reasons?.length ? (
+        <p class="small wk-tight">{REASON_TEXT[check.reasons[0]] ?? 'Review the failed check before accepting this delivery.'}</p>
+      ) : null}
+    </section>
+  );
 }
 
 function DecisionPanel({
@@ -3271,6 +3644,9 @@ function DecisionPanel({
   // not a reason to say accepting is refused.
   const byCheck = notPassing.filter((c) => humanCheckCanPass(byCriterion.get(c.id)));
   const unmet = notPassing.filter((c) => !byCheck.includes(c));
+  const waitingForTemplate = Boolean(p.checkTemplate &&
+    (!p.managedCheckId || byCriterion.get(p.managedCheckId)?.result !== 'pass' || unmet.length));
+  const acceptLocked = waitingForTemplate || Boolean(p.checkTemplate && work.flags?.blocked);
   const one = (n: number, singular: string, plural: string) => (n === 1 ? singular : plural);
   // With more evidence than the review lists, "shown here" would say the
   // decision rests on fewer rows than the manifest it is bound to holds.
@@ -3333,7 +3709,9 @@ function DecisionPanel({
           <Hidden name="evidence_epoch" value={String(evidence.evidence_epoch)} />
           <Hidden name="evidence_manifest_hash" value={String(evidence.evidence_manifest_hash)} />
 
-          {humanChecks.length ? (
+          {waitingForTemplate ? (
+            <p class="small wk-tight">Human review opens once the required evidence passes. You can still request changes.</p>
+          ) : humanChecks.length ? (
             <fieldset class="wk-crit">
               <legend>Human checks</legend>
               <p class="small muted wk-tight">
@@ -3389,10 +3767,10 @@ function DecisionPanel({
 
           <fieldset class="wk-crit">
             <legend>Decision</legend>
-            <label class="wk-check">
+            {!acceptLocked ? <label class="wk-check">
               <input type="radio" name="decision" value="accept" required checked={typed.v(id, 'decision', '') === 'accept'} />
               Accept this delivery
-            </label>
+            </label> : null}
             <label class="wk-check">
               <input type="radio" name="decision" value="request_changes" required checked={typed.v(id, 'decision', '') === 'request_changes'} />
               Request changes

@@ -14,12 +14,14 @@ export const SITE_DESCRIPTION =
 export const Head = ({
   title,
   description,
+  inbox = false,
   themeColor = '#fbfbf9',
 }: {
   title?: string;
   description?: string;
   /** The browser chrome's colour; a dark page says so, or the address bar stays pale. */
   themeColor?: string;
+  inbox?: boolean;
 }) => (
   <head>
     <meta charset="utf-8" />
@@ -33,6 +35,11 @@ export const Head = ({
     {/* The console must render on restricted/offline networks: no third-party
         font stylesheet. The faces come from this origin (ui/assets.ts). */}
     <link rel="icon" type="image/svg+xml" href={FAVICON_URL} />
+    {inbox && <>
+      <link rel="manifest" href="/app/inbox/manifest.webmanifest" />
+      <link rel="apple-touch-icon" href="/app/inbox/icon-512.png" />
+      <meta name="apple-mobile-web-app-capable" content="yes" />
+    </>}
     {/* Fetched in parallel with the stylesheet that names it, instead of after. */}
     <link rel="preload" href={FONT_SANS_URL} as="font" type="font/woff2" crossorigin="anonymous" />
     <link rel="stylesheet" href={CSS_URL} />

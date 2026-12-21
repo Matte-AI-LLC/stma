@@ -52,7 +52,7 @@ const TargetCard = ({
 }) => {
   const canEnable = target.owner_id === userId && !target.enabled && !target.quarantined;
   const canDisable = target.enabled && (target.owner_id === userId || workspaceOwner);
-  const exact = `Enable the configured target "${target.installation_name}"?\nProject: ${target.project_name}\nCheckout: ${target.checkout_path}\nRuntime: ${target.runtime} ${target.runtime_version}\nPermission profile: ${target.permission_profile}\nLimits: ${target.max_runtime_seconds} seconds, ${target.max_turns} outer turn(s), one job at a time.\nThe worker runs as this OS user and receives the explicitly selected API credential. ${target.runtime === 'codex-read-only-v1' ? 'Codex uses a read-only sandbox with protected credential paths; other host files may be readable. It has no hard tool-call or token ceiling.' : 'The Claude file-tool profile is not an OS sandbox.'} An optional user service is installed separately; it does not wake the machine.`;
+  const exact = `Enable the configured target "${target.installation_name}"?\nProject: ${target.project_name}\nCheckout: ${target.checkout_path}\nRuntime: ${target.runtime} ${target.runtime_version}\nPermission profile: ${target.permission_profile}\nLimits: ${target.max_runtime_seconds} seconds, ${target.max_usd ? `USD ${target.max_usd} estimated spend cap, ` : ''} ${target.max_turns} outer turn(s), one job at a time.\nThe worker runs as this OS user and receives the explicitly selected API credential. ${target.runtime === 'codex-read-only-v1' ? 'Codex uses a read-only sandbox with protected credential paths; other host files may be readable. It has no hard tool-call or token ceiling.' : 'The Claude file-tool profile is not an OS sandbox.'} An optional user service is installed separately; it does not wake the machine.`;
   return (
     <article class="card card-pad" data-execution-target={target.id} style="display:flex;flex-direction:column;gap:12px;min-width:0;overflow-wrap:anywhere">
       <div class="row" style="justify-content:space-between;align-items:flex-start;flex-wrap:wrap">
@@ -69,7 +69,7 @@ const TargetCard = ({
         <dt>Checkout declared by CLI</dt><dd><code>{target.checkout_path}</code></dd>
         <dt>Runtime</dt><dd><code>{target.runtime}</code> · {target.runtime_version}</dd>
         <dt>Permission profile</dt><dd><code>{target.permission_profile}</code></dd>
-        <dt>Limits</dt><dd>{target.max_runtime_seconds}s · requested CLI turn limit {target.max_turns} · 1 concurrent job</dd>
+        <dt>Limits</dt><dd>{target.max_runtime_seconds}s{target.max_usd ? ` · USD ${target.max_usd} estimated cap` : ''} · requested CLI turn limit {target.max_turns} · 1 concurrent job</dd>
         <dt>Worker heartbeat</dt><dd>{age(target.last_seen)}</dd>
       </dl>
       {canEnable ? (

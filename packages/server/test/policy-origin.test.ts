@@ -25,6 +25,32 @@ const rules = (key: string, doc = policyOrigins(workspace, project)) =>
   doc.sections.find((section) => section.key === key)!.rules;
 
 describe('policyOrigins', () => {
+  it('keeps old documents unchanged and applies the stricter explicit handoff mode', () => {
+    const base = policyDocumentSchema.parse({});
+    const inherited = mergePolicyDocuments(base, base).environment;
+    expect(inherited).toStrictEqual({ requiredEnvVarNames: [], runtimes: {} });
+    const team = policyDocumentSchema.parse({
+      environment: { handoffMode: 'strict', handoffRequired: ['fixtures:tests/users.json'] },
+    });
+    const relaxed = policyDocumentSchema.parse({
+      environment: { handoffMode: 'advisory', handoffRequired: ['fixtures:tests/users.json', 'timezone'] },
+    });
+    const exact = policyDocumentSchema.parse({ environment: { handoffMode: 'reproducible' } });
+    expect(mergePolicyDocuments(base, relaxed).environment.handoffMode).toBe('advisory');
+    expect(mergePolicyDocuments(team, relaxed).environment).toMatchObject({
+      handoffMode: 'strict',
+      handoffRequired: ['fixtures:tests/users.json', 'timezone'],
+    });
+    expect(mergePolicyDocuments(team, exact).environment.handoffMode).toBe('reproducible');
+    expect(mergePolicyDocuments(exact, team).environment.handoffMode).toBe('reproducible');
+    expect(rules('handoffMode', policyOrigins(team, relaxed))).toEqual([{ text: 'strict', origin: 'workspace' }]);
+    expect(rules('handoffMode', policyOrigins(team, exact))).toEqual([{ text: 'reproducible', origin: 'project' }]);
+    expect(rules('handoffRequired', policyOrigins(team, relaxed))).toEqual([
+      { text: 'fixtures:tests/users.json', origin: 'workspace' },
+      { text: 'timezone', origin: 'project' },
+    ]);
+  });
+
   it('lists exactly the rules the merge serves, no more and no fewer', () => {
     const merged = mergePolicyDocuments(workspace, project);
     const text = (key: string) => rules(key).map((rule) => rule.text);

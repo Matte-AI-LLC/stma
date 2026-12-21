@@ -47,6 +47,15 @@ describe('shared canonical fingerprint', () => {
 });
 
 describe('managed policy block', () => {
+  it('includes required handoff inputs with the default or explicit mode', () => {
+    const doc = policyDocumentSchema.parse({ environment: { handoffRequired: ['fixtures:orders.json'] } });
+    const block = managedPolicyBlock(doc, 'abc');
+    expect(block).toContain('Check mode: strict');
+    expect(block).toContain('Required input: fixtures:orders.json');
+    doc.environment.handoffMode = 'reproducible';
+    expect(managedPolicyBlock(doc, 'xyz')).toContain('Check mode: reproducible');
+  });
+
   it('renders protected paths and environment expectations for every target', () => {
     const block = managedPolicyBlock(sampleDocument(), 'abcdef0123456789');
     expect(block.startsWith('<!-- STMA:BEGIN managed policy -->\n')).toBe(true);

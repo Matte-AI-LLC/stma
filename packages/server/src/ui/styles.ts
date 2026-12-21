@@ -1,10 +1,64 @@
+import { connectionCss } from './connectionFlow';
 import { siteCss } from './siteStyles';
+import { workCss } from './workStyles';
 
 /**
  * Design system from the Claude Design project "Agent Bridge.dc.html":
  * Geist / Geist Mono, light theme, green accent #00915A, dark app nav & command blocks.
  */
 export const css = /* css */ `
+${connectionCss}
+.ib { min-height:100dvh; background:#f8f9f6; color:#161b18; margin:0; }
+.ib .ib-width { width:min(100% - 36px,660px); margin-inline:auto; overflow-wrap:anywhere; }
+.ib header { background:#fff; border-bottom:1px solid var(--line); }
+.ib header div, .ib-top, .ib-label, .ib-pair { display:flex; justify-content:space-between; gap:14px; align-items:center; }
+.ib header div { min-height:58px; padding-top:env(safe-area-inset-top); }
+.ib header a, .ib-back { display:inline-flex; align-items:center; min-height:44px; color:var(--green-ink); }
+.ib main { padding:28px 0 calc(42px + env(safe-area-inset-bottom)); }
+.ib h1 { font-size:clamp(24px,5.2vw,32px); line-height:1.18; letter-spacing:-.035em; margin:6px 0; }
+.ib h2 { margin:6px 0; font-size:17px; font-weight:600; line-height:1.35; }
+.ib p { line-height:1.55; margin:8px 0 16px; }
+.ib .btn { min-height:44px; height:auto; white-space:normal; text-align:center; padding:9px 16px; }
+.ib .btn-primary { background:var(--green-strong); }
+.ib-tabs { display:flex; flex-wrap:wrap; gap:4px; margin-bottom:14px; }
+.ib-tabs a { padding:10px 11px; min-height:42px; border-radius:9px; color:var(--txt-2); font-size:14px; display:flex; align-items:center; gap:5px; }
+.ib-tabs a[aria-current] { color:#fff; background:#18352b; font-weight:600; }
+.ib-tabs span { font-variant-numeric:tabular-nums; }
+.ib-list, .ib-panel { background:white; border:1px solid var(--line); border-radius:14px; margin-bottom:16px; }
+.ib-item { display:grid; grid-template-columns:minmax(0,1fr) 15px; align-items:center; gap:12px; color:inherit; padding:20px 22px; }
+.ib-item:not(:last-child) { border-bottom:1px solid var(--line); }
+.ib-item:hover, .ib-item:focus-visible { background:#f3f9f5; color:inherit; text-decoration:none; }
+.ib-next { font-size:28px; color:var(--green-strong); }
+.ib-meta, .ib-label, .ib-label time { font-size:13px; color:var(--txt-2); }
+.ib-label span { color:var(--green-ink); font-size:12px; font-weight:650; }
+.ib-panel, .ib-empty { padding:20px 22px; }
+.ib-panel summary { cursor:pointer; padding:10px 0; font-weight:600; }
+.ib details.ib-panel { padding-block:12px; }
+.ib-artifact, .ib-criterion { padding:12px 0; border-top:1px solid var(--line); }
+.ib-artifact code { white-space:normal; word-break:break-all; }
+.ib-criterion p { margin:5px 0; }
+.ib-changes { margin-top:10px; }
+.ib-changes ul { padding:10px 12px 10px 30px; margin:8px 0 0; color:#774107; border-radius:8px; background:#fff5e6; }
+.ib-changes a { display:inline-flex; min-height:44px; align-items:center; }
+.ib-quote { white-space:pre-wrap; padding:12px 14px; border-left:3px solid var(--green-border); background:#f7f8f5; }
+.ib-facts { display:grid; grid-template-columns:94px minmax(0,1fr); gap:10px; }
+.ib-facts dt { color:var(--txt-2); }
+.ib-facts dd { margin:0; }
+.ib-form { display:flex; flex-direction:column; gap:14px; }
+.ib-consent { display:flex; align-items:flex-start; gap:10px; cursor:pointer; }
+.ib-consent input { width:19px; height:19px; flex-shrink:0; margin:2px 0; accent-color:var(--green-strong); }
+.ib-form textarea.in { min-height:132px; resize:vertical; margin-top:8px; }
+.ib .in { width:100%; min-width:0; font-size:16px; }
+.ib-pair { margin:10px 0; }
+.ib-pair span { flex:1; min-width:0; }
+.ib-pair .btn { flex-shrink:0; }
+@media (max-width:520px) {
+  .ib .ib-width { width:calc(100% - 28px); }
+  .ib main { padding-top:16px; }
+  .ib-item, .ib-panel, .ib-empty { padding:16px; }
+  .ib-tabs { display:grid; grid-template-columns:1fr 1fr; gap:6px; }
+  .ib-tabs a { justify-content:space-between; min-height:44px; border:1px solid var(--line); }
+}
 /* Product-flow layouts share the live console, never the design prototype runtime. */
 .flow-section { padding:24px; border-bottom:1px solid var(--line); min-width:0; }
 .flow-section h2 { margin:0 0 12px; font-size:15px; font-weight:600; }
@@ -1673,6 +1727,15 @@ details:not(.fold-card, .rail-ws, .rail-me, .answerfold, .pick) > summary:not(.r
 .wk-h { margin: 8px 0 0; font: 600 15px/1.3 var(--sans); }
 .wk-h3 { margin: 12px 0 4px; font: 600 11px/1.3 var(--sans); letter-spacing: .08em; text-transform: uppercase; color: var(--mut); }
 .wk-h3:first-child { margin-top: 0; }
+.wk-report { display:block; border:1px solid var(--line); border-radius:10px; padding:16px; font-size:14px; line-height:1.5; overflow-wrap:anywhere; min-width:0; }
+.wk-report.wk-stack { display:flex; gap:8px; }
+.wk-report pre { max-width:100%; white-space:pre-wrap; overflow-wrap:anywhere; }
+.wk-report summary, #attempts summary { cursor:pointer; font-weight:550; }
+.wk-attempts { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(232px,100%),1fr)); gap:12px; }
+.wk-attempt { border:1px solid var(--line); border-radius:10px; padding:14px; overflow-wrap:anywhere; min-width:0; }
+.wk-attempt dl { display:grid; grid-template-columns:auto minmax(0,1fr); gap:9px 14px; margin:16px 0 0; }
+.wk-attempt dt { color:var(--txt-2); }
+.wk-attempt dd { margin:0; font-variant-numeric:tabular-nums; }
 .wk-tight { margin: 0; }
 .wk-pad { padding-left: 18px; padding-right: 18px; }
 .wk-text { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; max-width: var(--measure); }
@@ -1714,4 +1777,4 @@ details:not(.fold-card, .rail-ws, .rail-me, .answerfold, .pick) > summary:not(.r
   .wk-facts { grid-template-columns: 84px minmax(0, 1fr); }
   .wk-tabbar { padding: 12px 16px 0; }
 }
-` + siteCss;
+` + siteCss + workCss;

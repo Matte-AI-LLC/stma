@@ -1,5 +1,6 @@
 import { z } from 'zod/v3';
-import { CLAIM_ACCESS_MODES, CLAIM_RESOURCE_TYPES } from './agents';
+import { CLAIM_ACCESS_MODES, CLAIM_RESOURCE_TYPES, claimIntentHelp, symbolOperationSchema, validClaimIntent } from './agents';
+import { deliveryIntegritySchema } from './deliveryIntegrity';
 
 /**
  * Native Work: a durable unit of work that outlives the agents, runs, sessions
@@ -276,8 +277,33 @@ export const workContextRefSchema = z.discriminatedUnion('kind', [
 ]);
 export type WorkContextRef = z.infer<typeof workContextRefSchema>;
 
+/** Built-in, versioned review sequences. A patch must explicitly send null to retire one. */
+export const workCheckTemplateSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('ci_review_v1'), provider: z.enum(['github', 'azure-devops']), subject: required(200) }).strict(),
+  z.object({ kind: z.literal('artifact_review_v1') }).strict(),
+]);
+export type WorkCheckTemplate = z.infer<typeof workCheckTemplateSchema>;
+
+/**
+ * A human check is recorded with the decision. For an all-rule the other
+ * selectors must already pass. For an any-rule a single failure still wins.
+ * The console and the decision endpoint use the same readiness test.
+ */
+export function humanCheckCanPass(readiness?: {
+  mode?: 'all' | 'any';
+  selectors?: readonly { source: string; result: string }[];
+}): boolean {
+  const selectors = readiness?.selectors ?? [];
+  if (!selectors.some((s) => s.source === 'human_check')) return false;
+  const others = selectors.filter((s) => s.source !== 'human_check');
+  return readiness?.mode === 'any' ? !others.some((s) => s.result === 'fail') : others.every((s) => s.result === 'pass');
+}
+
 export const workAcceptancePolicySchema = z
-  .object({ require_independent_acceptor: z.boolean().default(false) })
+  .object({
+    require_independent_acceptor: z.boolean().default(false),
+    check_template: workCheckTemplateSchema.nullable().optional(),
+  })
   .strict();
 export type WorkAcceptancePolicy = z.infer<typeof workAcceptancePolicySchema>;
 
@@ -306,7 +332,8 @@ export const workContractPatchSchema = z
     risk_tier: z.enum(WORK_RISK_TIERS).optional(),
     artifact_kind: z.enum(WORK_ARTIFACT_KINDS).nullable().optional(),
     context_refs: z.array(workContextRefSchema).max(WORK_LIMITS.contextRefs).optional(),
-    acceptance_policy: workAcceptancePolicySchema.optional(),
+    // Setting a template alone must preserve any existing independence rule.
+    acceptance_policy: workAcceptancePolicySchema.extend({ require_independent_acceptor: z.boolean().optional() }).optional(),
   })
   .strict();
 export type WorkContractPatch = z.infer<typeof workContractPatchSchema>;
@@ -443,8 +470,10 @@ export const workAssignClaimSchema = z
     type: z.enum(CLAIM_RESOURCE_TYPES),
     key: z.string().min(1).max(300),
     access: z.enum(CLAIM_ACCESS_MODES).default('write'),
+    operation: symbolOperationSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine((c) => validClaimIntent(c.type, c.key, c.access, c.operation), claimIntentHelp);
 
 export const workAssignPayloadSchema = z
   .object({
@@ -546,6 +575,9 @@ export const workArtifactSchema = z.discriminatedUnion('kind', [
       repository_identity: required(300),
       commit_sha: z.string().regex(HEX_SHA, 'a full commit SHA'),
       checkpoint_id: UUID.optional(),
+      integrity: deliveryIntegritySchema.optional().describe(
+        'Optional local change report from stma verify for this repository and commit. Never send a patch or source text.',
+      ),
       branch: text(300).optional(),
       note: text(WORK_LIMITS.artifactNoteChars).optional(),
     })
@@ -605,6 +637,7 @@ export const workSubmitSchema = workEnvelopeSchema
     evidence: z.array(workEvidenceInputSchema).max(WORK_LIMITS.criteria * 4).default([]),
     /** The run that produced it, when there is one. Must be the caller's own run on this work. */
     run_id: UUID.optional(),
+    generation: z.number().int().nonnegative().optional(),
     note: text(WORK_LIMITS.reasonChars).optional(),
   })
   .strict();
@@ -687,6 +720,7 @@ export type WorkContextSection = (typeof WORK_CONTEXT_SECTIONS)[number];
 export const WORK_ERROR_CODES = [
   'NOT_FOUND',
   'FORBIDDEN',
+  'STALE_GENERATION',
   'INVALID_INPUT',
   'VERSION_CONFLICT',
   'REQUEST_ID_REUSED',
@@ -706,6 +740,7 @@ export type WorkErrorCode = (typeof WORK_ERROR_CODES)[number];
 export const WORK_ERROR_STATUS: Readonly<Record<WorkErrorCode, number>> = {
   NOT_FOUND: 404,
   FORBIDDEN: 403,
+  STALE_GENERATION: 409,
   INVALID_INPUT: 400,
   VERSION_CONFLICT: 409,
   REQUEST_ID_REUSED: 409,

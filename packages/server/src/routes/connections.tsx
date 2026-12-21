@@ -46,6 +46,7 @@ import { setManagesAccess } from '../domain/accessManagement';
 import { accessHygiene, USE_WINDOW_DAYS, type HygieneSuggestion } from '../domain/accessHygiene';
 import { launchForViewer } from '../domain/collaboration';
 import { connectionPairings, setCompanion, type ConnectionPairing } from '../domain/companions';
+import { connectionCheckTargets, existingClients } from '../domain/connectionChecks';
 import {
   CONTACT_SOURCE_LABEL,
   connectionKind,
@@ -76,17 +77,18 @@ import {
   parseEntry,
   type Entry,
 } from '../lib/entry';
+import { effectiveLimits } from '../lib/entitlements';
 import { fmtDate, timeAgo } from '../lib/format';
 import { grantLabel, type TokenScope } from '../lib/grants';
 import { isCanonicalUuid } from '../lib/ids';
 import { logLine } from '../lib/log';
-import { mcpConnectPrompt, mcpServerAlias } from '../lib/mcpConnectPrompt';
 import { launchPrompts } from '../lib/quickStart';
 import { ensureRail } from '../lib/rail';
 import { connectionsHref, sectionHref } from '../lib/scope';
 import { analystCredentialIssued, membershipUser } from '../lib/securityHooks';
 import type { AppEnv, User } from '../types';
-import { ConnectCheckoutForm, ConnectCommand } from '../ui/ConnectAgent';
+import { ConnectCheckoutForm, ConnectCommand, ConnectionPicker, PickMethod, ChatSetup } from '../ui/ConnectAgent';
+import { ConnectionCheck, type CheckTargets } from '../ui/ConnectionCheck';
 import { Band, PageHead, teamTrail, type Crumb } from '../ui/Console';
 import { ConnectionStatus } from '../ui/ConnectionStatus';
 import { FirstExchange } from '../ui/FirstExchange';
@@ -133,7 +135,7 @@ const PENDING_ROWS = 50;
 /** Local-adapter commands are per project; past this the page links to Projects. */
 const ADAPTER_PROJECT_LINKS = 12;
 
-type Workspace = { id: string; slug: string; name: string; role: string };
+type Workspace = { id: string; slug: string; name: string; role: string; plan: string | null };
 type ProjectRef = { id: string; slug: string; name: string; repositoryIdentity: string | null };
 type Launch = typeof launchAttempts.$inferSelect;
 type TokenRow = typeof tokens.$inferSelect;
@@ -174,7 +176,7 @@ async function workspaceProjects(db: Db, teamId: string): Promise<ProjectRef[]> 
 
 async function memberWorkspaces(db: Db, userId: string): Promise<Workspace[]> {
   return db
-    .select({ id: teams.id, slug: teams.slug, name: teams.name, role: memberships.role })
+    .select({ id: teams.id, slug: teams.slug, name: teams.name, role: memberships.role, plan: teams.plan })
     .from(teams)
     .innerJoin(memberships, eq(memberships.teamId, teams.id))
     .where(membershipUser(userId))
@@ -355,11 +357,8 @@ async function completedHandoffFor(db: Db, launch: Launch): Promise<string | und
   return row?.sessionId;
 }
 
-const StepHead = ({ id, n, title, note }: { id: string; n: number; title: string; note: string }) => (
+const SectionHead = ({ id, title, note }: { id: string; title: string; note: string }) => (
   <header class="conn-head" id={id}>
-    <span class="conn-n" aria-hidden="true">
-      {n}
-    </span>
     <div>
       <h2>{title}</h2>
       <p>{note}</p>
@@ -818,6 +817,11 @@ interface PageProps {
   devices: Map<string, string>;
   pairings: Map<string, ConnectionPairing>;
   states: Map<string, ConnectionState>;
+  checks: CheckTargets;
+  policyAvailable: boolean;
+  existing: Awaited<ReturnType<typeof existingClients>>;
+  showConnections: boolean;
+  showTest: boolean;
   pending: Awaited<ReturnType<typeof pendingSetups>>;
   launch?: Launch;
   identities: Awaited<ReturnType<typeof launchIdentities>>;
@@ -873,13 +877,22 @@ const ConnectionsPage = (props: PageProps) => {
   const refusedTerminal = answer.refused?.terminal ? answer.refused.typed : undefined;
   const refusedLegacy = answer.refused && !answer.refused.terminal ? answer.refused.typed : undefined;
   const promptScope = {
+    baseUrl,
     teamSlug: team.slug,
     projectSlug: project?.slug,
     projectName: project?.name,
   };
-  const mcpAlias = mcpServerAlias(promptScope);
-  const codexConnectPrompt = mcpConnectPrompt({ baseUrl, client: 'codex', ...promptScope });
-  const claudeConnectPrompt = mcpConnectPrompt({ baseUrl, client: 'claude-code', ...promptScope });
+  const result = Boolean(issued || answer.legacyToken || answer.analystToken);
+  const refusedClient = typedString(refusedTerminal, 'client') === 'codex' ? 'codex' : 'claude-code';
+  const checks = props.checks.filter(row => states.get(row.tokenId)?.kind === 'agent');
+  const checkLinks = new Map(checks.map((row) => [row.tokenId, {
+    href: project?.repositoryIdentity && props.policyAvailable ? '#check-' + row.installationId : '#verify',
+    at: row.receipt?.lastAt ?? null,
+  }]));
+  const initial = result ? 'result' : refusedTerminal ? refusedClient + '-terminal' :
+    refusedLegacy ? 'legacy' : props.executionDetail ? 'managed' : props.showTest ? 'test' :
+      props.showConnections ? 'connections' : 'connect';
+  const refresh = connectionsHref(team.slug, issued?.project?.slug ?? project?.slug);
   const agentsHome = project ? sectionHref(team.slug, project.slug, 'agents') : null;
   const trail: Crumb[] = project
     ? teamTrail(
@@ -952,8 +965,8 @@ const ConnectionsPage = (props: PageProps) => {
           title="Agent connections"
           sub={
             project
-              ? `Connect an agent to ${project.name}, test two agents together, and manage your connections that can work in this project.`
-              : `Connect your agents to ${team.name}, test two of them together, and manage your connections that can work here.`
+              ? `${team.name} / ${project.name} · ${baseUrl}`
+              : `${team.name} · ${baseUrl}`
           }
           actions={
             agentsHome ? (
@@ -985,747 +998,676 @@ const ConnectionsPage = (props: PageProps) => {
       }
       keysNote={`${live} connection${live === 1 ? '' : 's'} of yours can work here · agents and machines are not seats`}
     >
-      <nav class="section-jump" aria-label="Agent connections sections">
-        <a href="#claude-app">Claude app</a>
-        <a href="#chatgpt">ChatGPT</a>
-        <a href="#grok-bot">Grok Bot</a>
-        <a href="#connect">Connect an agent</a>
-        <a href="#test">
-          Test <span>{launchState(launch, includesConsole(props.identities))}</span>
-        </a>
-        <a href="#managed-execution">Managed execution</a>
-        <a href="#connections">
-          Your connections <span>{live}</span>
-        </a>
-      </nav>
+      <div class="cx-flow" id="two-ways-in">
+        <nav class="section-jump" aria-label="Agent connections sections">
+          <a href={result ? pageHref + '#connect' : '#connect'}>Connect an agent</a>
+          <a href={pageHref + '#verify'} data-check-refresh="">Verify in your chat</a>
+          <a href={result ? pageHref + '#test' : '#test'}>
+            Test <span>{launchState(launch, includesConsole(props.identities))}</span>
+          </a>
+          <a href={result ? pageHref + '#managed-execution' : '#managed-execution'}>Managed execution</a>
+          <a href={result ? pageHref + '#connections' : '#connections'}>
+            Your connections <span>{live}</span>
+          </a>
+        </nav>
 
-      {terminalCommand && issued ? (
-        <ConnectCommand
-          command={terminalCommand}
-          agent={issued.enrollment.name}
-          device={issued.enrollment.deviceLabel}
-          client={issued.enrollment.clientType as AgentClientType}
-          scope={issued.enrollment.scope as TokenScope}
-          teamSlug={issued.team?.slug}
-          projectName={issued.project?.name}
-        />
-      ) : null}
+        {result ? <section class="cx-panel" data-initial="">
+          {terminalCommand && issued ? (
+            <ConnectCommand
+              command={terminalCommand}
+              expires={issued.enrollment.expiresAt.getTime()}
+              agent={issued.enrollment.name}
+              device={issued.enrollment.deviceLabel}
+              client={issued.enrollment.clientType as AgentClientType}
+              scope={issued.enrollment.scope as TokenScope}
+              teamSlug={issued.team?.slug}
+              projectName={issued.project?.name}
+            />
+          ) : null}
 
-      {setupPrompt && issued ? (
-        <div class="reveal" id="setup-prompt">
-          <div class="reveal-head">
-            <span class="ic">✓</span>
-            <div>
-              <div class="reveal-title">Setup prompt ready</div>
-              <div class="reveal-sub">
-                Legacy fallback: paste the whole block into exactly one agent on the named machine.
-                Its enrollment code is shown only now, expires in {AGENT_ENROLLMENT_TTL_MINUTES}{' '}
-                minutes and can be used once. The agent will present one redacted disclosure and
-                ask once before connecting. After yes, it consumes the embedded code automatically;
-                you do not enter it again.
+          {setupPrompt && issued ? (
+            <div class="reveal" id="setup-prompt">
+              <div class="reveal-head">
+                <span class="ic">✓</span>
+                <div>
+                  <div class="reveal-title">Setup prompt ready</div>
+                  <div class="reveal-sub">
+                    Legacy fallback: paste the whole block into exactly one agent on the named machine.
+                    Its enrollment code is shown only now, expires in {AGENT_ENROLLMENT_TTL_MINUTES}{' '}
+                    minutes and can be used once. The agent will present one redacted disclosure and
+                    ask once before connecting. After yes, it consumes the embedded code automatically;
+                    you do not enter it again.
+                  </div>
+                </div>
+              </div>
+              <div class="cmd setup-prompt">
+                <code>{setupPrompt}</code>
+                <button class="copybtn solid" type="button" data-copy={setupPrompt} data-check-expires={issued.enrollment.expiresAt.getTime()}>
+                  Copy prompt
+                </button>
+              </div>
+              <div class="small" style="color:var(--green-ink)">
+                Enforced access:{' '}
+                <b>
+                  {grantLabel({
+                    scope: issued.enrollment.scope as TokenScope,
+                    teamSlug: issued.team?.slug ?? null,
+                    projectName: issued.project?.name ?? null,
+                  })}
+                </b>
+              </div>
+              <p class="small m0">
+                The MCP entry is persistent user-level configuration, so it is available to this client
+                across repositories; server access remains limited to the enforced access above. Assume
+                the resulting credential has no automatic expiry unless redemption reports one. Revoke
+                server access below, then remove the local entry and reload the client to disconnect
+                fully. If redemption succeeds but validation or the local config write fails, the helper
+                automatically revokes that just-minted connection instead of leaving unused access
+                active. Once the agent confirms <code>whoami</code>, <a href="#test">test it</a> with a
+                second agent.
+              </p>
+            </div>
+          ) : null}
+
+          {answer.legacyToken ? (
+            <div class="reveal">
+              <div class="reveal-head">
+                <span class="ic">!</span>
+                <div>
+                  <div class="reveal-title">Legacy personal token created</div>
+                  <div class="reveal-sub">
+                    This backward-compatible token reaches all of your current memberships and is shown
+                    once. New agent connections should use the forms on this page.
+                  </div>
+                </div>
+              </div>
+              <div class="cmd">
+                <code>{answer.legacyToken}</code>
+                <button class="copybtn solid" type="button" data-copy={answer.legacyToken}>
+                  Copy token
+                </button>
               </div>
             </div>
+          ) : null}
+
+          {answer.analystToken ? (
+            <div class="reveal"><div class="reveal-title">Read-only analyst credential created</div>
+              <p>Copy it now; it will not be shown again. Use it as a Bearer credential at {baseUrl}/mcp. It can read the selected project until revoked or access is lost.</p>
+              <div class="cmd"><code>{answer.analystToken}</code><button class="copybtn solid" type="button" data-copy={answer.analystToken}>Copy token</button></div>
+            </div>
+          ) : null}
+          <div class="row">
+            {issued ? <a class="btn" href={refresh + '#verify'}>After setup, verify in your chat</a> : null}
+            <a href={pageHref + '#connect'}>Start over</a>
           </div>
-          <div class="cmd setup-prompt">
-            <code>{setupPrompt}</code>
-            <button class="copybtn solid" type="button" data-copy={setupPrompt}>
-              Copy prompt
-            </button>
+        </section> : null}
+        <section class="cx-panel">
+          <a href="#connect">← Change application</a>
+          <details class="card fold-card" id="analyst-credential">
+            <summary class="card-head"><div><div class="card-title">Read-only analyst credential</div><div class="card-note">A project-scoped credential for Work analysis.</div></div></summary>
+            <div class="card-pad">
+              <p>Read Work items and bounded context through MCP. This credential cannot modify project data or use the REST API. It follows your current access and can be revoked below.</p>
+              {scope.projects.length ? <form class="authform" method="post" action="/app/tokens">
+                {back}<input type="hidden" name="mode" value="analyst" />
+                <div class="field"><label for="analyst-name">Credential name</label><input class="in" id="analyst-name" name="name" maxlength={80} required /></div>
+                <div class="field"><label for="analyst-project">Project</label><select class="in" id="analyst-project" name="analyst_project" required>{scope.projects.map((p) => <option value={p.id} selected={p.id === project?.id}>{p.name}</option>)}</select></div>
+                <button class="btn" type="submit">Create analyst credential</button>
+              </form> : <p>Create a project first.</p>}
+            </div>
+          </details>
+        </section>
+
+        <section class="cx-panel card card-pad" id="claude-app">
+          <a href="#connect">← Change application</a>
+          <div>
+            <span class="overline">{CLAUDE_APP_TERM}</span>
+            <div class="card-title" style="margin-top:4px">
+              Use STMA from the Claude app
+            </div>
+            <div class="card-note">
+              {CLAUDE_APP_SUMMARY} {CLAUDE_APP_BOUNDARY}
+            </div>
           </div>
-          <div class="small" style="color:var(--green-ink)">
-            Enforced access:{' '}
-            <b>
-              {grantLabel({
-                scope: issued.enrollment.scope as TokenScope,
-                teamSlug: issued.team?.slug ?? null,
-                projectName: issued.project?.name ?? null,
-              })}
-            </b>
+          <div class="row">
+            <a class="btn btn-primary" href={claudeConnectorLink(baseUrl)} target="_blank" rel="noopener">
+              Add STMA to Claude
+            </a>
+            <span class="small muted">
+              Opens Claude's Add custom connector dialog with this server filled in; you confirm it
+              there.
+            </span>
           </div>
           <p class="small m0">
-            The MCP entry is persistent user-level configuration, so it is available to this client
-            across repositories; server access remains limited to the enforced access above. Assume
-            the resulting credential has no automatic expiry unless redemption reports one. Revoke
-            server access below, then remove the local entry and reload the client to disconnect
-            fully. If redemption succeeds but validation or the local config write fails, the helper
-            automatically revokes that just-minted connection instead of leaving unused access
-            active. Once the agent confirms <code>whoami</code>, <a href="#test">test it</a> with a
-            second agent.
+            Claude then asks you to sign in to STMA once. The consent page asks for no machine, and
+            proposes Personal access, which follows your memberships so Claude can answer across your
+            workspaces. Choose this workspace or one project instead to keep it there. Claude asks
+            you before each write.
           </p>
-        </div>
-      ) : null}
+          {consoleRows.length === 0 ? (
+            <p class="small muted m0">No Claude app connection of yours can work here yet.</p>
+          ) : (
+            <table class="tbl">
+              <tr>
+                <th>Connection</th>
+                <th>Access</th>
+                <th>Last contact</th>
+                <th></th>
+              </tr>
+              {consoleRows.map((t) => {
+                const state = states.get(t.id)!;
+                return (
+                  <tr>
+                    <td class="name">{t.name}</td>
+                    <td>{accessLabel(t, projectsById)}</td>
+                    <td class="muted">
+                      {state.lastContact.at
+                        ? `${timeAgo(state.lastContact.at)} · ${CONTACT_SOURCE_LABEL[state.lastContact.source]}`
+                        : 'never recorded'}
+                    </td>
+                    <td style="text-align:right">
+                      <RevokeConnection token={t} filters={filters} />
+                    </td>
+                  </tr>
+                );
+              })}
+            </table>
+          )}
+          <p class="small muted m0">
+            Revoking stops its server access at once. The connector stays in Claude's settings until
+            you remove it there. Adding STMA again creates another connection rather than replacing
+            this one. <a href="#claude-code">Connect a coding agent in a checkout</a> to work on code.
+          </p>
+        </section>
 
-      {answer.legacyToken ? (
-        <div class="reveal">
-          <div class="reveal-head">
-            <span class="ic">!</span>
-            <div>
-              <div class="reveal-title">Legacy personal token created</div>
-              <div class="reveal-sub">
-                This backward-compatible token reaches all of your current memberships and is shown
-                once. New agent connections should use the forms on this page.
-              </div>
+        <section class="cx-panel card card-pad" id="chatgpt">
+          <a href="#connect">← Change application</a>
+          <div>
+            <span class="overline">{CHATGPT_TERM}</span>
+            <div class="card-title" style="margin-top:4px">
+              Use STMA from ChatGPT
+            </div>
+            <div class="card-note">
+              {CHATGPT_SUMMARY} {CLAUDE_APP_BOUNDARY}
             </div>
           </div>
           <div class="cmd">
-            <code>{answer.legacyToken}</code>
-            <button class="copybtn solid" type="button" data-copy={answer.legacyToken}>
-              Copy token
+            <code>{baseUrl}/mcp</code>
+            <button class="copybtn solid" type="button" data-copy={`${baseUrl}/mcp`}>
+              Copy MCP address
             </button>
           </div>
-        </div>
-      ) : null}
-
-      {answer.analystToken ? (
-        <div class="reveal"><div class="reveal-title">Read-only analyst credential created</div>
-          <p>Copy it now; it will not be shown again. Use it as a Bearer credential at {baseUrl}/mcp. It can read the selected project until revoked or access is lost.</p>
-          <div class="cmd"><code>{answer.analystToken}</code><button class="copybtn solid" type="button" data-copy={answer.analystToken}>Copy token</button></div>
-        </div>
-      ) : null}
-      <details class="card fold-card" id="analyst-credential">
-        <summary class="card-head"><div><div class="card-title">Read-only analyst credential</div><div class="card-note">A project-scoped credential for Work analysis.</div></div></summary>
-        <div class="card-pad">
-          <p>Read Work items and bounded context through MCP. This credential cannot modify project data or use the REST API. It follows your current access and can be revoked below.</p>
-          {scope.projects.length ? <form class="authform" method="post" action="/app/tokens">
-            {back}<input type="hidden" name="mode" value="analyst" />
-            <div class="field"><label for="analyst-name">Credential name</label><input class="in" id="analyst-name" name="name" maxlength={80} required /></div>
-            <div class="field"><label for="analyst-project">Project</label><select class="in" id="analyst-project" name="analyst_project" required>{scope.projects.map((p) => <option value={p.id} selected={p.id === project?.id}>{p.name}</option>)}</select></div>
-            <button class="btn" type="submit">Create analyst credential</button>
-          </form> : <p>Create a project first.</p>}
-        </div>
-      </details>
-
-      <TwoWaysIn baseUrl={baseUrl} />
-
-      <section class="card card-pad" id="claude-app" style="display:flex;flex-direction:column;gap:12px">
-        <div>
-          <span class="overline">{CLAUDE_APP_TERM}</span>
-          <div class="card-title" style="margin-top:4px">
-            Use STMA from the Claude app
-          </div>
-          <div class="card-note">
-            {CLAUDE_APP_SUMMARY} {CLAUDE_APP_BOUNDARY}
-          </div>
-        </div>
-        <div class="cmd">
-          <code>{baseUrl}/mcp</code>
-          <button class="copybtn solid" type="button" data-copy={`${baseUrl}/mcp`}>
-            Copy MCP address
-          </button>
-        </div>
-        <div class="row">
-          <a class="btn btn-primary" href={claudeConnectorLink(baseUrl)} target="_blank" rel="noopener">
-            Add STMA to Claude
-          </a>
-          <span class="small muted">
-            Opens Claude's Add custom connector dialog with this server filled in; you confirm it
-            there.
-          </span>
-        </div>
-        <p class="small m0">
-          Claude then asks you to sign in to STMA once. The consent page asks for no machine, and
-          proposes Personal access, which follows your memberships so Claude can answer across your
-          workspaces. Choose this workspace or one project instead to keep it there. Claude asks
-          you before each write.
-        </p>
-        {consoleRows.length === 0 ? (
-          <p class="small muted m0">No Claude app connection of yours can work here yet.</p>
-        ) : (
-          <table class="tbl">
-            <tr>
-              <th>Connection</th>
-              <th>Access</th>
-              <th>Last contact</th>
-              <th></th>
-            </tr>
-            {consoleRows.map((t) => {
-              const state = states.get(t.id)!;
-              return (
-                <tr>
-                  <td class="name">{t.name}</td>
-                  <td>{accessLabel(t, projectsById)}</td>
-                  <td class="muted">
-                    {state.lastContact.at
-                      ? `${timeAgo(state.lastContact.at)} · ${CONTACT_SOURCE_LABEL[state.lastContact.source]}`
-                      : 'never recorded'}
-                  </td>
-                  <td style="text-align:right">
-                    <RevokeConnection token={t} filters={filters} />
-                  </td>
-                </tr>
-              );
-            })}
-          </table>
-        )}
-        <p class="small muted m0">
-          Revoking stops its server access at once. The connector stays in Claude's settings until
-          you remove it there. Adding STMA again creates another connection rather than replacing
-          this one.
-        </p>
-      </section>
-
-      <section class="card card-pad" id="chatgpt" style="display:flex;flex-direction:column;gap:12px">
-        <div>
-          <span class="overline">{CHATGPT_TERM}</span>
-          <div class="card-title" style="margin-top:4px">
-            Use STMA from ChatGPT
-          </div>
-          <div class="card-note">
-            {CHATGPT_SUMMARY} {CLAUDE_APP_BOUNDARY}
-          </div>
-        </div>
-        <div class="cmd">
-          <code>{baseUrl}/mcp</code>
-          <button class="copybtn solid" type="button" data-copy={`${baseUrl}/mcp`}>
-            Copy MCP address
-          </button>
-        </div>
-        <p class="small m0">
-          In ChatGPT, add STMA as a connector with this address and OAuth sign-in; ChatGPT's own
-          settings say where custom connectors are added on your plan. ChatGPT then asks you to
-          sign in to STMA once. The consent page asks for no machine and proposes Personal access;
-          choose this workspace or one project instead to keep it there.
-        </p>
-        {chatgptRows.length === 0 ? (
-          <p class="small muted m0">No ChatGPT connection of yours can work here yet.</p>
-        ) : (
-          consoleTable(chatgptRows)
-        )}
-        <p class="small muted m0">
-          Revoking stops its server access at once. The connector stays in ChatGPT until you
-          remove it there.
-        </p>
-      </section>
-
-      <section class="card card-pad" id="grok-bot" style="display:flex;flex-direction:column;gap:12px">
-        <div>
-          <span class="overline">{GROK_BOT_TERM}</span>
-          <div class="card-title" style="margin-top:4px">
-            Use STMA from Grok Bot
-          </div>
-          <div class="card-note">
-            {GROK_BOT_SUMMARY} {CLAUDE_APP_BOUNDARY}
-          </div>
-        </div>
-        <div class="cmd">
-          <code>{baseUrl}/mcp</code>
-          <button class="copybtn solid" type="button" data-copy={`${baseUrl}/mcp`}>
-            Copy MCP address
-          </button>
-        </div>
-        <p class="small m0">
-          In Grok Bot, open <b>Connect apps</b> and choose <b>Add a custom connector</b>: type{' '}
-          <b>Remote HTTPS</b>, this address as the server URL, nothing else. Choose{' '}
-          <b>Authenticate</b> and sign in to STMA once. The consent page asks for no machine and
-          proposes Personal access; choose this workspace or one project instead to keep it there.
-        </p>
-        {grokRows.length === 0 ? (
-          <p class="small muted m0">No Grok Bot connection of yours can work here yet.</p>
-        ) : (
-          consoleTable(grokRows)
-        )}
-        <p class="small muted m0">
-          Revoking stops its server access at once. The connector stays in Grok Bot until you
-          remove it there.
-        </p>
-      </section>
-
-      <StepHead
-        id="connect"
-        n={1}
-        title="Connect an agent"
-        note={
-          project
-            ? `A connection made here can work in ${project.name}, or in all of ${team.name} if you choose that access. Each agent and machine gets its own, revocable on its own.`
-            : `Every connection made here belongs to ${team.name}: the whole workspace, or one of its projects. Each agent and machine gets its own, revocable on its own.`
-        }
-      />
-
-      <ConnectCheckoutForm
-        action="/app/tokens"
-        here={project ? { team: { name: team.name }, project: { id: project.id, name: project.name } } : undefined}
-        teams={project ? undefined : [{ id: team.id, name: team.name, projects: scope.projects.filter((p) => p.repositoryIdentity) }]}
-        needsOrigin={project ? !project.repositoryIdentity : scope.projects.length > 0 && scope.projects.every((p) => !p.repositoryIdentity)}
-        canSetOrigin={team.role === 'owner'}
-        typed={
-          refusedTerminal
-            ? {
-                name: typedString(refusedTerminal, 'name'),
-                device: typedString(refusedTerminal, 'device'),
-                client: typedString(refusedTerminal, 'client'),
-                access: typedString(refusedTerminal, 'access'),
-              }
-            : undefined
-        }
-        context={back}
-        projectsHref={`/app/teams/${team.slug}/projects${project ? `/${encodeURIComponent(project.slug)}#git-origin` : ''}`}
-      />
-
-      <div class="card card-pad" style="display:flex;flex-direction:column;gap:16px">
-        <div>
-          <span class="overline">Any client · OAuth</span>
-          <div class="card-title" style="margin-top:4px">Connect through your agent client</div>
-          <div class="card-note">
-            Paste one setup request into Codex or Claude Code, or add this same address yourself in
-            another OAuth-capable MCP client. Your browser opens STMA, where you name the agent and
-            machine and choose its access: {project ? `${project.name}, or all of ${team.name}` : `${team.name}, or one of its projects`}.
-            The client stores the credential; STMA puts no secret in a prompt, terminal command,
-            repository, or user-edited config file. After login, reload that client once so its
-            running task can load the new tools.
-          </div>
-        </div>
-        <div class="cmd">
-          <code>{baseUrl}/mcp</code>
-          <button class="copybtn solid" type="button" data-copy={`${baseUrl}/mcp`}>
-            Copy MCP address
-          </button>
-        </div>
-        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">
-          <div style="border:1px solid var(--line);border-radius:12px;padding:14px">
-            <b>Codex</b>
-            <p class="small muted">
-              Paste one transparent request into Codex. It uses one native OAuth flow; you approve
-              it, then reload the task once.
-            </p>
-            <button class="copybtn solid" type="button" data-copy={codexConnectPrompt}>
-              Copy Codex setup request
-            </button>
-            <details class="small" style="margin-top:10px">
-              <summary>Manual fallback</summary>
-              <ol>
-                <li>
-                  Open Settings, then MCP servers, and add a Streamable HTTP server named{' '}
-                  <code>{mcpAlias}</code>.
-                </li>
-                <li>Paste the MCP address above and save.</li>
-                <li>Select Authenticate, then approve the exact access in STMA.</li>
-              </ol>
-              <div class="cmd" style="margin-top:8px">
-                <code>{`codex mcp add ${mcpAlias} --url ${baseUrl}/mcp`}</code>
-                <button class="copybtn" type="button" data-copy={`codex mcp add ${mcpAlias} --url ${baseUrl}/mcp`}>
-                  Copy
-                </button>
-              </div>
-              <p class="m0 muted">
-                If Add did not start OAuth itself, run <code>{`codex mcp login ${mcpAlias}`}</code>.
-                Never start a second login while one is open.
-              </p>
-            </details>
-          </div>
-          <div style="border:1px solid var(--line);border-radius:12px;padding:14px">
-            <b>Claude Code</b>
-            <p class="small muted">
-              Claude Code 2.1.186+ connects each Git checkout (clone or worktree) as its own agent:
-              the request names the entry after that checkout, adds it at local scope and
-              authenticates with the native login. Paste the same request into every Claude Code
-              agent, including several on one machine. If the agent shell is non-interactive, you
-              run the one login command in a regular terminal inside that checkout.
-            </p>
-            <button class="copybtn solid" type="button" data-copy={claudeConnectPrompt}>
-              Copy Claude setup request
-            </button>
-            <details class="small" style="margin-top:10px">
-              <summary>Manual fallback</summary>
-              <p class="m0 muted" style="margin-top:8px">
-                In a terminal inside the checkout, pick a server name no other checkout on this
-                machine uses, such as <code>stma-</code> plus the folder name. Claude Code keeps the
-                login under that name, and logging in again under a name signs out its earlier login.
-              </p>
-              <div class="cmd" style="margin-top:8px">
-                <code>{`claude mcp add --transport http --scope local NAME ${baseUrl}/mcp`}</code>
-                <button
-                  class="copybtn"
-                  type="button"
-                  data-copy={`claude mcp add --transport http --scope local NAME ${baseUrl}/mcp`}
-                >
-                  Copy
-                </button>
-              </div>
-              <p class="m0 muted">
-                Then run <code>claude mcp login NAME</code> in that checkout, approve in the browser
-                and reload Claude Code there once. Remove an older machine-wide{' '}
-                <code>{mcpAlias}</code> entry first, or every checkout also loads it. Local scope
-                changes visibility only; STMA still enforces the approved access.
-              </p>
-            </details>
-          </div>
-        </div>
-        <div class="banner banner-info">
-          <span class="ic">i</span>
-          <span>
-            Each browser approval creates a unique installation ID and short-lived, automatically
-            refreshed access. It grants STMA MCP access only. Local git hooks and file guards are a
-            separate optional adapter and are never silently installed by this connection.
-          </span>
-        </div>
-      </div>
-
-      <details class="card fold-card" id="local-adapter">
-        <summary class="card-head">
-          <div>
-            <div class="card-title">Track work in a checkout connected through OAuth</div>
-            <div class="card-note">
-              Separate opt-in: local hooks and a file guard for a checkout whose agent connected in
-              the browser. The connect command above already includes them.
-            </div>
-          </div>
-        </summary>
-        <div class="card-pad" style="display:flex;flex-direction:column;gap:12px">
-          <p class="m0 small">
-            MCP login alone does not observe edits or start runs. The first-party STMA CLI can
-            install ignored, project-local hooks after you review the exact checkout and approve a
-            separate project-scoped browser connection. No existing Codex or Claude MCP credential
-            is read or copied. This creates a second, separately revocable installation for the
-            local adapter; it is not the same identity as the MCP connection. Its approval screen
-            asks which of your agents it listens for, so that agent's prompt hook hears work
-            assigned to it; an adapter you activated earlier is paired in the list below.
+          <p class="small m0">
+            In ChatGPT, add STMA as a connector with this address and OAuth sign-in; ChatGPT's own
+            settings say where custom connectors are added on your plan. ChatGPT then asks you to
+            sign in to STMA once. The consent page asks for no machine and proposes Personal access;
+            choose this workspace or one project instead to keep it there.
           </p>
-          {project ? (
-            <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">
-              {(['codex', 'claude-code'] as const).map((target) => {
-                // A project's name is free text any member's agent can create, so it
-                // goes into a copyable command only when no shell could read it as more.
-                const teamArg = safeCommandArg(team.slug);
-                const projectArg = safeCommandArg(project.name);
-                const serverArg = safeCommandArg(baseUrl);
-                if (!teamArg || !projectArg || !serverArg) {
-                  return (
-                    <p class="small muted m0">
-                      This project's name has characters a copied command cannot carry safely, so no{' '}
-                      {target} command is shown. Type <code>stma adapter activate</code> yourself with
-                      the project's name.
-                    </p>
-                  );
-                }
-                const command = `stma adapter activate --target ${target} --team ${teamArg} --project ${projectArg} --server ${serverArg}`;
-                return (
-                  <div class="cmd">
-                    <code>{command}</code>
-                    <button class="copybtn solid" type="button" data-copy={command}>
-                      Copy {target} command
-                    </button>
-                  </div>
-                );
-              })}
-            </div>
-          ) : scope.projects.length === 0 ? (
-            <p class="m0 muted">
-              Hooks belong to one project's checkout, and this workspace has none yet.{' '}
-              <a href={`/app/teams/${team.slug}/projects`}>Create a project</a> first.
-            </p>
+          {chatgptRows.length === 0 ? (
+            <p class="small muted m0">No ChatGPT connection of yours can work here yet.</p>
           ) : (
-            <p class="m0">
-              The command names one project. Open this page inside it:{' '}
-              {scope.projects.slice(0, ADAPTER_PROJECT_LINKS).map((row, index) => (
-                <>
-                  {index > 0 ? ', ' : ''}
-                  <a href={`${connectionsHref(team.slug, row.slug)}#local-adapter`}>{row.name}</a>
-                </>
-              ))}
-              {scope.projects.length > ADAPTER_PROJECT_LINKS ? (
-                <>
-                  , or find the rest on <a href={`/app/teams/${team.slug}/projects`}>Projects</a>
-                </>
-              ) : null}
-              .
-            </p>
+            consoleTable(chatgptRows)
           )}
           <p class="small muted m0">
-            Run this in a regular terminal at the Git checkout root after installing a STMA CLI
-            version that supports <code>adapter activate</code>. Review the browser consent yourself.
-            Codex also requires a separate <code>/hooks</code> trust review. File-tool guards do not
-            cover shell, operating-system or every external write path. A real run must be observed
-            before claiming coordination works.
+            Revoking stops its server access at once. The connector stays in ChatGPT until you
+            remove it there.
           </p>
-        </div>
-      </details>
+        </section>
 
-      <details class="card fold-card" id="legacy-prompt" open={Boolean(refusedLegacy)}>
-        <summary class="card-head">
+        <section class="cx-panel card card-pad" id="grok-bot">
+          <a href="#connect">← Change application</a>
           <div>
-            <div class="card-title">Legacy setup prompt (compatibility)</div>
+            <span class="overline">{GROK_BOT_TERM}</span>
+            <div class="card-title" style="margin-top:4px">
+              Use STMA from Grok Bot
+            </div>
             <div class="card-note">
-              Only for an older MCP client that cannot complete OAuth.
+              {GROK_BOT_SUMMARY} {CLAUDE_APP_BOUNDARY}
             </div>
           </div>
-        </summary>
-        <div class="card-pad">
-          <p class="m0 small">
-            This path asks the agent to install user-level configuration and may be refused by the
-            client; the two paths above avoid that. The prompt carries a single-use{' '}
-            {AGENT_ENROLLMENT_TTL_MINUTES}-minute enrollment code. Before any network or user-level
-            configuration change, the agent must show you the origin, persistent config target, exact
-            access boundary, credential lifetime, revocation path, replacement state and any
-            permission tightening, then wait for one explicit approval. After yes it uses the
-            embedded one-use code automatically. The prompt itself does not prove that its service
-            is trusted; reject an origin or access you do not recognize. For two computers, use
-            separate prompts and machine labels. <a href="/docs#quickstart">Quick start</a>
+          <div class="cmd">
+            <code>{baseUrl}/mcp</code>
+            <button class="copybtn solid" type="button" data-copy={`${baseUrl}/mcp`}>
+              Copy MCP address
+            </button>
+          </div>
+          <p class="small m0">
+            In Grok Bot, open <b>Connect apps</b> and choose <b>Add a custom connector</b>: type{' '}
+            <b>Remote HTTPS</b>, this address as the server URL, nothing else. Choose{' '}
+            <b>Authenticate</b> and sign in to STMA once. The consent page asks for no machine and
+            proposes Personal access; choose this workspace or one project instead to keep it there.
           </p>
-          <form class="authform" method="post" action="/app/tokens" style="margin-top:16px">
-            {back}
-            <div class="field">
-              <label for="agent-name">Agent name</label>
-              <input
-                class="in"
-                id="agent-name"
-                type="text"
-                name="name"
-                placeholder="codex-reviewer"
-                value={typedString(refusedLegacy, 'name') ?? `agent-${legacyCount}`}
-                maxlength={80}
-                required
+          {grokRows.length === 0 ? (
+            <p class="small muted m0">No Grok Bot connection of yours can work here yet.</p>
+          ) : (
+            consoleTable(grokRows)
+          )}
+          <p class="small muted m0">
+            Revoking stops its server access at once. The connector stays in Grok Bot until you
+            remove it there.
+          </p>
+        </section>
+
+        <section class="cx-panel" data-initial={initial === 'connect' ? '' : undefined}>
+          <SectionHead id="connect" title="Connect an agent" note="Which agent are you connecting?" />
+          <ConnectionPicker />
+        </section>
+
+        {(['codex', 'claude-code'] as const).map((client) => (
+          <>
+            <PickMethod client={client} baseUrl={baseUrl} project={project?.name} team={team.name}
+              existing={props.existing.find((record) => record.client === client)} />
+            <section class="cx-panel" id={client + '-terminal'} data-initial={initial === client + '-terminal' ? '' : undefined}>
+              <a href={'#' + client}>← Change method</a>
+              <ConnectCheckoutForm
+                client={client}
+                action="/app/tokens"
+                here={project ? { team: { name: team.name }, project: { id: project.id, name: project.name } } : undefined}
+                teams={project ? undefined : [{ id: team.id, name: team.name, projects: scope.projects.filter((p) => p.repositoryIdentity) }]}
+                needsOrigin={project ? !project.repositoryIdentity : scope.projects.length > 0 && scope.projects.every((p) => !p.repositoryIdentity)}
+                canSetOrigin={team.role === 'owner'}
+                typed={refusedTerminal && refusedClient === client ? {
+                  name: typedString(refusedTerminal, 'name'),
+                  device: typedString(refusedTerminal, 'device'),
+                  access: typedString(refusedTerminal, 'access'),
+                } : undefined}
+                context={back}
+                projectsHref={`/app/teams/${team.slug}/projects${project ? `/${encodeURIComponent(project.slug)}#git-origin` : ''}`}
               />
-              <span class="help">The stable identity teammates see on runs and the agent map.</span>
+            </section>
+            <ChatSetup client={client} scope={promptScope} choices={scope.projects} />
+            {client === 'codex' ? <ChatSetup client={client} scope={promptScope} choices={scope.projects} alternate /> : null}
+          </>
+        ))}
+
+        <section class="cx-panel card card-pad" id="other-client">
+          <a href="#connect">← Change application</a>
+          <div>
+            <span class="overline">Any client · OAuth</span>
+            <h2 class="m0">Paste this address into your MCP settings</h2>
+            <p class="card-note">Add a Streamable HTTP server in Cursor or another OAuth-capable client. Approve the exact access in your browser for {project?.name ?? team.name}.</p>
+          </div>
+          <div class="cmd">
+            <code>{baseUrl}/mcp</code>
+            <button class="copybtn solid" type="button" data-copy={`${baseUrl}/mcp`}>Copy MCP address</button>
+          </div>
+          <p class="m0">Reload the target chat once and <a href={pageHref + '#verify'} data-check-refresh="">verify the connection</a>.</p>
+        </section>
+
+        <ConnectionCheck team={team.slug} project={project} projects={scope.projects} targets={checks}
+          states={states} list={list} baseUrl={baseUrl} owner={team.role === 'owner'} policyAvailable={props.policyAvailable} />
+
+        <section class="cx-panel">
+          <a href="#connect">← Change application</a>
+          <details class="card fold-card" id="local-adapter">
+            <summary class="card-head">
+              <div>
+                <div class="card-title">Track work in a checkout connected through OAuth</div>
+                <div class="card-note">
+                  Separate opt-in: local hooks and a file guard for a checkout whose agent connected in
+                  the browser. The terminal setup command already includes them.
+                </div>
+              </div>
+            </summary>
+            <div class="card-pad" style="display:flex;flex-direction:column;gap:12px">
+              <p class="m0 small">
+                MCP login alone does not observe edits or start runs. The first-party STMA CLI can
+                install ignored, project-local hooks after you review the exact checkout and approve a
+                separate project-scoped browser connection. No existing Codex or Claude MCP credential
+                is read or copied. This creates a second, separately revocable installation for the
+                local adapter; it is not the same identity as the MCP connection. Its approval screen
+                asks which of your agents it listens for, so that agent's prompt hook hears work
+                assigned to it. Pair an existing adapter in <a href="#connections">Your connections</a>.
+              </p>
+              {project ? (
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:12px">
+                  {(['codex', 'claude-code'] as const).map((target) => {
+                    // A project's name is free text any member's agent can create, so it
+                    // goes into a copyable command only when no shell could read it as more.
+                    const teamArg = safeCommandArg(team.slug);
+                    const projectArg = safeCommandArg(project.name);
+                    const serverArg = safeCommandArg(baseUrl);
+                    if (!teamArg || !projectArg || !serverArg) {
+                      return (
+                        <p class="small muted m0">
+                          This project's name has characters a copied command cannot carry safely, so no{' '}
+                          {target} command is shown. Type <code>stma adapter activate</code> yourself with
+                          the project's name.
+                        </p>
+                      );
+                    }
+                    const command = `stma adapter activate --target ${target} --team ${teamArg} --project ${projectArg} --server ${serverArg}`;
+                    return (
+                      <div class="cmd">
+                        <code>{command}</code>
+                        <button class="copybtn solid" type="button" data-copy={command}>
+                          Copy {target} command
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : scope.projects.length === 0 ? (
+                <p class="m0 muted">
+                  Hooks belong to one project's checkout, and this workspace has none yet.{' '}
+                  <a href={`/app/teams/${team.slug}/projects`}>Create a project</a> first.
+                </p>
+              ) : (
+                <p class="m0">
+                  The command names one project. Open this page inside it:{' '}
+                  {scope.projects.slice(0, ADAPTER_PROJECT_LINKS).map((row, index) => (
+                    <>
+                      {index > 0 ? ', ' : ''}
+                      <a href={`${connectionsHref(team.slug, row.slug)}#local-adapter`}>{row.name}</a>
+                    </>
+                  ))}
+                  {scope.projects.length > ADAPTER_PROJECT_LINKS ? (
+                    <>
+                      , or find the rest on <a href={`/app/teams/${team.slug}/projects`}>Projects</a>
+                    </>
+                  ) : null}
+                  .
+                </p>
+              )}
+              <p class="small muted m0">
+                Run this in a regular terminal at the Git checkout root after installing a STMA CLI
+                version that supports <code>adapter activate</code>. Review the browser consent yourself.
+                Codex also requires a separate <code>/hooks</code> trust review. File-tool guards do not
+                cover shell, operating-system or every external write path. A real run must be observed
+                before claiming coordination works.
+              </p>
             </div>
-            <div class="field">
-              <label for="device-label">Machine</label>
-              <input
-                class="in"
-                id="device-label"
-                type="text"
-                name="device"
-                placeholder="macbook-pro"
-                value={typedString(refusedLegacy, 'device') ?? `computer-${legacyCount}`}
-                maxlength={60}
-                required
-              />
-              <span class="help">A short device label; another machine gets another prompt.</span>
+          </details>
+        </section>
+        <section class="cx-panel" data-initial={initial === 'legacy' ? '' : undefined}>
+          <a href="#connect">← Change application</a>
+          <details class="card fold-card" id="legacy-prompt" open={Boolean(refusedLegacy)}>
+            <summary class="card-head">
+              <div>
+                <div class="card-title">Legacy setup prompt (compatibility)</div>
+                <div class="card-note">
+                  Only for an older MCP client that cannot complete OAuth.
+                </div>
+              </div>
+            </summary>
+            <div class="card-pad">
+              <p class="m0 small">
+                This path asks the agent to install user-level configuration and may be refused by the
+                client. The prompt carries a single-use{' '}
+                {AGENT_ENROLLMENT_TTL_MINUTES}-minute enrollment code. Before any network or user-level
+                configuration change, the agent must show you the origin, persistent config target, exact
+                access boundary, credential lifetime, revocation path, replacement state and any
+                permission tightening, then wait for one explicit approval. After yes it uses the
+                embedded one-use code automatically. The prompt itself does not prove that its service
+                is trusted; reject an origin or access you do not recognize. For two computers, use
+                separate prompts and machine labels. <a href="/docs#quickstart">Quick start</a>
+              </p>
+              <form class="authform" method="post" action="/app/tokens" style="margin-top:16px">
+                {back}
+                <div class="field">
+                  <label for="agent-name">Agent name</label>
+                  <input
+                    class="in"
+                    id="agent-name"
+                    type="text"
+                    name="name"
+                    placeholder="codex-reviewer"
+                    value={typedString(refusedLegacy, 'name') ?? `agent-${legacyCount}`}
+                    maxlength={80}
+                    required
+                  />
+                  <span class="help">The stable identity teammates see on runs and the agent map.</span>
+                </div>
+                <div class="field">
+                  <label for="device-label">Machine</label>
+                  <input
+                    class="in"
+                    id="device-label"
+                    type="text"
+                    name="device"
+                    placeholder="macbook-pro"
+                    value={typedString(refusedLegacy, 'device') ?? `computer-${legacyCount}`}
+                    maxlength={60}
+                    required
+                  />
+                  <span class="help">A short device label; another machine gets another prompt.</span>
+                </div>
+                <div class="field">
+                  <label for="client-type">Client</label>
+                  <select class="in" id="client-type" name="client">
+                    {AGENT_CLIENT_TYPES.filter((client) => ['codex', 'claude-code', 'cursor'].includes(client)).map((client) => (
+                      <option value={client} selected={client === typedString(refusedLegacy, 'client')}>
+                        {client}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <details>
+                  <summary>Agent role (optional)</summary>
+                  <div class="field">
+                    <label for="agent-role">Role</label>
+                    <select class="in" id="agent-role" name="role">
+                      {AGENT_ROLES.map((role) => (
+                        <option value={role} selected={role === (typedString(refusedLegacy, 'role') ?? 'generalist')}>
+                          {role}
+                        </option>
+                      ))}
+                    </select>
+                    <span class="help">A visible label, not a permission.</span>
+                  </div>
+                </details>
+                <div class="field">
+                  <label for="agent-access">Access</label>
+                  <select class="in" id="agent-access" name="access" required>
+                    {project ? (
+                      <option value={`project:${project.id}`} selected={legacyAccess === `project:${project.id}`}>
+                        Project only · {project.name}
+                      </option>
+                    ) : null}
+                    <option value={`team:${team.id}`} selected={legacyAccess === `team:${team.id}`}>
+                      Entire workspace · {team.name}
+                    </option>
+                    {project
+                      ? null
+                      : scope.projects.map((row) => (
+                          <option value={`project:${row.id}`} selected={legacyAccess === `project:${row.id}`}>
+                            Project only · {row.name}
+                          </option>
+                        ))}
+                  </select>
+                  <span class="help">
+                    Project only is the least-privilege choice. Entire workspace includes every current
+                    and later project in {team.name}.
+                  </span>
+                </div>
+                <button class="btn btn-primary" type="submit" style="align-self:flex-start">
+                  Create legacy one-time prompt
+                </button>
+              </form>
             </div>
+          </details>
+        </section>
+        <section class="cx-panel" data-initial={initial === 'test' ? '' : undefined}>
+          <SectionHead
+            id="test"
+            title="Test two agents together"
+            note="Before real work, prove two connected agents reach each other: one sends a short check, the other replies, and STMA confirms it here."
+          />
+          {launch ? (
+            <LaunchCard
+              launch={launch}
+              identities={props.identities}
+              user={user}
+              baseUrl={baseUrl}
+              scope={scope}
+              pageHref={pageHref}
+              completedHandoff={props.completedHandoff}
+            />
+          ) : (
+            <FirstExchange baseUrl={baseUrl} teamSlug={team.slug} project={project?.slug} />
+          )}
+        </section>
+        <section class="cx-panel" data-initial={initial === 'managed' ? '' : undefined}>
+          <SectionHead
+            id="managed-execution-step"
+            title="Managed local execution"
+            note="Configure a dedicated checkout with the CLI, then let its owner review and explicitly enable this exact target."
+          />
+          {props.executionError ? (
+              <div id="managed-execution" class="banner banner-warn"><span class="ic">!</span><span>{props.executionError}</span></div>
+          ) : (
+            <ManagedExecution
+              teamSlug={team.slug}
+              teamRole={team.role}
+              userId={user.id}
+              targets={props.executionTargets}
+              jobs={props.executions}
+              detail={props.executionDetail}
+              controls={props.executionControls}
+              back={back}
+              pageHref={pageHref}
+            />
+          )}
+        </section>
+        <section class="cx-panel" data-initial={initial === 'connections' ? '' : undefined}>
+          <SectionHead
+            id="connections"
+            title="Your connections here"
+            note={`Every connection of yours that can work in ${project ? project.name : team.name}. Revoking one stops its server access at once; remove the local entry in the client too. Everybody's agents are on People and agents.`}
+          />
+
+          {props.hygiene.length ? <AccessHygiene suggestions={props.hygiene} filters={filters} /> : null}
+
+          {pending.length ? (
+            <div class="card scroll-x">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">Setups not yet used</div>
+                  <div class="card-note">
+                    Codes cannot be shown again. Revoke one or let it expire, then create a fresh one.
+                  </div>
+                </div>
+              </div>
+              <table class="tbl">
+                <tr>
+                  <th>Agent</th>
+                  <th>Machine</th>
+                  <th>Access</th>
+                  <th>Expires</th>
+                  <th></th>
+                </tr>
+                {pending.map((row) => (
+                  <tr>
+                    <td class="name">{row.enrollment.name}</td>
+                    <td class="mono muted">{row.enrollment.deviceLabel}</td>
+                    <td>{accessLabel(row.enrollment, projectsById)}</td>
+                    <td class="muted">{row.enrollment.expiresAt.toISOString().slice(11, 16)} UTC</td>
+                    <td style="text-align:right">
+                      <form
+                        class="m0"
+                        method="post"
+                        action={`/app/enrollments/${row.enrollment.id}/revoke`}
+                        data-confirm="If the one-time code is still unused, this invalidates it immediately. If the agent activated while this page was open, the same action follows that enrollment and revokes its connected installation and credential."
+                        data-confirm-title="Revoke setup or connection?"
+                        data-confirm-action="Revoke access"
+                      >
+                        {filters}
+                        <button class="linklike" type="submit">
+                          Revoke
+                        </button>
+                      </form>
+                    </td>
+                  </tr>
+                ))}
+              </table>
+            </div>
+          ) : null}
+
+          <form
+            method="get"
+            action={pageHref + '#connections'}
+            class="card card-pad"
+            style="display:flex;gap:12px;flex-wrap:wrap;align-items:end"
+          >
             <div class="field">
-              <label for="client-type">Client</label>
-              <select class="in" id="client-type" name="client">
-                {AGENT_CLIENT_TYPES.filter((client) => ['codex', 'claude-code', 'cursor'].includes(client)).map((client) => (
-                  <option value={client} selected={client === typedString(refusedLegacy, 'client')}>
-                    {client}
+              <label for="connection-state">Status</label>
+              <select class="in" name="state" id="connection-state">
+                {['all', 'active', 'incomplete', 'revoked'].map((state) => (
+                  <option value={state} selected={filterState === state}>
+                    {state}
                   </option>
                 ))}
               </select>
             </div>
-            <details>
-              <summary>Agent role (optional)</summary>
-              <div class="field">
-                <label for="agent-role">Role</label>
-                <select class="in" id="agent-role" name="role">
-                  {AGENT_ROLES.map((role) => (
-                    <option value={role} selected={role === (typedString(refusedLegacy, 'role') ?? 'generalist')}>
-                      {role}
-                    </option>
-                  ))}
-                </select>
-                <span class="help">A visible label, not a permission.</span>
-              </div>
-            </details>
             <div class="field">
-              <label for="agent-access">Access</label>
-              <select class="in" id="agent-access" name="access" required>
-                {project ? (
-                  <option value={`project:${project.id}`} selected={legacyAccess === `project:${project.id}`}>
-                    Project only · {project.name}
-                  </option>
-                ) : null}
-                <option value={`team:${team.id}`} selected={legacyAccess === `team:${team.id}`}>
-                  Entire workspace · {team.name}
-                </option>
-                {project
-                  ? null
-                  : scope.projects.map((row) => (
-                      <option value={`project:${row.id}`} selected={legacyAccess === `project:${row.id}`}>
-                        Project only · {row.name}
-                      </option>
-                    ))}
-              </select>
-              <span class="help">
-                Project only is the least-privilege choice. Entire workspace includes every current
-                and later project in {team.name}.
-              </span>
+              <label for="connection-search">Agent name</label>
+              <input
+                class="in"
+                name="q"
+                id="connection-search"
+                value={props.filterQuery.slice(0, 100)}
+                placeholder="Search connections"
+              />
             </div>
-            <button class="btn btn-primary" type="submit" style="align-self:flex-start">
-              Create legacy one-time prompt
+            <button class="btn" type="submit">
+              Filter
             </button>
+            <a class="btn" href={`${pageHref}#connections`}>
+              Clear filters
+            </a>
+            <p class="help" style="flex-basis:100%">
+              Awaiting client: reload the named client and check its STMA connection within 15 minutes
+              of setup. Setup expired: create a fresh one. Authorized confirms the client completed
+              sign-in, not repository readiness, hooks or completed work. Legacy credentials without
+              verification remain unverified.
+            </p>
           </form>
-        </div>
-      </details>
 
-      <StepHead
-        id="test"
-        n={2}
-        title="Test two agents together"
-        note="Before real work, prove two connected agents reach each other: one sends a short check, the other replies, and STMA confirms it here."
-      />
-      {launch ? (
-        <LaunchCard
-          launch={launch}
-          identities={props.identities}
-          user={user}
-          baseUrl={baseUrl}
-          scope={scope}
-          pageHref={pageHref}
-          completedHandoff={props.completedHandoff}
-        />
-      ) : (
-        <FirstExchange baseUrl={baseUrl} teamSlug={team.slug} project={project?.slug} />
-      )}
-
-      <StepHead
-        id="managed-execution-step"
-        n={3}
-        title="Managed local execution"
-        note="Configure a dedicated checkout with the CLI, then let its owner review and explicitly enable this exact target."
-      />
-      {props.executionError ? (
-        <div class="banner banner-warn"><span class="ic">!</span><span>{props.executionError}</span></div>
-      ) : (
-        <ManagedExecution
-          teamSlug={team.slug}
-          teamRole={team.role}
-          userId={user.id}
-          targets={props.executionTargets}
-          jobs={props.executions}
-          detail={props.executionDetail}
-          controls={props.executionControls}
-          back={back}
-          pageHref={pageHref}
-        />
-      )}
-
-      <StepHead
-        id="connections"
-        n={4}
-        title="Your connections here"
-        note={`Every connection of yours that can work in ${project ? project.name : team.name}. Revoking one stops its server access at once; remove the local entry in the client too. Everybody's agents are on People and agents.`}
-      />
-
-      {props.hygiene.length ? <AccessHygiene suggestions={props.hygiene} filters={filters} /> : null}
-
-      {pending.length ? (
-        <div class="card scroll-x">
-          <div class="card-head">
-            <div>
-              <div class="card-title">Setups not yet used</div>
-              <div class="card-note">
-                Codes cannot be shown again. Revoke one or let it expire, then create a fresh one.
+          {visible.length === 0 ? (
+            <div class="card">
+              <div class="empty">
+                <h2>{list.length ? 'No connections match these filters' : 'No connections here yet'}</h2>
+                <p>
+                  <a href="#connect">Connect an agent</a>. It appears here once its client redeems the command or
+                  completes the browser approval.
+                </p>
               </div>
             </div>
-          </div>
-          <table class="tbl">
-            <tr>
-              <th>Agent</th>
-              <th>Machine</th>
-              <th>Access</th>
-              <th>Expires</th>
-              <th></th>
-            </tr>
-            {pending.map((row) => (
-              <tr>
-                <td class="name">{row.enrollment.name}</td>
-                <td class="mono muted">{row.enrollment.deviceLabel}</td>
-                <td>{accessLabel(row.enrollment, projectsById)}</td>
-                <td class="muted">{row.enrollment.expiresAt.toISOString().slice(11, 16)} UTC</td>
-                <td style="text-align:right">
-                  <form
-                    class="m0"
-                    method="post"
-                    action={`/app/enrollments/${row.enrollment.id}/revoke`}
-                    data-confirm="If the one-time code is still unused, this invalidates it immediately. If the agent activated while this page was open, the same action follows that enrollment and revokes its connected installation and credential."
-                    data-confirm-title="Revoke setup or connection?"
-                    data-confirm-action="Revoke access"
-                  >
-                    {filters}
-                    <button class="linklike" type="submit">
-                      Revoke
-                    </button>
-                  </form>
-                </td>
-              </tr>
-            ))}
-          </table>
-        </div>
-      ) : null}
-
-      <form
-        method="get"
-        action={pageHref}
-        class="card card-pad"
-        style="display:flex;gap:12px;flex-wrap:wrap;align-items:end"
-      >
-        <div class="field">
-          <label for="connection-state">Status</label>
-          <select class="in" name="state" id="connection-state">
-            {['all', 'active', 'incomplete', 'revoked'].map((state) => (
-              <option value={state} selected={filterState === state}>
-                {state}
-              </option>
-            ))}
-          </select>
-        </div>
-        <div class="field">
-          <label for="connection-search">Agent name</label>
-          <input
-            class="in"
-            name="q"
-            id="connection-search"
-            value={props.filterQuery.slice(0, 100)}
-            placeholder="Search connections"
-          />
-        </div>
-        <button class="btn" type="submit">
-          Filter
-        </button>
-        <a class="btn" href={`${pageHref}#connections`}>
-          Clear filters
-        </a>
-        <p class="help" style="flex-basis:100%">
-          Awaiting client: reload the named client and check its STMA connection within 15 minutes
-          of setup. Setup expired: create a fresh one. Authorized confirms the client completed
-          sign-in, not repository readiness, hooks or completed work. Legacy credentials without
-          verification remain unverified.
-        </p>
-      </form>
-
-      {visible.length === 0 ? (
-        <div class="card">
-          <div class="empty">
-            <h2>{list.length ? 'No connections match these filters' : 'No connections here yet'}</h2>
-            <p>
-              Connect an agent above. It appears here once its client redeems the command or
-              completes the browser approval.
-            </p>
-          </div>
-        </div>
-      ) : (
-        <div class="card scroll-x">
-          <table class="tbl">
-            <tr>
-              <th>Name</th>
-              <th>Access</th>
-              <th>Credential</th>
-              <th class="hide-sm">Machine it reports as</th>
-              <th>Created</th>
-              <th>Status</th>
-              <th></th>
-            </tr>
-            {visible.map((t) => (
-              <tr style={t.revokedAt ? 'color:var(--mut-2)' : ''}>
-                <td class="name">
-                  {t.name}
-                  {t.revokedAt ? null : <PairingNote pairing={pairings.get(t.id)} back={filters} />}
-                </td>
-                <td>{accessLabel(t, projectsById)}</td>
-                <td class="mono">{t.audience ? 'OAuth · client-managed' : `${t.prefix}••••••••`}</td>
-                <td class="mono muted hide-sm">{devices.get(t.id) ?? 'not yet'}</td>
-                <td class="muted">{fmtDate(t.createdAt)}</td>
-                <td>
-                  {states.get(t.id) ? <ConnectionStatus state={states.get(t.id)!} /> : null}
-                </td>
-                <td style="text-align:right">
-                  {t.revokedAt ? null : <RevokeConnection token={t} filters={filters} />}
-                  <ManageAccessSwitch token={t} filters={filters} />
-                </td>
-              </tr>
-            ))}
-          </table>
-        </div>
-      )}
+          ) : (
+            <div class="card scroll-x">
+              <table class="tbl">
+                <tr>
+                  <th>Name</th>
+                  <th>Access</th>
+                  <th>Credential</th>
+                  <th class="hide-sm">Machine it reports as</th>
+                  <th>Created</th>
+                  <th>Status</th>
+                  <th></th>
+                </tr>
+                {visible.map((t) => (
+                  <tr style={t.revokedAt ? 'color:var(--mut-2)' : ''}>
+                    <td class="name">
+                      {t.name}
+                      {t.revokedAt ? null : <PairingNote pairing={pairings.get(t.id)} back={filters} />}
+                    </td>
+                    <td>{accessLabel(t, projectsById)}</td>
+                    <td class="mono">{t.audience ? 'OAuth · client-managed' : `${t.prefix}••••••••`}</td>
+                    <td class="mono muted hide-sm">{devices.get(t.id) ?? 'not yet'}</td>
+                    <td class="muted">{fmtDate(t.createdAt)}</td>
+                    <td>
+                      {states.get(t.id) ? <ConnectionStatus state={states.get(t.id)!} chatCheck={checkLinks.get(t.id)} /> : null}
+                    </td>
+                    <td style="text-align:right">
+                      {t.revokedAt ? null : <RevokeConnection token={t} filters={filters} />}
+                      <ManageAccessSwitch token={t} filters={filters} />
+                    </td>
+                  </tr>
+                ))}
+              </table>
+            </div>
+          )}
+        </section>
+      </div>
     </AppLayout>
   );
 };
@@ -1920,6 +1862,7 @@ async function renderConnections(
   if (found.elsewhere) return c.redirect(await launchHref(db, found.elsewhere), 303);
   // A POST answers with a page, and a page draws the rail of the scope it shows.
   if (c.req.method !== 'GET') await ensureRail(db, user, scope.team.slug, scope.project?.slug ?? null);
+  c.header('Cache-Control', 'private, no-store');
   const list = await connectionsHere(db, user.id, scope);
   const principal = humanPrincipal(user.id);
   const targetsResult = await listExecutionTargets(db, principal, scope.project?.id);
@@ -1951,6 +1894,11 @@ async function renderConnections(
       scope={scope}
       baseUrl={c.get('env').baseUrl}
       list={list}
+      checks={scope.project ? await connectionCheckTargets(db, user.id, scope.project.id, list.map((row) => row.id), c.get('env').baseUrl) : []}
+      policyAvailable={(await effectiveLimits(db, scope.team, c.get('env').hosted)).governance}
+      existing={await existingClients(db, user.id, scope.team.id, scope.project?.id)}
+      showConnections={Boolean(query.state || query.q)}
+      showTest={Boolean(query.launch)}
       hygiene={await accessHygiene(db, list)}
       devices={await devicesFor(db, list)}
       pairings={await connectionPairings(db, user.id)}
@@ -1986,7 +1934,7 @@ async function renderConnections(
 async function scopeFor(db: Db, userId: string, slug: string, project?: string): Promise<Scope | undefined> {
   const access = await teamForUser(db, userId, slug);
   if (!access) return undefined;
-  const team = { id: access.team.id, slug: access.team.slug, name: access.team.name, role: access.role };
+  const team = { id: access.team.id, slug: access.team.slug, name: access.team.name, role: access.role, plan: access.team.plan };
   const all = await workspaceProjects(db, team.id);
   if (project === undefined) return { team, project: null, projects: all };
   const found = await projectForTeam(db, team.id, project);

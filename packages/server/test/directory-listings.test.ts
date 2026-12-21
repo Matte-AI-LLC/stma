@@ -73,7 +73,7 @@ describe('the Claude plugin', () => {
 describe('the portable plugin (OpenAI, Codex, Cursor)', () => {
   it("meets OpenAI's listing limits", () => {
     const manifest = readJson('plugins/stma/plugin.json');
-    expect(manifest.$schema).toBe('https://agent-plugins.org/schemas/1.0.0/plugin.schema.json');
+    expect(manifest.$schema).toBe('https://agent-plugins.org/schemas/1.1.0/plugin.schema.json');
     expect(manifest.name).toBe('stma');
     expect(manifest.version).toBe(version);
     const openai = manifest.extensions['com.openai'];

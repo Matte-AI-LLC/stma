@@ -51,7 +51,7 @@ development login is off and the first account you create needs a real password.
 
 ## What it gives the agents
 
-45 MCP tools over Streamable HTTP at `/mcp`, including persistent launch, work assigned to a named
+65 MCP tools over Streamable HTTP at `/mcp`, including persistent launch, work assigned to a named
 agent, explicit handoff lifecycle, a Knowledge Hub, Native Work (durable work items with versioned
 contracts, deliveries, evidence and a person's decision) and unverified delivery receipts alongside
 the four original groups:

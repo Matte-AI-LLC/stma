@@ -8,6 +8,7 @@ import { agentInstallations, oauthRefreshTokens, teams } from '../src/db/schema'
 import { assignableAgents } from '../src/domain/assignments';
 import { claudeConnectorLink } from '../src/lib/entry';
 import { loadEnv } from '../src/env';
+import { serverInstructions } from '../src/routes/mcp';
 import { REFRESH_REPLAY_GRACE_MS } from '../src/routes/oauth';
 import { startServer, type StartedServer } from '../src/server';
 
@@ -358,6 +359,34 @@ describe('the Claude app connects as a console, not an agent', () => {
     expect(agent).toContain('resume checks your checkout against the Git checkpoint the sender reported');
     expect(chat).toContain("resume checks the receiver's checkout against the Git checkpoint the sender reported");
     for (const paragraph of [agent, chat]) expect(paragraph).not.toMatch(/verified Git checkpoint/i);
+
+    expect(Buffer.byteLength(agent)).toBeLessThan(4096);
+    expect(agent).toContain('authorized STMA project, even without a ticket');
+    expect(agent).toContain('finish_run.outcome with top-level run_id and check outcome.saved');
+    expect(agent).toContain('no run, use log_project_work with run_id if available');
+    expect(agent).toContain('list_project_work_log');
+    expect(agent).toContain('logId as log_id and revision as expected_revision');
+    expect(agent).toContain('Never duplicate a saved outcome');
+    expect(agent).toContain('Respect client confirmations');
+    expect(agent).toContain('neither success nor human acceptance');
+    expect(agent).toContain('Omit secrets, private content and transcripts');
+    expect(chat).not.toMatch(/finish_run\.outcome|log_project_work/);
+  });
+
+  it('does not prompt an unbound, analyst or managed credential to write project history', () => {
+    const agent = { clientType: 'codex', installationId: 'enrolled' };
+    const execution = {
+      targetId: 'target', jobId: 'job', attemptId: 'attempt', fence: 1, grantVersion: 1,
+      grantId: 'grant', sessionId: 'session', workId: null, specRevision: null, readonlyChild: false,
+    };
+    expect(serverInstructions(agent)).toContain('finish_run.outcome');
+    for (const introductoryText of [
+      serverInstructions({ ...agent, installationId: null }),
+      serverInstructions({ ...agent, accessMode: 'analyst' }),
+      serverInstructions({ ...agent, execution }),
+      serverInstructions({ ...agent, clientType: 'chatgpt-app' }),
+      serverInstructions({ ...agent, clientType: 'grok-bot' }),
+    ]) expect(introductoryText).not.toMatch(/finish_run\.outcome|log_project_work/);
   });
 });
 

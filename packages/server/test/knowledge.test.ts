@@ -84,7 +84,9 @@ async function login(username: string) {
   jar.store(
     await fetch(`${srv.url}/auth/dev`, {
       method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
+      // The next HTTP request follows a long series of embedded DB tests.
+      // Do not leave a login socket in the pool across that idle interval.
+      headers: { 'content-type': 'application/x-www-form-urlencoded', connection: 'close' },
       body: new URLSearchParams({ username }),
       redirect: 'manual',
     }),

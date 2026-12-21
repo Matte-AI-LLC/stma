@@ -72,7 +72,9 @@ let existingBranches: string[] = ['main'];
 let existingPipelines: Array<{ id: number; name: string }> = [];
 let observedBuilds: Record<string, unknown> = {};
 
+const pullHeads = new Map<number, { sha: string; repositoryId: string }>();
 export const adoOutbox = {
+  seedPullRequest(number: number, sha: string, repositoryId: string) { pullHeads.set(number, { sha, repositoryId }); },
   all(): readonly RecordedCall[] {
     return calls;
   },
@@ -95,6 +97,7 @@ export const adoOutbox = {
     observedBuilds[String(id)] = value;
   },
   clear(): void {
+    pullHeads.clear();
     calls.length = 0;
     existingFiles = [];
     existingBranches = ['main'];
@@ -115,6 +118,12 @@ async function request<T>(
   if (env.nodeEnv === 'test') {
     calls.push({ method, path, body, at: new Date() });
     if (calls.length > CALL_CAP) calls.splice(0, calls.length - CALL_CAP);
+    const pull = /\/pullRequests\/(\d+)\?/.exec(path);
+    if (method === 'GET' && pull) {
+      const seeded = pullHeads.get(Number(pull[1]));
+      return seeded ? { ok: true, value: { repository: { id: seeded.repositoryId }, lastMergeSourceCommit: { commitId: seeded.sha } } as T }
+        : { ok: false, error: 'not_found_or_no_access' };
+    }
     const build = /\/build\/builds\/(\d+)\?/.exec(path);
     if (method === 'GET' && build) {
       const value = observedBuilds[build[1]!];
@@ -191,7 +200,7 @@ async function request<T>(
 
   try {
     const res = await fetch(`${API_ROOT}${path}`, {
-      method,
+      redirect: 'error', method,
       headers: {
         accept: 'application/json',
         // PATs ride basic auth with an empty username.
@@ -250,6 +259,18 @@ export function describeAdoFailure(error: string): string {
     return 'Azure DevOps did not answer in time — usually transient. Try again; if it persists, check dev.azure.com status.';
   }
   return `Azure DevOps refused the request (${error}).`;
+}
+
+export async function matchesAdoPull(env: Env, config: AdoConfig, id: string, number: number, sha: string) {
+  const result = await request<{ repository: { id: string }; lastMergeSourceCommit: { commitId: string } }>(env, config, 'GET',
+    `${base(config)}/git/repositories/${encodeURIComponent(id)}/pullRequests/${number}?api-version=${API_VERSION}`);
+  return result.ok && result.value.repository?.id === id && result.value.lastMergeSourceCommit?.commitId === sha;
+}
+
+export async function commentOnAdoPull(env: Env, config: AdoConfig, id: string, number: number, text: string) {
+  return (await request(env, config, 'POST',
+    `${base(config)}/git/repositories/${encodeURIComponent(id)}/pullRequests/${number}/threads?api-version=${API_VERSION}`,
+    { comments: [{ parentCommentId: 0, content: text, commentType: 1 }], status: 1 })).ok;
 }
 
 /** The all-zero object id git uses for "this ref does not exist yet". */

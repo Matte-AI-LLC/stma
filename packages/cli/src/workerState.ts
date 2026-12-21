@@ -9,7 +9,7 @@ export interface WorkerConfig {
   executable: string; runtimeVersion: string; apiKeyEnv: string; hookRuntime: string; profile?: string;
   runtime?: 'claude-print-v1' | 'codex-read-only-v1';
   codexModel?: string;
-  maxRuntimeSeconds: number; maxTurns: number;
+  maxRuntimeSeconds: number; maxTurns: number; maxUsd?: number;
 }
 export interface WorkerJournal {
   schema: 1; workerId: string; phase: 'idle' | 'claiming' | 'claimed' | 'spawn_intent' | 'running' | 'terminal' | 'quarantined';

@@ -141,6 +141,7 @@ import {
 } from '../domain/invites';
 import { adoHealth, adoLocator, describeAdoFailure, parseAdoLocator } from '../lib/azureDevops';
 import { checkJiraConnection, describeJiraFailure, normalizeJiraSite } from '../lib/jira';
+import { configureLinearHook, linearConnection } from '../domain/linearSync';
 import { checkLinearConnection, describeLinearFailure, normalizeLinearTeamKey } from '../lib/linear';
 import { AdoTokenHelp, JiraTokenHelp } from '../ui/TokenHelp';
 import { listOpenIssues } from '../lib/github';
@@ -1062,7 +1063,8 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
   const github = role === 'owner' ? await githubForTeam(db, team.id) : undefined;
   const ado = role === 'owner' ? await adoForTeam(db, team.id) : undefined;
   const jira = role === 'owner' ? await jiraForTeam(db, team.id) : undefined;
-  const linear = role === 'owner' ? await linearForTeam(db, team.id) : undefined;
+  const linearLink = role === 'owner' ? await linearConnection(db, team.id) : undefined;
+  const linear = linearLink?.config;
   const clickup = role === 'owner' ? await clickupConnectionForTeam(db, team.id) : undefined;
   // A paused connection is not called at all, which includes drawing its List
   // picker: a pause somebody set because the token is misbehaving must not keep
@@ -1796,10 +1798,9 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
               </div>
               <div>
                 <div class="card-note">
-                  For assigning work from Linear issues: a lead can browse and search open issues on a
-                  project's Assign work form, and STMA reads the issue's title into the brief. It never
-                  writes to Linear. Needs a personal API key from Linear's Settings → Account → Security
-                  &amp; access; it reads what that person can see, so a team key narrows it to one team.
+                  Browse open issues when assigning work and link an issue from Work. Only an owner can send
+                  a previewed status or verification comment. Use a personal key from Linear's Settings → Account
+                  → Security &amp; access. A team key narrows access to one team.
                 </div>
               </div>
               {linear ? (
@@ -1855,6 +1856,15 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
                   ) : null}
                 </div>
               </form>
+              {linearLink ? <details><summary>Signed updates for linked Linear issues</summary>
+                <p class="muted small">Create an Issue webhook in Linear for this endpoint. STMA rechecks each linked issue and leaves the Work contract unchanged.</p>
+                <code style="overflow-wrap:anywhere">{env.baseUrl}/api/hooks/linear/{linearLink.id}</code>
+                <form method="post" action={`/app/teams/${team.slug}/integrations/linear`}>
+                  <label>Webhook signing secret<input class="in" name="secret" type="password" autocomplete="new-password" maxlength={512} /></label>
+                  <button class="btn btn-sm" name="action" value="webhook">Enable signed updates</button>{' '}
+                  <button class="btn btn-sm" name="action" value="disable_webhook">Disable updates</button>
+                </form>
+              </details> : null}
             </div>
           ) : null}
 
@@ -2900,6 +2910,13 @@ dashboardRoutes.post('/app/teams/:slug/integrations/linear', async (c) => {
   const action = typeof body.action === 'string' ? body.action : 'save';
   const back = (query: string) => c.redirect(`/app/teams/${found.team.slug}?tab=integrations&${query}#linear`);
   const existing = await linearForTeam(db, found.team.id);
+  if (action === 'webhook' || action === 'disable_webhook') {
+    const secret = action === 'disable_webhook' ? null : typeof body.secret === 'string' ? body.secret.trim() : '';
+    const saved = await configureLinearHook(db, found.team.id, secret).catch(() => false);
+    if (!saved) return back('error=Check+the+Linear+connection%2C+signing+secret+and+server+integration+encryption+key.');
+    void track(db, { teamId: found.team.id, userId: user.id, action: 'integration_saved', detail: 'linear webhook ' + (secret ? 'enabled' : 'disabled') });
+    return back('ok=Linear+webhook+settings+updated.');
+  }
 
   if (action === 'remove') {
     await removeIntegration(db, found.team.id, 'linear', undefined, { actorId: user.id, action: 'integration_disconnected' });

@@ -86,8 +86,8 @@ export const AUTHORIZATION_LABEL: Record<AuthorizationState, string> = {
 export const AUTHORIZATION_SOURCE_LABEL: Record<AuthorizationSource, string> = {
   revocation: 'the revocation',
   enrollment: 'the connection record',
-  oauth_initialize: "the client's first MCP initialize after OAuth sign-in",
-  terminal_initialize: "the client's first MCP initialize after stma connect",
+  oauth_initialize: "the client's first MCP handshake after OAuth sign-in",
+  terminal_initialize: "the client's first MCP handshake after stma connect",
   whoami: 'a whoami call from the client',
   oauth_token_expiry: "the access token's expiry",
 };
@@ -97,7 +97,7 @@ export const CONTACT_SOURCE_LABEL: Record<ContactSource, string> = {
   authenticated_request: 'last authenticated request',
   run_heartbeat: 'last run heartbeat',
   oauth_token_issue: 'last OAuth token issue',
-  activation: 'first MCP initialize',
+  activation: 'first MCP handshake',
   none: 'no request recorded',
 };
 
@@ -418,7 +418,7 @@ function nextStepOf(
         kind: 'client',
         text: isConsole
           ? `Finish adding the connector in ${product}; its first request confirms this connection.`
-          : `Reload ${client} in that checkout once; its first MCP initialize confirms this connection.`,
+          : `Reload ${client} in that checkout once. Its first MCP handshake confirms this connection.`,
       };
     case 'sign_in_again':
       return isConsole

@@ -865,6 +865,8 @@ describe('the resume outlook, the same comparison update_handoff makes', () => {
     ['no commit was handed over', { checkpoint: null, report: report(), starts: [], liveRuns: 1 }, 'no_checkpoint'],
     ['no checkout report', { checkpoint: checkpointAt, report: null, starts: [], liveRuns: 0 }, 'no_report'],
     ['exactly the handed-over commit, clean', { checkpoint: checkpointAt, report: report(), starts: [], liveRuns: 1 }, 'accepted_now'],
+    ['clean checkout with an input check outstanding', { checkpoint: checkpointAt, inputMode: 'strict', report: report(), starts: [], liveRuns: 1 }, 'inputs_pending'],
+    ['matching start with an input check outstanding', { checkpoint: checkpointAt, inputMode: 'strict', report: report({ commitSha: D }), starts: [{ runId: 'r', ...report() }], liveRuns: 1 }, 'inputs_pending'],
     ['another repository', { checkpoint: checkpointAt, report: report({ repositoryIdentity: 'github.com/acme/other' }), starts: [], liveRuns: 1 }, 'refused'],
     ['uncommitted changes', { checkpoint: checkpointAt, report: report({ worktreeClean: false }), starts: [], liveRuns: 1 }, 'refused'],
     ['moved on, no run began there', { checkpoint: checkpointAt, report: report({ commitSha: D }), starts: [{ runId: 'r', repositoryIdentity: REPO, commitSha: X, worktreeClean: true }], liveRuns: 1 }, 'refused'],

@@ -62,7 +62,7 @@ import {
  */
 export const EXTERNALLY_OWNED_FIELDS = ['contract.title', 'contract.goal'] as const;
 
-const PROVIDER_NAME: Record<string, string> = { github: 'GitHub' };
+const PROVIDER_NAME: Record<string, string> = { github: 'GitHub', linear: 'Linear' };
 
 /** What STMA keeps of one issue: enough to show it and to tell two versions apart. Never a credential. */
 export interface IssueSnapshot {
@@ -379,7 +379,7 @@ export async function prepareReconcile(
     .from(workExternalRefs)
     .where(and(eq(workExternalRefs.id, payload.ref_id), eq(workExternalRefs.workId, work.id)))
     .limit(1);
-  if (!ref || ref.detachedAt || ref.mode === 'imported_native') return NOT_READ;
+  if (!ref || ref.provider !== 'github' || ref.detachedAt || ref.mode === 'imported_native') return NOT_READ;
   const connection = await connectionOfRef(db, ref);
   if ('code' in connection) return failed(connection);
   const snapshot = ref.snapshot as IssueSnapshot | null;
@@ -452,7 +452,7 @@ async function refOfWork(tx: Db, workId: string, refId: string): Promise<RefRow>
     .from(workExternalRefs)
     .where(and(eq(workExternalRefs.id, refId), eq(workExternalRefs.workId, workId)))
     .limit(1);
-  if (!ref) throw refuse('NOT_FOUND', 'This work has no tracker record with that id.', { fields: ['payload.ref_id'] });
+  if (!ref || ref.provider !== 'github') throw refuse('NOT_FOUND', 'This work has no tracker record with that id.', { fields: ['payload.ref_id'] });
   if (ref.detachedAt) {
     throw refuse('INVALID_TRANSITION', `${ref.remoteId} was detached from this work.`, {
       next_action: 'Attach the issue again to follow it.',

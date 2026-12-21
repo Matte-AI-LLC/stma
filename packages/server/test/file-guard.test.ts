@@ -1,8 +1,8 @@
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
-import { fileToolClaims, nativeHookContext, retainedHookPayload, hookSessionIdentity } from '../../cli/src/fileGuard';
+import { fileToolAddedText, fileToolClaims, nativeHookRoot, nativeHookContext, retainedHookPayload, hookSessionIdentity } from '../../cli/src/fileGuard';
 import { mergeAdapterHooks } from '../../cli/src/adapters';
 import { safeRepositoryRemote } from '../../cli/src/index';
 const roots: string[] = [];
@@ -21,6 +21,29 @@ it('extracts all edit, delete, add and move paths, never their source text', () 
   expect(JSON.stringify(claims)).not.toContain('private source');
   expect(fileToolClaims(p, { tool_name: 'Write', tool_input: { file_path: path.join(p, 'new.js'), content: 'private source' } })).toEqual([{ resourceType: 'path', resourceKey: 'new.js', access: 'write' }]);
 });
+it('uses the pinned worktree for claims and content even with a shadow profile under the invocation directory', () => {
+  const temp = root();
+  const p = realpathSync.native(temp);
+  const runtime = path.join(p, '.stma', 'runtime-' + '1'.repeat(64) + '.mjs');
+  const child = path.join(p, 'web', 'public');
+  mkdirSync(path.join(child, '.stma'), { recursive: true });
+  writeFileSync(path.join(p, '.git'), 'gitdir: ../repo/.git/worktrees/example\n');
+  const checkout = nativeHookRoot(runtime, child);
+  expect(checkout).toBe(p);
+  // Also exercise the actual TEMP spelling, including a short Windows parent.
+  expect(nativeHookRoot(runtime, path.join(temp, 'web', 'public'))).toBe(p);
+  expect(nativeHookRoot(path.join(p, 'cli.js'), child)).toBe(child);
+  const input = { tool_name: 'apply_patch', tool_input: { command: '*** Update File: index.html\n+text\n*** Add File: ../style.css\n+css\n' } };
+  expect(fileToolClaims(checkout, input, child).map((claim) => claim.resourceKey)).toEqual(['web/public/index.html', 'web/style.css']);
+  expect(fileToolAddedText(checkout, input, child)).toEqual([{ path: 'web/public/index.html', text: 'text' }, { path: 'web/style.css', text: 'css' }]);
+  for (const file of ['../../.stma/local.json', '../../.git/config', '../../../outside.js']) {
+    expect(() => fileToolClaims(checkout, { tool_name: 'Write', tool_input: { file_path: file } }, child)).toThrow();
+  }
+  writeFileSync(path.join(child, '.git'), 'gitdir: ../../.git/modules/child\n');
+  expect(() => nativeHookRoot(runtime, child)).toThrow('checkout_mismatch');
+  expect(() => fileToolClaims(p, { tool_name: 'Write', tool_input: { file_path: path.join(child, 'index.html') } })).toThrow('checkout_mismatch');
+});
+
 it('rejects unknown tools, malformed paths, traversal and coordination settings', () => {
   const p = root();
   for (const file of ['../outside.js', '.stma/runtime.mjs', '.git/config', '*.js']) expect(() => fileToolClaims(p, { tool_name: 'Write', tool_input: { file_path: file } })).toThrow();

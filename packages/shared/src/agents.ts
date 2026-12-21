@@ -81,6 +81,7 @@ export const CLAIM_RESOURCE_TYPES = [
   'contract',
   'migration',
   'config',
+  'symbol',
 ] as const;
 export const claimResourceTypeSchema = z.enum(CLAIM_RESOURCE_TYPES);
 export type ClaimResourceType = z.infer<typeof claimResourceTypeSchema>;
@@ -94,11 +95,29 @@ export const CLAIM_SOURCES = ['planned', 'observed'] as const;
 export const claimSourceSchema = z.enum(CLAIM_SOURCES);
 export type ClaimSource = z.infer<typeof claimSourceSchema>;
 
-export const workClaimSchema = z.object({
+export const symbolOperationSchema = z.enum(['extend', 'modify_signature', 'replace', 'delete']);
+export type SymbolOperation = z.infer<typeof symbolOperationSchema>;
+
+// Symbols name the declared definition, including its module. A consumer can
+// claim the same API from another file. A bare method name is too ambiguous.
+export function validClaimIntent(type: string, key: string, access: string, operation?: string) {
+  if (type !== 'symbol') return operation === undefined;
+  if (access === 'read' && operation) return false;
+  const match = /^([a-z][a-z0-9_+-]{0,31}):([^#:\s\\]+)#([^#\s\\]+)$/u.exec(key);
+  return !!match && key.length <= 300 && !/[\x00-\x1f\x7f]/.test(key) &&
+    match[2]!.split('/').every((part) => !!part && part !== '.' && part !== '..');
+}
+export const claimIntentHelp = 'Use language:module#QualifiedName for a symbol. Only a symbol write takes an operation.';
+
+export const workClaimFields = z.object({
   resourceType: claimResourceTypeSchema,
   resourceKey: z.string().trim().min(1).max(500),
   access: claimAccessModeSchema.default('write'),
+  operation: symbolOperationSchema.optional(),
 });
+export const workClaimSchema = workClaimFields.refine(
+  (c) => validClaimIntent(c.resourceType, c.resourceKey, c.access, c.operation), claimIntentHelp,
+);
 export type WorkClaim = z.infer<typeof workClaimSchema>;
 
 /**
@@ -215,7 +234,24 @@ export const startAgentRunSchema = z.object({
   expectedSpecRevision: z.number().int().positive().optional(),
 });
 
+const tokenCounter = z.number().int().min(0).max(1_000_000_000);
+export const localObservationSchema = z.strictObject({
+  runId: z.string().uuid(),
+  total: tokenCounter.optional(),
+  input: tokenCounter.optional(),
+  read: tokenCounter.optional(),
+  contextPct: z.number().min(0).max(100).optional(),
+  cost: z.number().min(0).max(1_000_000).optional(),
+  costSource: z.enum(['measured', 'estimate']).optional(),
+  loop: z.enum(['repeated_edit', 'repeated_test_failure']).optional(),
+}).refine((r) => (r.read === undefined || (r.input !== undefined && r.read <= r.input)) &&
+    (r.input === undefined || (r.total !== undefined && r.input <= r.total)) &&
+    (r.cost === undefined) === (r.costSource === undefined), 'Inconsistent counters.');
+export type LocalObservation = z.infer<typeof localObservationSchema>;
+
 export const heartbeatAgentRunSchema = z.object({
+  observation: localObservationSchema.optional(),
+  generation: z.number().int().nonnegative().optional(),
   status: z.enum(['active', 'waiting', 'blocked']).optional(),
   claims: z.array(workClaimSchema).max(200).optional(),
   /** Which claim set this heartbeat replaces. Older clients update planned scope. */
@@ -235,6 +271,7 @@ export const heartbeatAgentRunSchema = z.object({
 });
 
 export const finishAgentRunSchema = z.object({
+  observation: localObservationSchema.optional(),
   status: z.enum(['completed', 'failed']).default('completed'),
   detail: z.string().trim().max(2_000).optional(),
   checkpoint: runCheckpointSchema

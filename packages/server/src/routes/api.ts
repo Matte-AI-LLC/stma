@@ -17,6 +17,7 @@ import {
 import { failedSignInsEmail, sendMail } from '../lib/mailer';
 import { recordRunOutcome, revokeAgentInstallation } from '../domain/agents';
 import { recordProviderObservation } from '../domain/providerEvidence';
+import { receiveLinear } from '../domain/linearSync';
 import { observeAdoBuild } from '../domain/adoEvidence';
 import { claimInviteMembership } from '../domain/invites';
 import {
@@ -563,6 +564,12 @@ function validGithubSignature(rawBody: string, header: string, secret: string): 
   return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
+apiRoutes.post('/api/hooks/linear/:connection', async (c) => {
+  const raw = new Uint8Array(await c.req.arrayBuffer());
+  const ok = await receiveLinear(c.get('db'), c.get('env'), c.req.param('connection'), raw, c.req.header('linear-signature') ?? '');
+  return ok ? c.json({ ok: true }) : c.json({ error: 'unverified_event' }, 403);
+});
+
 /** GitHub webhook (push events) → team announcement. */
 apiRoutes.post('/api/hooks/github/:token', async (c) => {
   const team = await teamByInboundToken(c);
@@ -586,7 +593,7 @@ apiRoutes.post('/api/hooks/github/:token', async (c) => {
     );
   }
   const event = c.req.header('x-github-event') ?? 'unknown';
-  if (!['push', 'issues', 'pull_request', 'workflow_run'].includes(event)) {
+  if (!['push', 'issues', 'pull_request', 'workflow_run', 'merge_group'].includes(event)) {
     return c.json({ ok: true, ignored: event });
   }
   let p: {
@@ -606,6 +613,7 @@ apiRoutes.post('/api/hooks/github/:token', async (c) => {
       updated_at?: string;
       head?: { ref?: string; sha?: string };
     };
+    merge_group?: { head_sha?: string; head_ref?: string; base_ref?: string };
     workflow_run?: {
       id?: number;
       workflow_id?: number;
@@ -621,6 +629,20 @@ apiRoutes.post('/api/hooks/github/:token', async (c) => {
     p = JSON.parse(raw);
   } catch {
     return c.json({ error: 'invalid payload' }, 400);
+  }
+
+  // A merge queue names a synthetic commit. Record the request solely on
+  // that SHA. A subsequent workflow_run can prove checks there, never on the PR head.
+  if (event === 'merge_group') {
+    const sha = p.merge_group?.head_sha;
+    if (p.action !== 'checks_requested' || typeof sha !== 'string' || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha))
+      return c.json({ ok: true, ignored: 'merge_group' });
+    const fact = await recordProviderObservation(c.get('db'), team.id, 'github', {
+      repositoryId: p.repository?.id?.toString(), deliveryId: c.req.header('x-github-delivery'),
+      subjectId: 'merge_group:' + sha.toLowerCase(), commitSha: sha, kind: 'merge_group',
+      state: 'checks_requested', observedAt: new Date(),
+    });
+    return c.json({ ok: true, recorded: fact.recorded });
   }
 
   // An issue opening or closing is work appearing and disappearing, which is

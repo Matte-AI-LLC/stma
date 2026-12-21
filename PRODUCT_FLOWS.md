@@ -14,6 +14,63 @@ Canonical paths: workspace **Agent connections** (connect, test, manage), **Work
 **Knowledge**, and the hosted **Evaluation** / **Organizations** surfaces. State labels describe
 evidence, not optimism.
 
+## From connection to reviewed work
+
+1. On **Agent connections**, select the application, method and project. In Codex, local
+   setup checks for duplicate names and MCP addresses. A separately named OAuth entry can
+   coexist when the client supports it. The server can list its own registrations only.
+   `whoami.connectionGuide` offers a new connection path without expanding existing access.
+2. After sign-in, reload the target session. In **Verify in your chat**, copy the prompt to
+   that session. It reads `whoami`, `list_projects` and `get_policy` and calls
+   `verify_connection` with the selected IDs, an unexpired check reference, the sanitized
+   local origin and policy hash. A fresh successful check records first and latest times.
+   A replay leaves them unchanged. Compare the returned identifier in the browser. Another
+   client holding the credential can make the call, so local session and hooks remain unknown.
+3. An enrolled connection records work with `log_project_work`. It supplies a single-line
+   summary, category, `in_progress` or `completed`, optional HTTPS link and UUID request ID.
+   Attribution uses the authenticated installation, its client type and its owner's unique
+   username. The agent cannot supply an alias or owner. A new report can be complete already.
+   A revision requires the same account, installation, project, item ID, expected revision
+   and a fresh request ID. Identical retries return the original revision. All project members
+   can read the latest reports and revision history. This needs no run, Git commit or task.
+   Decisions and outputs are optional lists of up to eight short entries each. An optional
+   `run_id` can reference the agent's run or a paired adapter run in the same project.
+   When the agent closes a run it can submit the same report once as `finish_run.outcome`
+   with the explicit run ID at the top level. Run closure and report status are independent.
+   A successful close can return `outcome.saved: false`. Check the log and retry the report
+   separately using `log_project_work`. An unchanged retry uses the original request ID.
+   Project Home and the first page of Work show the four latest reports, including work
+   done without a ticket. Choose **All updates** to search the full log, or **Work log** from
+   a filtered list, Board or Dispatched. Workspace Work pages through reports across projects.
+   Select a project name on a report to open its log. Item counts and review queues count
+   work items only. Project **Today** uses the browser time zone. An explicit `day` and `time_zone` in
+   `list_project_work_log` recover that day's last revision per item even after later changes.
+   Dates reflect server receipt time. Without a date, each item appears at its latest revision.
+   The report has no effect on delivery acceptance. Activity → Work changes shows the actual
+   project work events with actor, timestamp, version and recorded reasons.
+4. Work → Board shows one card per task on the current page. Lifecycle transitions determine
+   its column. Claims, conflicts, blockers and assignments annotate cards. Freezing pauses
+   automatic refresh. The project contract can opt into `ci_review_v1` with provider and
+   subject or `artifact_review_v1`. The server carries the required check across edits
+   until explicitly replaced or removed in a new revision. Review can begin while evidence
+   is pending. Human checks and acceptance require the template check to pass. A reviewer
+   can request changes while waiting.
+5. Evidence → Share a checkpoint copies a pair of IDs. With both `run_id` and
+   `checkpoint_id`, `get_evidence` returns that immutable client report and current
+   provider observations scoped to its repository and commit. Every reader needs independent
+   run access. A mismatched reference never falls back to a different report.
+6. Project Policy offers owner review when two distinct deliveries return on the same
+   criterion or two runs report drift against the same expected hash. Each suggestion names
+   its sources. Owners can dismiss or save a Knowledge draft. Delivery guidance requires an
+   explicit publish action. Drift alone suggests diagnosis. Review rechecks the source and
+   policy versions. The scan covers up to 100 returns, 300 criteria and 50 mismatches.
+7. `update_run.usage` accepts cumulative `cost_usd` and `total_tokens`. Only reports marked
+   `measured` count toward project warnings per run and per agent for runs started in the last
+   seven days. STMA groups paired adapters with their agent. Missing data stays unknown and
+   estimates stay separate. Policy can require a human to approve each new managed dispatch
+   where execution controls are enabled. This leaves existing jobs alone. STMA cannot enforce
+   an invoice limit on an external client.
+
 ## The model in one picture
 
 ```text
@@ -530,10 +587,10 @@ reader is `domain/accessHygiene.ts` (console-only).
    local hook credential uses DPAPI on Windows. Inherited inspector settings are removed from
    client child processes without changing provider/model settings.
 5. Setup authority is bounded exactly like every enrollment: fifteen minutes until the real client
-   initializes. The CLI reports *confirmed* only when a route that stays closed during pending
-   setup answers; `claude mcp get` makes the real Claude binary initialize at once, while Codex
-   confirms when the human next starts it. For this path a successful MCP `initialize` from the configured client is the
-   confirmation; the legacy model-run installer still needs its explicit `whoami`.
+   completes its handshake. The CLI reports *confirmed* only when a route that stays closed
+   during pending setup answers. `claude mcp get` runs the handshake at once. Codex confirms
+   when the human next starts it. The server accepts a successful legacy `initialize` or
+   a validated modern `tools/list`. The legacy model-run installer still needs `whoami`.
 6. A caught failure after redemption attempts scoped cleanup and self-revocation, reporting what
    was confirmed. An abruptly terminated process cannot run that cleanup. A redeemed code is not
    proof that local installation completed; server authorization, local files, native hook loading,
@@ -546,6 +603,18 @@ or ambiguous entries are preserved for review. Local cleanup and server revocati
 separately; UNCONFIRMED results require follow-up. Shared Git ignores, tightened permissions and
 empty directories may remain. A new code is needed after a redeemed attempt. This does not
 override endpoint protection or native hook trust.
+
+A native hook pinned by `connect`, activation or repair resolves the profile, run,
+outbox and command cache from the checkout that contains its runtime. It resolves
+relative file-tool targets against the hook process directory. Claims, content rules
+and repeated-edit observations use the same checkout-relative path. The hook ignores a
+profile in a subdirectory and cannot use an input `cwd` to pick a different connection.
+Outside the checkout or inside a nested Git repository it denies file edits and skips
+lifecycle delivery. Shell rules still depend on the local cache. Portable activation and
+custom unpinned commands keep their existing directory scope. Installed pins require
+explicit repair at the root with the updated CLI and a client restart.
+On Windows, use the full checkout path reported by Git for the client and portable
+activation. A shortened path may disagree with the root used for file claims.
 
 Participating STMA terminal setups serialize Claude and Codex configuration writes and recovery across
 checkouts. A stale snapshot is refused; recovery only reclaims a dead lock belonging to its own
@@ -592,8 +661,10 @@ skipping OAuth, bounded by project-only scope and one-click revocation.
 7. The client receives a one-hour access token and rotating refresh token and stores them using its
    own credential mechanism. Secrets never appear in STMA HTML, prompts, terminal commands,
    repository files or logs. A refresh rotates access and refresh values together.
-8. The first successful authenticated MCP `initialize` confirms OAuth client loading within the
+8. The first successful MCP handshake confirms OAuth client loading within the
    existing 15-minute setup window and updates last-seen state before its response is released.
+   This is `initialize` for legacy MCP or an authenticated `tools/list` with validated
+   2026-07-28 request metadata. `server/discover` alone does not activate access.
    Legacy connector credentials still require `whoami`. Confirmation is idempotent and cannot revive
    expired or revoked access. After reload, `whoami` verifies the visible identity and scope; project
    connections also read effective policy.
@@ -1110,6 +1181,30 @@ Missing origin is reported as `repository_identity_missing`; an existing name-on
   session (whose run began on its own commit) was refused on every resume, with `complete` refused
   from `needs_attention`, and only the sender could free the handoff by cancelling it. Work marked as
   needing attention before it was ever resumed is checked like any first resume.
+- For code handoffs the sender can attach `checkpoint.reproducibility` to the immutable
+  delivery or tested checkpoint. Files are identified by repository-relative path and
+  SHA-256 of the actual bytes. Environment names describe presence only. Each side collects
+  its own report with `stma handoff-manifest`. No peer path authorizes file access.
+  A changed report under an existing checkpoint request ID is refused. A checkpoint attached
+  without a branch must also be clean. Under Strict, once the run has supplied inputs for a
+  delivery or test at that commit, a later checkpoint cannot silently omit the manifest.
+  The offer pins the
+  effective owner policy, including its hash, independently of later device snapshots,
+  project baselines and policy publications. `get_session` carries the source inputs.
+- Strict is the default. A missing or changed pinned fixture, schema, seed, lockfile,
+  runtime, SDK or variable name blocks the first resume. Platform, architecture and time
+  zone differences warn unless required. The workspace and project lists of required keys
+  are combined. An explicit workspace mode sets the minimum for the project. Reproducible
+  requires a nonempty source report and a match for every pinned key. Advisory permits
+  input drift and surfaces the differences. All modes retain the Git checks.
+- In a blocking mode, absent required inputs stop the sender before quota charging or claim
+  release. On the first resume the receiver sends `reproducibility` alongside its Git facts.
+  A matching run start can establish the original SHA only. A refused comparison preserves
+  the lifecycle state and allows a corrected retry. The first successful comparison is stored
+  and reused on later resumes. The session and Work show the scope of verification.
+  Legacy checkpoint-only clients with no required inputs under Strict get `unchecked`.
+  Assignments and intent-only briefs keep their existing lifecycle. No local process is
+  controlled by this check, and a match gives no independent assurance that tests passed.
 - A hook-owned run is one branch: when the checkout switches branches, the hooks close that run
   and start another on the new branch, so a handoff received on a different branch resumes from
   a run whose start checkpoint is the handed-over commit. The write guard refuses `stale_ground`
@@ -1246,8 +1341,8 @@ Missing origin is reported as `repository_identity_missing`; an existing name-on
   refused before anything is read). Browse lists the twenty most recently updated issues whose
   state is not completed or canceled; search is Linear's own title filter over the same set. A
   picked issue is stored as `linear:ENG-42`, which neither `start_run`'s Jira lookup nor a
-  tracker comment reads, so a Linear key is never taken for a Jira one. STMA never writes to
-  Linear. Its transport has been measured only against the in-memory GraphQL fake.
+  Jira comment reads. An authorized human can link a Native Work item for refresh.
+  A workspace owner can separately confirm an outbound comment. Provider coverage here uses an in-memory GraphQL transport.
 - `assign_work` (and **Assign work** on the project page) is the other direction: a member names
   one connected agent as `list_teammates` lists it and dispatches a task to it. **Any member may
   dispatch, and any member may read the whole People and agents roster.** Neither path reads a
@@ -1471,6 +1566,105 @@ right calls from a natural-language prompt; exact-build real-client acceptance r
    of a run's Knowledge context.
 
 ## F6d - Picking work up on another machine, and four run-time reports
+
+**Tracing a file or commit.** An ordinary agent with project Work and Evidence access
+can call `history_for` with exactly one of `path` (literal, case-sensitive and relative to the
+repository) or `commit_sha` (full hash). The tool returns matching code deliveries with the
+contract at submission and the last human decision on each delivery and revision. A path
+must appear in that artifact's change report. A commit can match a delivery from before
+reports existed. Project repository identity, when configured, constrains artifact and
+checkpoint matches. Reopening a work item leaves the earlier decision in its own history.
+
+Exact path claims and commit checkpoint headers appear separately. Only current Work log
+revisions linked to the returned runs appear as related reports. A claim can be released
+without changes and a checkpoint can describe another person's commit. Results are
+untrusted data. No transcript, free-text inference or local Git search is involved. Each
+section returns the newest five by default (limit 1 to 10). Check `truncated_sections`.
+Empty results cannot establish that nobody worked on a file. A delivery can include
+Knowledge titles linked to that contract revision, filtered again for current audience and
+expiry. A closed session can supply a resolution through its exact checkpoint. Unversioned
+links are never assigned to a historical revision by guesswork. `stma trailer` prints work,
+revision, run and optional checkpoint references. Its read-only `--check FULL_SHA` resolves
+the commit in Git, compares the repository and delivery with `history_for` and checks any
+checkpoint against the commit or its first parent. Missing or trimmed results cannot verify it.
+
+### Coordinating concurrent changes
+
+- Open **Work → Board**. The planner uses up to 120 items and 500 active claims. It holds
+  items with unresolved dependencies, unknown scope or competing writes. A proposed wave
+  neither reserves a path nor starts a process. Recheck claims when the work actually starts.
+- On `start_run`, `update_run` or `assign_work`, add a `symbol` claim such as
+  `typescript:src/cart#Cart.add` alongside the relevant paths. A write may specify
+  `extend`, `modify_signature`, `replace` or `delete`. Keep path claims for file guards.
+  Different symbols can share imports, tests or implicit state.
+- For work-linked runs, store the returned generation with the run ID. Other callers can
+  request it with `include_generation`. Send both on updates and submission. A handoff
+  fences the old run even if an older client omits the generation. `stma refresh` can
+  create a self-handoff at a clean commit. It checks tool support before transfer.
+  In a new session, read the offer, accept it, claim on a fresh run, then resume with a
+  matching checkout and manifest. Reusing the old run cannot certify a new observation.
+- **Compare attempts** shows sibling attempts for the same owner, contract revision and
+  group in separate checkouts. Review per-criterion results, reported changes and measured
+  spend. A missing observation stays unknown. Locally, `stma check-semantic` compares two
+  commits with Git and Tree-sitter. Check coverage and rerun the tests before choosing.
+- **Independent review** lets an authorized human request a review of a code delivery
+  or route future deliveries on this revision to a named eligible agent. Codex and Claude
+  Code review across different accounts. `get_peer_review` returns the assigned packet
+  without earlier opinions. Use a trusted checkout to inspect that exact revision and
+  commit, then `submit_peer_review` with findings or an explicit inability to verify.
+  A later delivery supersedes that review. No model is invoked by routing. Only a human
+  can decide. A pending, blocking or inconclusive review requires the full Work page.
+- The **delivery summary** pins the delivery version, local test signals, scope coverage,
+  environment and policy observations, costs and independent review. Only observed checks
+  on the delivered commit count for that commit. A GitHub `merge_group` event records the
+  synthetic commit separately. An owner can preview a comment, choose a verified repository
+  and PR number or the current linked Linear issue, then confirm. The server checks the
+  preview digest, evidence and target again. Reconcile an uncertain result at the provider
+  before taking further action. A Linear refresh rereads the linked issue by ID after a
+  signed event and advances only to a newer revision. It never creates tickets or moves
+  their workflow state.
+
+### Receiving updates and making decisions
+
+An eligible agent installation may discover the `io.modelcontextprotocol/events` beta on
+`/mcp` with `server/discover` and `events/list`. Send `MCP-Protocol-Version: 2026-07-28`
+with matching request `_meta`, client info and capabilities. Discovery advertises the scoped
+tool catalog too. `tools/list` and `tools/call` share the legacy handlers and authorization.
+For `tools/call`, `Mcp-Name` must equal the requested tool. Poll delivery only. Set `Mcp-Method` to
+the method and add `Mcp-Name` for `events/poll`. Send `name`, `arguments` containing team
+and project, and `cursor: null` on the first call for each subscription. This starts at the
+current head. Keep the new cursor per credential, project and event. Drain `hasMore` and
+respect `nextPollMs`. Requery current state after `truncated` or a reconnect beyond seven
+days. `work.assigned` and `handoff.created` identify sessions. `review.requested` identifies
+work. `claim.released` prompts a waiting run to recheck with `update_run`. Another writer
+may have arrived. The event itself authorizes no write. Worker and analyst credentials have
+no polling surface.
+
+`/app/inbox` lists pending actions under the current user's access. Review the exact
+evidence before accepting a ready delivery, approving a dispatch or answering an agent.
+For Slack or Teams, start the inbox command in private chat, pair its one-time code in
+the signed-in browser and stage a specific action there. Reopen the chat command, match
+the reference and confirm within five minutes. Expired, replayed, revoked or stale actions
+cannot be reused. A changed version requires fresh review. A chat reply can supply the answer
+to a staged question. It cannot choose a different target or authorize a different account.
+
+### Checking the client
+
+A portable plugin needs a local CLI, a trusted environment and explicit per-checkout
+activation. Native hooks take precedence. Verify prompt, file denial, heartbeat and stop
+on each installed client. `stma env surface` fingerprints local configuration and live
+STMA tool definitions. Include explicit local catalog exports for other servers. Reuse the
+same inputs with `env baseline` and `env preflight`. Policy preview shows supported, partial
+and unsupported translations for each selected client without writing local configuration
+or providing a receipt.
+
+Opt into native session counters with `STMA_LOCAL_USAGE=1`. Missing usage stays unknown.
+Repeated edits or tests can prompt an intervention. A request to refresh context below 70%
+is skipped when a percentage is supplied. Supported Claude Code workers can cap client
+spend and workers can shorten their deadline. A configured server may accept bounded
+OTLP/HTTP JSON log observations from the installation on its live run. Only recognized
+tool outcomes, settings signal and timing metadata are retained. No telemetry event
+establishes a passing test, an applied policy or a human decision.
 
 These five came from one research package (2026-11-30); each is its first version.
 
@@ -1919,6 +2113,31 @@ their REST twins under `/api/agent/`; four managed-execution MCP tools (`list_ex
 A work item is a durable unit of work that outlives the agents, runs, sessions and trackers that
 touch it. Work, assignment, run and handoff are four records; the end of one never ends another.
 
+**Optional review of committed changes.** At the Git root run
+`stma verify --base FULL_SHA [--head FULL_SHA]`. The head defaults to the local HEAD.
+The CLI prints a single code artifact suitable for `submit_work.artifacts`. Inspect the
+reported names before submitting. No uncommitted changes, patch content or file bodies
+are sent by the command. The server rejects a report for a different repository or head.
+The base is chosen by the caller. A comparison is neither a Git ancestry check nor proof
+of who made the changes.
+
+The native Stop comparison is optional (`STMA_VERIFY_ON_STOP=1`). A guarded Claude Code
+installation sends a waiting heartbeat on Stop and finishes on SessionEnd. Without the
+write guard, Stop itself finishes the run. The comparison reserves 1.5 seconds for
+the lifecycle request, so the latter path has at most 700 ms for a comparison.
+A missing report says nothing about the diff. Run `stma verify --base FULL_SHA --head FULL_SHA`
+to inspect those commits directly.
+
+The current delivery card and `change_reports` in the submission and delivery read show
+the comparison against the submitted revision. Contract paths use case-sensitive
+directory or glob matching against literal Git names. Review new skip lines, removed
+assertion lines and TypeScript suppressions in the actual diff. Counters measure net
+line changes per hunk in supported files. A refactor can trigger them. Unsupported,
+binary and omitted paths reduce coverage. Missing scope and inconclusive matches stay
+unknown. An explicitly empty comparison raises a review prompt. A missing report
+leaves the ordinary delivery available. None of these signals satisfies a criterion,
+changes the evidence verdict or authorizes acceptance.
+
 New work opens with one acceptance criterion. **Add criterion** reveals additional rows, up to
 eight on creation. Provider and workflow inputs appear when a row asks for a provider check.
 When a run linked to the work sends a handoff, the brief offers **Review link**. A person confirms
@@ -2019,7 +2238,7 @@ compatibility run completed. The fixed local runtime's API-key execution path pa
 runs on Windows and macOS. This does not verify `stma worker` CLI configuration/start or
 interactive enrollment, Native Work delivery, or active-process cancellation. Ordinary-agent T2
 and the two-device T3 lab are separate flows and do not broaden managed-worker coverage. Ordinary
-MCP clients see 54 tools; attempt-scoped worker credentials see only their
+MCP clients see 65 tools. Attempt-scoped worker credentials see only their
 18 shared allowed tools, omitting the other schemas from the worker's model context while keeping
 request authorization in force.
 
@@ -2547,7 +2766,7 @@ decision roles, independent of the current viewer's browser proof.
 | --- | --- |
 | browser sign-up/team/invite/token/MCP | `packages/server/test/e2e.test.ts` |
 | one-use enrollment + project/team enforcement | `packages/server/test/scoped-enrollment.test.ts` |
-| terminal connect: ten-minute project-only command, non-consuming preview, initialize confirms, legacy path unchanged | `packages/server/test/terminal-connect.test.ts` |
+| terminal connect: ten-minute project-only command, non-consuming preview, MCP handshake confirms, legacy path unchanged | `packages/server/test/terminal-connect.test.ts` |
 | MCP OAuth and the Claude app: discovery, exact callbacks, PKCE, rotation, the two-minute refresh replay and reuse revocation; consent without a machine, Personal proposed, a first workspace made on the consent page, tool hints | `packages/server/test/mcp-oauth.test.ts`, `packages/server/test/claude-connector.test.ts` |
 | ChatGPT as a console: its callbacks and their lookalikes, the issuer on every authorization response, no machine, Personal proposed, never an assignee, its own card; the plugin, the registry entry, OpenAI's package and domain challenge | `packages/server/test/chatgpt-connector.test.ts`, `packages/server/test/directory-listings.test.ts`, `packages/server/test/terminal-connect.test.ts` |
 | Grok Bot as a console: Cursor's hosted callback, the desktop registration and lookalikes left as Cursor, no machine, Personal proposed, never an assignee, its own card, the `/oauth` ceiling for Cursor's addresses | `packages/server/test/grok-bot-connector.test.ts`, `packages/server/test/connection-state.test.ts` |

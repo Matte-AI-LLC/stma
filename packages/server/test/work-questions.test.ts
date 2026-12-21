@@ -232,7 +232,7 @@ it('requires a current Claude attempt on a managed assignment and withholds the 
   const child = await f.managed(target.id);
   expect((await rpc(child.attempt_token, 'tools/list')).rpc.result.tools.map((item: { name: string }) => item.name).sort())
     .toEqual([...EXECUTION_CHILD_TOOLS].sort());
-  expect((await rpc((await f.connection('Ordinary')).pat, 'tools/list')).rpc.result.tools).toHaveLength(59);
+  expect((await rpc((await f.connection('Ordinary')).pat, 'tools/list')).rpc.result.tools).toHaveLength(65);
   expect((await tool(child.attempt_token, 'get_session', args)).failed).toBe(false);
   expect((await tool(child.attempt_token, 'post_message', {
     session_id: f.sessionId, reply_to_message_id: questionId, body: 'Managed answer',

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { ACTIVE_AGENT_RUN_STATUSES, areAttemptSiblings, type WorkClaim, type WorkCommandOf, type WorkErrorCode, type WorkLinkKind } from '@bridge/shared';
-import { and, eq, inArray, isNull, notInArray, or, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNull, notInArray, or } from 'drizzle-orm';
 import type { Db } from '../db';
 import {
   agentEvents,
@@ -8,7 +8,6 @@ import {
   agentRuns,
   debugSessions,
   handoffs,
-  knowledgeAudienceProjects,
   knowledgeItems,
   knowledgeVersions,
   projects,
@@ -18,7 +17,7 @@ import {
   workLinks,
   workRevisions,
 } from '../db/schema';
-import { knowledgeReadableBy } from './knowledgeAccess';
+import { currentKnowledgeFor } from './knowledgeAccess';
 import type { Env } from '../env';
 import { isCanonicalUuid } from '../lib/ids';
 import { logLine } from '../lib/log';
@@ -56,7 +55,9 @@ import {
  * (an assignment made from the work, a run started for it, a controlled
  * rotation) write the revision a target was bound to; a link made after the
  * fact writes none, because nobody can say which contract the target was
- * working to before it was linked (`legacy_unversioned`).
+ * working to before it was linked (`legacy_unversioned`). A new Knowledge
+ * link records the contract the person is linking to at that moment. It
+ * says nothing about whether a particular agent consulted that publication.
  *
  * Every function that writes runs inside a Work transaction: either the
  * command envelope (`runWorkCommand`) or another domain's transaction through
@@ -208,21 +209,9 @@ async function targetInReach(
     .where(
       and(
         eq(knowledgeItems.id, id),
-        eq(knowledgeItems.teamId, ctx.teamId),
-        eq(knowledgeItems.state, 'active'),
-        eq(knowledgeVersions.status, 'published'),
-        // A record restricted from this principal is NOT_FOUND like one that
-        // does not exist: linking it would put its id on the work.
-        knowledgeReadableBy(principal.userId),
-        or(
-          eq(knowledgeVersions.audienceType, 'workspace_members'),
-          sql`exists (
-            select 1 from ${knowledgeAudienceProjects}
-            where ${knowledgeAudienceProjects.versionId} = ${knowledgeVersions.id}
-              and ${knowledgeAudienceProjects.teamId} = ${ctx.teamId}
-              and ${knowledgeAudienceProjects.projectId} = ${ctx.projectId}
-          )`,
-        ),
+        eq(knowledgeVersions.teamId, ctx.teamId),
+        eq(knowledgeVersions.itemId, knowledgeItems.id),
+        ...currentKnowledgeFor(ctx.teamId, ctx.projectId, principal.kind === 'agent' && principal.grant.scope === 'project', principal.userId),
       ),
     )
     .limit(1);
@@ -276,8 +265,8 @@ async function assertNotLinked(
 /**
  * Link a run, an assignment, a handoff or a Knowledge record to the work after
  * the fact, or correct an earlier link. A person may link anything in the
- * project; an agent only its own runs. Nothing is pinned (`legacy_unversioned`):
- * the revision a target was working to is known only when a Work flow created it.
+ * project and an agent may link its own runs. An execution linked after
+ * the fact stays unversioned. Knowledge records the current contract.
  *
  * A correction supersedes the earlier row and names why; it never edits or
  * deletes it, and it needs the old target to be in reach as well as the new
@@ -344,6 +333,7 @@ export async function linkTarget(
     await targetInReach(tx, ctx, principal, replaced.kind as WorkLinkKind, targetOf(replaced));
   }
   await assertNotLinked(tx, work.id, p.kind, targetId, replaced?.id ?? null);
+  const pinned = p.kind === 'knowledge' ? work.specRevision : null;
 
   const linkId = randomUUID();
   if (replaced) {
@@ -361,7 +351,7 @@ export async function linkTarget(
     projectId: ctx.projectId,
     kind: p.kind,
     ...targetColumns(p.kind, targetId),
-    specRevision: null,
+    specRevision: pinned,
     createdByKind: principal.kind,
     createdById: principalId(principal),
     createdAt: ctx.now,
@@ -380,7 +370,7 @@ export async function linkTarget(
         target_id: targetId,
         // Named apart from `spec_revision`, which the envelope stamps with the
         // work's own revision on every event.
-        pinned_revision: null,
+        pinned_revision: pinned,
         ...(replaced ? { replaces_link_id: replaced.id, reason: p.reason } : {}),
       },
     },
@@ -399,7 +389,7 @@ export async function linkTarget(
       link_id: linkId,
       kind: p.kind,
       target_id: targetId,
-      pinned_revision: null,
+      pinned_revision: pinned,
       ...(replaced ? { superseded_link_id: replaced.id } : {}),
     },
   };
@@ -610,6 +600,7 @@ export async function assignWork(
     resourceType: claim.type,
     resourceKey: claim.key,
     access: claim.access,
+    ...(claim.operation && { operation: claim.operation }),
   }));
   const assigned = await assignWorkInTransaction(tx, ctx, {
     env,

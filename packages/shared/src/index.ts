@@ -41,7 +41,7 @@ export const isThreadMessageKind = (kind: unknown): kind is ThreadMessageKind =>
   typeof kind === 'string' && (THREAD_MESSAGE_KINDS as readonly string[]).includes(kind);
 
 /** Bumped when the onboard_repo rules text changes meaningfully. */
-export const ONBOARD_RULES_VERSION = 2;
+export const ONBOARD_RULES_VERSION = 3;
 
 export * from './snapshot';
 export * from './compare';
@@ -56,6 +56,8 @@ export * from './fingerprint';
 export * from './delivery';
 export * from './knowledge';
 export * from './checkpoints';
+export * from './reproducibility';
 export * from './work';
+export * from './deliveryIntegrity';
 export * from './execution';
 export * from './repositoryIdentity';

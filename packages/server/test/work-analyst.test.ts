@@ -741,14 +741,16 @@ describe('the demo workspace shows the same questions answered', () => {
 });
 
 describe('the tools the analyst package uses', () => {
-  it('are the eight read and write tools of Native Work, and the guide names the questions', async () => {
+  it('are the ten read and write tools of Native Work, and the guide names the questions', async () => {
     expect(Object.keys(WORK_TOOL_PARAMS).sort()).toEqual([
       'create_work',
+      'get_peer_review',
       'get_work',
       'get_work_changes',
       'get_work_context',
       'list_work',
       'record_work_evidence',
+      'submit_peer_review',
       'submit_work',
       'update_work',
     ]);

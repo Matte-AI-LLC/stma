@@ -57,6 +57,42 @@ function diffSets(a: string[], b: string[]): { entries: DiffEntry[]; union: numb
   return { entries, union: new Set([...sa, ...sb]).size };
 }
 
+/** Compare only reported observations. Partial or absent coverage can never
+ * establish the absence of a hook or prove that a tool list is up to date. */
+function surfaceDiff(a: Snapshot['agentSurface'], b: Snapshot['agentSurface']) {
+  const results = new Map<string, { entries: DiffEntry[]; union: number }>();
+  if (!a && !b) return results;
+  const right = new Map((b?.items ?? []).map((row) => [row.kind + '.' + row.key, row]));
+  const left = new Map((a?.items ?? []).map((row) => [row.kind + '.' + row.key, row]));
+  const add = (code: string, entry?: DiffEntry) => {
+    const group = results.get(code) ?? { entries: [], union: 0 };
+    if (entry) group.entries.push(entry);
+    group.union++;
+    results.set(code, group);
+  };
+  if (a?.coverage !== 'complete' || b?.coverage !== 'complete') {
+    add('SURFACE_INCOMPLETE', { key: 'coverage', a: a?.coverage ?? 'unknown', b: b?.coverage ?? 'unknown', kind: 'mismatch' });
+  }
+  if (!a || !b) return results;
+  for (const key of [...new Set([...left.keys(), ...right.keys()])].sort()) {
+    const first = left.get(key), second = right.get(key);
+    const kind = (first ?? second)!.kind;
+    if (!first || !second) {
+      const certain = (first ? b : a).coverage === 'complete';
+      const code = !certain ? 'SURFACE_INCOMPLETE' : first ? 'SURFACE_MISSING'
+        : kind === 'hook' ? 'UNREGISTERED_HOOK' : kind === 'mcp' ? 'UNREGISTERED_MCP' : 'SURFACE_ADDED';
+      add(code, { key, a: first?.hash, b: second?.hash, kind: first ? 'only_a' : 'only_b' });
+    } else if (kind === 'tools' && first.version !== second.version) {
+      add('TOOL_VERSION_CHANGED', { key, a: first.version ?? 'unknown', b: second.version ?? 'unknown', kind: 'mismatch' });
+    } else if (first.hash !== second.hash) {
+      const code = kind === 'tools' ? first.version ? 'TOOL_DEF_DRIFT' : 'TOOL_DEF_CHANGED_VERSION_UNKNOWN'
+        : kind === 'hook' ? 'HOOK_DRIFT' : 'CONFIG_DRIFT';
+      add(code, { key, a: first.hash, b: second.hash, kind: 'mismatch' });
+    } else add('surface');
+  }
+  return results;
+}
+
 const SUMMARY_CAP = 80;
 
 /**
@@ -94,6 +130,8 @@ export function compareSnapshots(
   // An unreported list compares as empty here on purpose: the diff's job is to
   // show what the two snapshots say, and one of them says nothing.
   push('envVarNames', diffSets(a.envVarNames ?? [], b.envVarNames ?? []));
+
+  for (const [section, diff] of surfaceDiff(a.agentSurface, b.agentSurface)) push(section, diff);
 
   const gitA = a.git;
   const gitB = b.git;

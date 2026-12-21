@@ -715,7 +715,7 @@ describe('the pages', () => {
     const page = await pageText(srv.url, owner, ALPHA_CONNECTIONS);
     const row = text(rowOf(page, 'real-agent'));
     expect(row).toContain('authorized');
-    expect(row).toContain("the client's first MCP initialize after OAuth sign-in");
+    expect(row).toContain("the client's first MCP handshake after OAuth sign-in");
     expect((await rpc(srv.url, connected.accessToken, 'tools/list')).status).toBe(200);
 
     const [token] = await srv.db.select().from(tokens).where(eq(tokens.name, 'desk · real-agent'));
@@ -747,7 +747,7 @@ describe('the pages', () => {
     // adapter or next-step fields, and none of the owner's connection list.
     const roster = await pageText(srv.url, member, '/app/teams/fleet-works/agents');
     expect(roster).toContain('seed-ok');
-    for (const secret of ['Authorization', 'Next step', 'Local adapter', 'awaiting client', 'sign in again', 'first MCP initialize']) {
+    for (const secret of ['Authorization', 'Next step', 'Local adapter', 'awaiting client', 'sign in again', 'first MCP handshake']) {
       expect(roster, secret).not.toContain(secret);
     }
     const theirs = await pageText(srv.url, member, CONNECTIONS);

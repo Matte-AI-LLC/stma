@@ -8,7 +8,7 @@ export const WORKER_TOOLS = ['Read', 'Edit', 'Write', 'Glob', 'Grep'] as const;
 export interface RuntimeLaunch {
   executable: string; cwd: string; sessionId: string; configDirectory: string;
   settingsFile: string; mcpFile: string; hookContext: string; apiKey: string;
-  maxTurns: number; prompt: string;
+  maxTurns: number; maxUsd?: number; prompt: string;
 }
 export type RuntimeObservation =
   | { type: 'started'; sessionId: string; cwd: string; mcpReady: boolean }
@@ -54,7 +54,9 @@ export function verifyWorkerApiAuth(launch: RuntimeLaunch, run: typeof spawnSync
 }
 export function workerRuntimeArguments(launch: RuntimeLaunch): string[] {
   if (!/^[a-f0-9-]{36}$/i.test(launch.sessionId) || !Number.isInteger(launch.maxTurns) || launch.maxTurns < 1 || launch.maxTurns > 100) throw new Error('Invalid runtime limits or session identity.');
-  return ['--print', '--verbose', '--output-format', 'stream-json', '--session-id', launch.sessionId,
+  if (launch.maxUsd !== undefined && (!Number.isFinite(launch.maxUsd) || launch.maxUsd < 0.01 || launch.maxUsd > 10000 ||
+      Number(launch.maxUsd.toFixed(2)) !== launch.maxUsd)) throw new Error('Invalid spend limit.');
+  return ['--print', ...(launch.maxUsd !== undefined ? ['--max-budget-usd', launch.maxUsd.toFixed(2)] : []), '--verbose', '--output-format', 'stream-json', '--session-id', launch.sessionId,
     '--restricted', '--permission-mode', 'dontAsk', '--permission-prompts', 'none',
     '--setting-sources', '', '--settings', launch.settingsFile, '--strict-mcp-config', '--mcp-config', launch.mcpFile,
     '--tools', WORKER_TOOLS.join(','), '--allowedTools', [...WORKER_TOOLS, ...EXECUTION_CHILD_TOOLS.map((tool) => `mcp__${WORKER_MCP_ALIAS}__${tool}`)].join(','),

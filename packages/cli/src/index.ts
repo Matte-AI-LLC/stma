@@ -1,10 +1,14 @@
+import { bindingLocation, portable, readPortableBinding, type PortableBinding } from './portableState.js';
+import { observeHook, type MeterState } from './localUsage.js';
+import { collectAgentSurface } from './surface.js';
+import { portableEvent } from './portableHook.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { existsSync, readFileSync, realpathSync, writeFileSync, writeSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { PolicyDocument, Snapshot, WorkClaim } from '@bridge/shared';
+import { canonicalRepositoryIdentity, workArtifactSchema, localObservationSchema, symbolOperationSchema, workClaimSchema, type PolicyDocument, type Snapshot, type WorkClaim } from '@bridge/shared';
 import {
   ADAPTER_TARGETS,
   MAX_OUTBOX_EVENTS,
@@ -53,6 +57,10 @@ import {
   writeGuardHook,
 } from './branchGuard.js';
 import { LOCKFILE_NAMES, dotenvNames, scanEcosystems } from './collect.js';
+import { handoffManifest } from './handoffManifest.js';
+import { refreshOptions, refreshSession } from './refresh.js';
+import { checkSemantic } from './semantic.js';
+import { checkTrailer, verifyDelivery, VerifyError } from './verify.js';
 import {
   NEWS_TIMEOUT_MS,
   NEWS_CONTEXT_HANDOFF_LIMIT,
@@ -63,6 +71,8 @@ import {
   rememberAnnounced,
   renderNews,
   unseenNotes,
+  unseenReleases,
+  releaseLine,
   unseen,
   workStatusText,
   type News,
@@ -73,7 +83,7 @@ import { applyPolicy, readPolicyHash } from './policy.js';
 import { VERSION, clientHeaders } from './version.js';
 import { environmentNotice } from './notices.js';
 import { savedConnection, type ConnectionReference } from './connectionCredentials.js';
-import { checkoutAddedText, fileToolAddedText, fileToolClaims, nativeHookContext, nativeHookCanProvideContext, retainedHookPayload, hookSessionIdentity } from './fileGuard.js';
+import { checkoutAddedText, fileToolAddedText, fileToolClaims, nativeHookRoot, nativeHookContext, nativeHookCanProvideContext, retainedHookPayload, hookSessionIdentity } from './fileGuard.js';
 import { conflictReport, matchCommandRules, matchContentRules, parseCommandRules, parseContentRules, type RightOfWayConflict } from '@bridge/shared';
 import { testRunnerOf, TEST_RUNNERS, type TestRunObservation, type TestRunOutcome } from '@bridge/shared';
 import { checkNativeRuntime, prepareNativeRuntime } from './nativeInstall.js';
@@ -89,6 +99,8 @@ import { trustedCommand, trustedExecutable } from './trustedCommand.js';
 import { HookDeadlineExceeded, memoizeHookCredential, remainingHookMs, remainingHookTimeMs, withHookRuntime, withHookTimeReserve, withRequestBudget } from './hookRuntime.js';
 
 interface LocalConfig {
+  localMeter?: Record<string, MeterState>;
+  stopVerification?: { runId: string; artifact: unknown };
   nativeArtifacts?: NativeArtifacts;
   server?: string;
   /** Reference only. The bearer stays in the approved private native MCP config. */
@@ -166,7 +178,7 @@ export interface ManualStartEnvelope {
 
 type Flags = Map<string, string[]>;
 
-const cwd = process.cwd();
+let cwd = process.cwd();
 const stmaDir = path.join(cwd, '.stma');
 const configPath = path.join(stmaDir, 'local.json');
 const configLockPath = path.join(stmaDir, 'local.lock');
@@ -356,14 +368,16 @@ export function dirtyFiles(observed?: ReturnType<typeof gitContext>): string[] {
 
 function parseClaim(value: string): WorkClaim {
   const parts = value.split(':');
-  const types = new Set(['path', 'component', 'contract', 'migration', 'config']);
+  const types = new Set(['path', 'component', 'contract', 'migration', 'config', 'symbol']);
   if (!types.has(parts[0]!)) return { resourceType: 'path', resourceKey: value, access: 'write' };
   const resourceType = parts.shift() as WorkClaim['resourceType'];
   const possibleAccess = parts.at(-1);
   const access = possibleAccess === 'read' || possibleAccess === 'write' ? parts.pop()! : 'write';
-  const resourceKey = parts.join(':');
-  if (!resourceKey) fail(`Invalid scope claim: ${value}`);
-  return { resourceType, resourceKey, access: access as WorkClaim['access'] };
+  const operation = resourceType === 'symbol' && symbolOperationSchema.safeParse(parts.at(-1)).success
+    ? parts.pop() : undefined;
+  const claim = workClaimSchema.safeParse({ resourceType, resourceKey: parts.join(':'), access, ...(operation && { operation }) });
+  if (!claim.success) fail('Invalid scope claim. For symbols use symbol:language:module#Name:operation.');
+  return claim.data;
 }
 
 function sha256(data: string | Buffer): string {
@@ -403,6 +417,9 @@ function collectSnapshot(): Snapshot {
 }
 
 export async function connection(config: LocalConfig): Promise<{ server: string; token: string }> {
+  const binding = portable.getStore();
+  if (binding && ((process.env.STMA_URL && process.env.STMA_URL.replace(/\/$/, '') !== binding.server) ||
+      config.server !== binding.server)) throw Error('Portable server mismatch.');
   if (config.connection) {
     const reference = config.connection;
     const key = JSON.stringify([reference.client, reference.alias, config.server, process.env.STMA_URL]);
@@ -915,12 +932,34 @@ async function pullPolicy(flags: Flags): Promise<void> {
   }
 }
 
-async function environment(flags: Flags, action: 'baseline' | 'preflight'): Promise<void> {
-  const config = loadConfig();
+async function agentSurface(config: LocalConfig, catalogs: string[] = [], timeoutMs = 10000) {
+  return collectAgentSurface(cwd, async (method, params) => {
+    const response = await apiRequest<{ result?: unknown }>(config, '/mcp', {
+      method: 'POST', headers: { accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
+    }, timeoutMs);
+    return response.result;
+  }, catalogs);
+}
+
+async function environment(flags: Flags, action: 'baseline' | 'preflight' | 'surface'): Promise<void> {
+  const profile = one(flags, 'profile');
+  const config = profile ? loadProfileConfig(profile) : loadConfig();
+  const catalogs = all(flags, 'catalog');
+  if (action === 'surface') {
+    const surface = await agentSurface(config, catalogs);
+    console.log(JSON.stringify(surface, null, 2));
+    if (surface.coverage !== 'complete') process.exitCode = 2;
+    return;
+  }
   const runId = one(flags, 'run') ?? config.currentRunId;
   const team = required(flags, 'team');
   const project = required(flags, 'project');
   const snapshot = collectSnapshot();
+  if (one(flags, 'surface') === 'true' || catalogs.length) {
+    snapshot.agentSurface = await agentSurface(config, catalogs);
+    if (action === 'baseline' && snapshot.agentSurface.coverage !== 'complete') fail('Incomplete surface. Check stma env surface before recording a baseline.');
+  }
   const body = (run: string | undefined) => ({ team, project, runId: run, snapshot });
   if (action === 'preflight' && runId) {
     // Named in the body, the run is followed the same way: a check filed on a
@@ -966,10 +1005,10 @@ async function execRun(flags: Flags, command: string[]): Promise<void> {
 
 function adapterInstall(flags: Flags): void {
   const targetValue = required(flags, 'target');
-  if (!ADAPTER_TARGETS.includes(targetValue as AdapterTarget)) {
+  if (!ADAPTER_TARGETS.some((value) => value === targetValue)) {
     fail(`--target must be one of: ${ADAPTER_TARGETS.join(', ')}`);
   }
-  const target = targetValue as AdapterTarget;
+  const target = targetValue as (typeof ADAPTER_TARGETS)[number];
   const apply = one(flags, 'apply') === 'true';
   const local = loadConfig();
   const role = one(flags, 'role') ?? 'generalist';
@@ -1558,6 +1597,8 @@ function requestError(error: unknown): string {
 }
 
 function selectedAdapterProfile(flags: Flags, migrate: boolean): LoadedAdapterProfile {
+  const binding = portable.getStore();
+  if (binding) return binding.profile;
   const requested = one(flags, 'profile');
   let loaded = loadAdapterProfile(cwd, requested);
   if (loaded?.source === 'legacy' && migrate) {
@@ -1661,6 +1702,7 @@ export function buildNativeHeartbeatRequest(
 ): Record<string, unknown> {
   const usage = hookQuota(payload);
   const testRun = queuedTestRun(payload.testRun);
+  const observedUsage = localObservationSchema.safeParse(payload.observation);
   return {
     status: payload.hook_event_name === 'Stop' ? 'waiting' : 'active',
     claimSource: 'observed',
@@ -1668,6 +1710,7 @@ export function buildNativeHeartbeatRequest(
     ...(usage ? { usage } : {}),
     ...(payload.testsWatched === true ? { testsWatched: true } : {}),
     ...(testRun ? { testRun } : {}),
+    ...(observedUsage.success ? { observation: observedUsage.data } : {}),
     ...(eventId ? { checkpoint: gitCheckpoint(eventId, 'delivery', git) } : {}),
   };
 }
@@ -1846,6 +1889,7 @@ async function startNativeRun(
   const runId = result.run.id as string;
   if (!current) {
     const started = gitPosition();
+    const startCommit = typeof request?.headSha === 'string' ? request.headSha : started.headSha;
     updateProfileConfig(profile.id, (latest) => ({
       ...latest,
       currentRunId: runId,
@@ -1854,7 +1898,7 @@ async function startNativeRun(
       currentClaims: Array.isArray(request?.claims) ? (request.claims as WorkClaim[]) : [],
       adapterRuns: { ...(latest.adapterRuns ?? {}), [sessionKey]: runId },
       ...(started.branch ? { adapterRunBranches: { ...(latest.adapterRunBranches ?? {}), [sessionKey]: started.branch } } : {}),
-      ...(started.headSha ? { adapterRunCommits: { ...(latest.adapterRunCommits ?? {}), [sessionKey]: started.headSha } } : {}),
+      ...(startCommit ? { adapterRunCommits: { ...(latest.adapterRunCommits ?? {}), [sessionKey]: startCommit } } : {}),
       // The replacement has started, linked or not: the carry has done its job.
       ...(latest.adapterRunWork?.[sessionKey] ? { adapterRunWork: withoutSession(latest.adapterRunWork, sessionKey) } : {}),
     }));
@@ -2021,7 +2065,8 @@ async function completeNativeSetupWithinBudget(
         team: adapter.team,
         project: adapter.project,
         runId,
-        snapshot: collectSnapshot(),
+        snapshot: { ...collectSnapshot(), ...(process.env.STMA_SURFACE === '1'
+          ? { agentSurface: await agentSurface(local, [], 900) } : {}) },
       }),
     }, HOOK_REQUEST_TIMEOUT_MS);
     return environmentNotice(verdict);
@@ -2114,6 +2159,7 @@ function finishPendingAdoption(profileId: string): void {
     return {
       ...rest,
       adapterRuns: { ...rest.adapterRuns, [pending.session]: pending.to },
+      adapterRunCommits: withoutSession(rest.adapterRunCommits ?? {}, pending.session),
       pendingHookNotices: withoutSession(rest.pendingHookNotices ?? {}, pending.session),
       adapterRunContext: withoutSession(rest.adapterRunContext ?? {}, pending.session),
       currentRunId: current ? pending.to : rest.currentRunId,
@@ -2346,6 +2392,8 @@ async function processHookEvent(
       const notices: string[] = [
         ...(carriedStart ? [carriedStart] : []),
         ...(beat.notice ? [beat.notice] : []),
+        ...(Array.isArray(result?.local_observation?.warnings) ? result.local_observation.warnings
+          .filter((w: unknown) => typeof w === 'string').map((w: string) => oneLine(w, 220)) : []),
         ...collisionNotices(result?.conflicts),
       ];
       const contract = contractNotice(profile.id, beat.runId, result?.contract_changed);
@@ -2395,6 +2443,7 @@ async function processHookEvent(
           body: JSON.stringify({
             status: 'completed',
             ...(checkpoint ? { checkpoint } : {}),
+            ...(localObservationSchema.safeParse(event.payload.observation).success ? { observation: event.payload.observation } : {}),
           }),
         }, HOOK_REQUEST_TIMEOUT_MS);
       })
@@ -2411,7 +2460,8 @@ function hookOutput(target: AdapterTarget, notice?: string, event = 'UserPromptS
   if (!notice) return false;
   // Complete the OS write before advancing local inclusion cursors. This is
   // prepared context, not proof that the model received or understood it.
-  writeFileSync(1, JSON.stringify(nativeHookContext(target, event, notice)) + '\n');
+  if (portable.getStore() && event !== 'PostToolUse' && event !== 'UserPromptSubmit') return false;
+  writeFileSync(1, JSON.stringify(portable.getStore() ? { additional_context: notice } : nativeHookContext(target, event, notice)) + '\n');
   return true;
 }
 
@@ -2501,10 +2551,11 @@ async function adapterCommandGuard(flags: Flags, payload: Record<string, unknown
     // Fail open, with no command text in any diagnostic.
   }
   if (!denied) return;
+  if (portable.getStore()) { portableDeny('A published command rule blocked this shell operation.'); return; }
   console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: `STMA stopped this shell command: your team's published policy denies it. Rule: ${denied}. Tell your human which rule stopped you; do not run it another way or through another tool.` } }));
 }
 
-async function adapterFileGuard(flags: Flags, preread?: Record<string, unknown>): Promise<void> {
+async function adapterFileGuard(flags: Flags, preread?: Record<string, unknown>, portableClaims?: WorkClaim[]): Promise<void> {
   let reason = 'coordination_unavailable';
   let ownConflicts: string[] = [];
   let deniedRule: string | undefined;
@@ -2515,7 +2566,8 @@ async function adapterFileGuard(flags: Flags, preread?: Record<string, unknown>)
     if (!profile.config.writeGuard || profile.config.target === 'cursor') throw new Error('guard_not_enabled');
     const payload = preread ?? readHookPayload();
     const key = hookSessionKey(profile.config, payload);
-    const claims = fileToolClaims(cwd, payload);
+    const from = portable.getStore() ? cwd : process.cwd();
+    const claims = portableClaims ?? fileToolClaims(cwd, payload, from);
     finishPendingAdoption(profile.id);
     const local = loadProfileConfig(profile.id);
     const git = gitContext();
@@ -2545,7 +2597,14 @@ async function adapterFileGuard(flags: Flags, preread?: Record<string, unknown>)
           ? reply.contentRules.filter((line: unknown): line is string => typeof line === 'string')
           : [],
       );
-      const hits = rules.length === 0 ? [] : fileToolAddedText(cwd, payload).flatMap((added) =>
+      if (portableClaims && rules.length) {
+        const added = fileToolAddedText(cwd, payload, from);
+        if (portableClaims.some((claim) => !added.some((entry) => entry.path === claim.resourceKey))) {
+          portableDeny('The configured content policy requires an inspectable file operation.');
+          return;
+        }
+      }
+      const hits = rules.length === 0 ? [] : fileToolAddedText(cwd, payload, from).flatMap((added) =>
         matchContentRules(rules, added.path, added.text).map((rule) => ({ rule: rule.rule, path: added.path })));
       if (hits.length === 0) return;
       for (const hit of hits.slice(0, 5)) {
@@ -2574,6 +2633,7 @@ async function adapterFileGuard(flags: Flags, preread?: Record<string, unknown>)
       if (allConflicts.length && allConflicts.every((id) => sameAgent.includes(id))) ownConflicts = allConflicts;
     }
   } catch { /* Fail closed, with no raw tool input, response, path or credential in diagnostics. */ }
+  if (portable.getStore()) { portableDeny('STMA stopped this file operation (' + reason + '). Recheck the run and project policy.'); return; }
   const explanation = deniedRule
     ? `Your team's published policy denies this content here — ${deniedRule}. Tell your human which rule stopped you; do not bypass it through a shell or another tool.`
     : reason === 'repository_identity_missing'
@@ -2662,13 +2722,31 @@ function isPermanentHookFailure(error: unknown): boolean {
   return typeof status === 'number' && status >= 400 && status < 500;
 }
 
-async function adapterHook(flags: Flags): Promise<void> {
+async function runNativeHook(flags: Flags): Promise<void> {
+  const previous = cwd;
+  try {
+    cwd = nativeHookRoot(fileURLToPath(import.meta.url), previous);
+  } catch {
+    // Never consult another checkout's profile. A file edit still needs an
+    // explicit denial. Shell rules continue to use their best-effort contract.
+    if (one(flags, 'event') === 'guard') {
+      try { if (SHELL_TOOLS.has(String(readHookPayload().tool_name))) return; } catch { /* refuse an unreadable edit */ }
+      console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny',
+        permissionDecisionReason: 'STMA stopped this file edit: checkout_mismatch. Return to the connected Git checkout and retry.' } }));
+    } else console.error('[stma] Hook outside its connected Git checkout. No session was changed.');
+    return;
+  }
+  try { await adapterHook(flags); } finally { cwd = previous; }
+}
+
+async function adapterHook(flags: Flags, portableInput?: Record<string, unknown>, portableClaims?: WorkClaim[]): Promise<void> {
   const value = required(flags, 'event');
   if (value === 'guard') {
     // One PreToolUse entry serves both halves: the client hands the hook the
     // tool's name, and a shell tool is the command guard's.
     let payload: Record<string, unknown> | undefined;
-    try { payload = readHookPayload(); } catch { payload = undefined; }
+    try { payload = portableInput ?? readHookPayload(); } catch { payload = undefined; }
+    if (portableClaims) return adapterFileGuard(flags, payload, portableClaims);
     if (payload && SHELL_TOOLS.has(String(payload.tool_name))) return adapterCommandGuard(flags, payload);
     return adapterFileGuard(flags, payload);
   }
@@ -2677,7 +2755,7 @@ async function adapterHook(flags: Flags): Promise<void> {
   let payload: Record<string, unknown>;
   try {
     profile = selectedAdapterProfile(flags, true);
-    payload = readHookPayload();
+    payload = portableInput ?? readHookPayload();
     if (profile.config.target === 'claude-code' && payload.hook_event_name === 'SubagentStop' &&
       (typeof payload.agent_id !== 'string' || !payload.agent_id.trim() || payload.agent_id.length > 300)) {
       throw new Error('SubagentStop did not report a valid child agent identity; the parent run was not changed.');
@@ -2704,6 +2782,25 @@ async function adapterHook(flags: Flags): Promise<void> {
     }));
     return;
   }
+  if (!portable.getStore() && payload.hook_event_name === 'Stop' && process.env.STMA_VERIFY_ON_STOP === '1') {
+    try {
+      await withHookTimeReserve(1500, () => {
+        const local = loadProfileConfig(profile.id), key = hookSessionKey(profile.config, payload);
+        const runId = local.adapterRuns?.[key], base = local.adapterRunCommits?.[key];
+        if (!runId || !base || !RUN_ID_SHAPE.test(runId)) return;
+        const git = gitContext();
+        if (!git.worktreeClean || !git.repositoryIdentity || !git.headSha || local.adapterRunBranches?.[key] !== git.branch) return;
+        const artifact = verifyDelivery(cwd, git.repositoryIdentity, ['--base', base, '--head', git.headSha]);
+        if (artifact.kind !== 'code' || !artifact.integrity || gitPosition().headSha !== git.headSha) return;
+        const report = artifact.integrity;
+        const attention = !report.total_paths || report.files.length !== report.total_paths ||
+          report.files.some((file) => file.scan !== 'text' || file.assertions_removed || file.skips_added || file.suppressions_added);
+        updateProfileConfig(profile.id, (latest) => latest.adapterRuns?.[key] === runId
+          ? { ...latest, stopVerification: { runId, artifact } } : latest);
+        console.error(`[stma] ${attention ? 'Review changes' : 'Local comparison'} · ${report.total_paths} paths. Read with stma verify --run ${runId} --profile ${profile.id}.`);
+      });
+    } catch { /* The optional check must leave time to close the run. */ }
+  }
   const safePayload = retainedHookPayload(payload);
   // This runtime watches the shell for test commands on the clients whose
   // shell tools it knows, so a run with none can be told apart from a run
@@ -2718,6 +2815,22 @@ async function adapterHook(flags: Flags): Promise<void> {
     usedPct: quota.usedPct, source: quota.source,
     ...(typeof quota.resetsAt === 'string' && /^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(quota.resetsAt) ? { resetsAt: quota.resetsAt } : {}),
   };
+  // Transcript access is opt-in at the client process. Loop detection uses
+  // only the in-memory tool event and stores opaque counters locally.
+  if (process.env.STMA_LOCAL_USAGE === '1' || value === 'heartbeat') {
+    try {
+      const key = hookSessionKey(profile.config, payload);
+      updateProfileConfig(profile.id, (latest) => {
+        const result = observeHook({ root: cwd, from: portable.getStore() ? cwd : process.cwd(), target: profile.config.target, payload,
+          now: Date.now(), runId: latest.adapterRuns?.[key], previous: latest.localMeter?.[key],
+          enabled: process.env.STMA_LOCAL_USAGE === '1', event: value, test: safePayload.testRun });
+        if (result.observation) safePayload.observation = result.observation;
+        const meter = Object.entries(latest.localMeter ?? {}).filter(([id]) => id !== key);
+        meter.push([key, result.state]);
+        return { ...latest, localMeter: Object.fromEntries(meter.slice(-20)) };
+      });
+    } catch { /* Optional observations never cost lifecycle delivery. */ }
+  }
   const current: QueuedHookEvent = {
     id: randomUUID(),
     event: value as QueuedHookEvent['event'],
@@ -2914,6 +3027,8 @@ async function newsNotice(profile: LoadedAdapterProfile, sessionKey?: string, pr
     };
     const fresh = unseen(news, state);
     const freshNotes = unseenNotes(news, state);
+    const released = unseenReleases(news, state);
+    let shownReleases: typeof released = [];
     let shown: typeof fresh = [];
     let shownNotes: typeof freshNotes = [];
     const commit = () => updateProfileConfig(profile.id, (latest) => {
@@ -2925,25 +3040,30 @@ async function newsNotice(profile: LoadedAdapterProfile, sessionKey?: string, pr
         newsAnnounced: [...new Set([
           ...rememberAnnounced({ announced: latest.newsAnnounced }, shown, { prefix: scope, limit: 100 }),
           ...shownNotes.map((note) => scope + noteKey(note)),
+          ...shownReleases.map((item) => scope + 'released:' + item.id),
         ])].slice(-100),
       };
     });
     // A work assignment is accepted with the session's run, which the caller
     // reads once the queue this check overlapped is done.
     // Rendering outside this function's catch must cost nothing either.
-    return { hasFresh: fresh.length > 0 || freshNotes.length > 0, commit, render: (runId, maxBytes = 8 * 1024, fits) => {
+    return { hasFresh: fresh.length > 0 || freshNotes.length > 0 || released.length > 0, commit, render: (runId, maxBytes = 8 * 1024, fits) => {
       try {
         for (let count = Math.min(fresh.length, NEWS_CONTEXT_HANDOFF_LIMIT); count >= 0; count--) {
           const items = fresh.slice(0, count);
           // Notes ride along whole or not at all: a note announced is a note remembered.
           for (const notes of freshNotes.length ? [freshNotes, []] : [[]]) {
-            const text = renderNews(items, news.unreadSessions, config.mcpAlias, {
+            const summary = renderNews(items, news.unreadSessions, config.mcpAlias, {
               runId, notes, notesTotal: notes.length ? news.unreadProjectNotes ?? notes.length : 0,
             });
-            if (!text || Buffer.byteLength(text) > maxBytes || (fits && !fits(text))) continue;
-            shown = items;
-            shownNotes = notes;
-            return text;
+            for (const signals of released.length ? [released, []] : [[]]) {
+              const text = [...signals.map(releaseLine), summary].filter(Boolean).join('\n');
+              if (!text || Buffer.byteLength(text) > maxBytes || (fits && !fits(text))) continue;
+              shown = items;
+              shownNotes = notes;
+              shownReleases = signals;
+              return text;
+            }
           }
         }
       } catch { /* No cursor is committed without a rendered complete batch. */ }
@@ -2984,7 +3104,14 @@ async function watch(flags: Flags): Promise<void> {
         const news = (await response.json()) as News;
         const fresh = unseen(news, { announced });
         const freshNotes = unseenNotes(news, { announced });
-        announced = [...rememberAnnounced({ announced }, fresh, { limit: Infinity }), ...freshNotes.map(noteKey)];
+        const released = unseenReleases(news, { announced });
+        announced = [...rememberAnnounced({ announced }, fresh, { limit: Infinity }), ...freshNotes.map(noteKey),
+          ...released.map((item) => 'released:' + item.id)];
+        for (const item of released) {
+          const line = releaseLine(item);
+          console.log(line);
+          if (!firstPass) notifyDesktop('STMA', line);
+        }
         for (const note of freshNotes) {
           const who = note.byYou ? 'your other machine' : note.author ? oneLine(note.author, 64) : 'a teammate';
           const line = `note shared — ${quoted(note.title, 160)} by ${who}${note.project ? ` in ${oneLine(note.project, 80)}` : ''}`;
@@ -3362,8 +3489,31 @@ Commands:
   stma policy pull --team TEAM [--project PROJECT] [--apply]
   stma knowledge receipt --context UUID --manifest SHA256
                          explicitly report a context after this client applied it; never compliance
-  stma env baseline --team TEAM --project PROJECT
-  stma env preflight --team TEAM --project PROJECT
+  stma env surface [--profile ID] [--catalog FILE]
+  stma env baseline --team TEAM --project PROJECT [--surface] [--catalog FILE]
+  stma env preflight --team TEAM --project PROJECT [--surface] [--catalog FILE]
+  stma portable enable --team TEAM --project PROJECT --name AGENT [--client generic] [--apply]
+  stma portable status | disable --apply
+  stma refresh --run ID --summary TEXT [--context-pct N] [--profile ID] [handoff-manifest options]
+             Save a clean self-handoff. With measured context below 70%, leave the run active.
+             This ends the run. Start a fresh session on the same installation to resume.
+  stma check-semantic --left FULL_SHA --right FULL_SHA
+             Local trial merge and changed declaration review for JS, TS, TSX and Python.
+             Exit 1 on findings or a text conflict and 2 for an incomplete scan.
+  stma trailer --work ID --revision N --run ID [--checkpoint ID]
+  stma trailer --check FULL_SHA [--profile ID] [--team TEAM --project PROJECT]
+             Print identifiers to include in a commit message.
+  stma verify --base FULL_SHA [--head FULL_SHA]
+  stma verify --run ID --profile ID
+             At the Git root, compare two commits (head defaults to HEAD). Print one
+             code artifact for submit_work, with paths and local review signals.
+             Ignores uncommitted changes. No upload, patch text or acceptance decision.
+  stma handoff-manifest [--fixture PATH] [--schema PATH] [--seed PATH] [--lockfile PATH]
+                        [--env-name NAME] [--runtime NAME=VERSION] [--sdk NAME=VERSION]
+             At the Git root, print local reproducibility JSON for a checkpoint or resume.
+             Repeat flags as needed. Use relative paths with / and non-secret files only.
+             Includes known root lockfiles, Node, platform, architecture and time zone.
+             Checks selected names in the process environment. No upload or dotenv loading.
   stma connect CODE --server HTTPS_ORIGIN
              Run in a terminal at a Git checkout root with the command from Agent connections:
              adds the Claude Code (this checkout) or Codex (user config) MCP entry and the
@@ -3597,9 +3747,79 @@ async function branchCommand(action: string | undefined, rest: string[]): Promis
   fail('Usage: stma branch guard install|uninstall|status [--branch BRANCH] [--apply] · stma branch allow BRANCH|--current|--clear · stma branch check');
 }
 
+function portableDeny(reason: string) {
+  writeFileSync(1, JSON.stringify({ decision: 'deny', reason }) + '\n');
+}
+
+function nativeAlreadyEnabled(root: string): boolean {
+  const profiles = [loadAdapterProfile(root), ...adapterProfileIds(root).map((id) => loadAdapterProfile(root, id))];
+  return profiles.some((profile) => profile && (profile.source === 'legacy' || installedHookCount(root, profile.config) > 0));
+}
+
+function configurePortable(action: string | undefined, flags: Flags) {
+  if (!action || !['enable', 'disable', 'status'].includes(action)) fail('Use stma portable enable, disable or status.');
+  const root = realpathSync(cwd);
+  const existing = readPortableBinding(root);
+  if (action === 'status') {
+    console.log(!existing ? 'Portable hooks are disabled.' : nativeAlreadyEnabled(root)
+      ? 'Portable hooks are paused while native STMA hooks are installed.'
+      : `Portable hooks enabled for ${existing.profile.config.team}/${existing.profile.config.project}. Check client support separately.`);
+    return;
+  }
+  const apply = one(flags, 'apply') === 'true';
+  if (action === 'disable') {
+    if (existing && apply) atomicWriteJson(bindingLocation(root)!.file, null);
+    console.log(apply ? 'Portable hooks disabled. Private delivery state retained.' : 'Run with --apply to disable portable hooks.');
+    return;
+  }
+  if (existing) fail('Disable the existing portable connection first.');
+  if (nativeAlreadyEnabled(root)) fail('Native STMA hooks already handle this checkout.');
+  const checkout = gitContext();
+  if (!checkout.worktree || realpathSync(checkout.worktree) !== root || !checkout.repositoryIdentity) fail('Run at the root of a checkout with a supported origin.');
+  const team = required(flags, 'team'), project = required(flags, 'project'), agentName = required(flags, 'name');
+  if ([team, project, agentName].some((value) => !value.trim() || value.length > 120 || /[\x00-\x1f]/.test(value))) fail('Invalid portable profile field.');
+  const target = one(flags, 'client') ?? 'generic';
+  if (target !== 'generic' && target !== 'codex' && target !== 'claude-code') fail('Use generic, codex or claude-code.');
+  const url = new URL(one(flags, 'server') ?? process.env.STMA_URL ?? 'https://stma.ai');
+  if (url.href !== url.origin + '/' || (url.protocol !== 'https:' && !(url.protocol === 'http:' &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) fail('Use a trusted HTTPS origin or a local server.');
+  const server = url.origin;
+  console.log(`Portable Agent Plugins 1.1 hooks for ${root} with ${team}/${project} on ${server}. The handler uses STMA_TOKEN at runtime.`);
+  if (!apply) { console.log('Run with --apply to enable.'); return; }
+  const location = bindingLocation(root, true)!;
+  const id = 'portable-' + randomUUID();
+  const binding: PortableBinding = { root, identity: location.identity, server, directory: location.directory,
+    profile: { id, source: 'portable', config: { profileId: id, schemaVersion: 2, target,
+      team, project, agentName, applyPolicy: false, preflight: false, writeGuard: true } } };
+  portable.run(binding, () => updateProfileConfig(id, () => ({ server, agentName, clientType: target })));
+  atomicWriteJson(location.file, binding);
+}
+
+async function runPortableHook() {
+  const payload = readHookPayload();
+  if (typeof payload.cwd !== 'string' || !path.isAbsolute(payload.cwd)) return;
+  const binding = readPortableBinding(payload.cwd);
+  if (!binding) return;
+  const previous = cwd;
+  try {
+    cwd = binding.root;
+    if (nativeAlreadyEnabled(cwd)) return;
+    const event = portableEvent(cwd, payload);
+    if (!event) return;
+    const flags: Flags = new Map([['event', [event.type]]]);
+    await portable.run(binding, () => withHookRuntime(event.type, () =>
+      adapterHook(flags, event.payload, 'claims' in event ? event.claims : undefined)));
+  } catch {
+    if (payload.hook_event_name === 'PreToolUse') portableDeny('STMA could not check this operation. Verify the portable connection.');
+    else console.error('[stma] Portable lifecycle check failed.');
+  } finally { cwd = previous; }
+}
+
 export async function main(): Promise<void> {
   const argv = process.argv.slice(2);
   const [group, action, ...rest] = argv;
+  if (group === 'portable-hook') return runPortableHook();
+  if (group === 'portable') return configurePortable(action, parseFlags(rest).flags);
   // `serve` takes no action word — it is the command somebody runs before they
   // know anything about the tool — so its flags are parsed before the generic
   // pass, which would otherwise choke on the bare value in `serve --port 3000`.
@@ -3609,6 +3829,107 @@ export async function main(): Promise<void> {
     return version(parseFlags(argv.slice(1)).flags);
   }
   if (group === 'watch') return watch(parseFlags(argv.slice(1)).flags);
+  if (group === 'refresh') {
+    const checkout = terminalGitContext();
+    if (!checkout) fail('Run stma refresh at the root of a Git checkout.');
+    const opts = (() => {
+      try { return refreshOptions(argv.slice(1)); }
+      catch { return fail('Use stma refresh --run ID --summary "progress and next step" with optional --profile and manifest inputs.'); }
+    })();
+    const config = opts.profile ? loadProfileConfig(opts.profile) : loadConfig();
+    try {
+      const result = await refreshSession(checkout.root, opts, gitContext, async (method, params) => {
+        const rpc = await apiRequest<{ result?: unknown }>(config, '/mcp', {
+          method: 'POST', headers: { accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
+        });
+        if (!rpc.result) throw new Error('No MCP reply.');
+        return rpc.result;
+      });
+      console.log(JSON.stringify(result));
+      if (!result.transferred && result.reason !== 'below_threshold') process.exitCode = 1;
+    } catch {
+      fail('Could not confirm the self-handoff. Check the inbox and retry with unchanged inputs.');
+    }
+    return;
+  }
+  if (group === 'check-semantic') {
+    try {
+      const report = await checkSemantic(cwd, argv.slice(1));
+      console.log(JSON.stringify(report));
+      process.exitCode = !report.complete ? 2 : report.text_conflict || report.finding_count ? 1 : 0;
+    } catch {
+      console.error('Use stma check-semantic --left FULL_SHA --right FULL_SHA with two local commits, a single merge base and Git 2.38+.');
+      process.exitCode = 2;
+    }
+    return;
+  }
+  if (group === 'trailer') {
+    const { flags } = parseFlags(argv.slice(1));
+    if (flags.has('check')) {
+      const checkout = terminalGitContext();
+      const remote = safeRepositoryRemote(shell('git', ['remote', 'get-url', 'origin']) ?? '');
+      if (!checkout || !remote || [...flags.keys()].some(key => !['check', 'team', 'project', 'profile'].includes(key)))
+        fail('Use stma trailer --check FULL_SHA at a checkout root with a network origin.');
+      const profile = one(flags, 'profile'), config = profile ? loadProfileConfig(profile) : loadConfig();
+      const team = one(flags, 'team'), project = one(flags, 'project');
+      try {
+        const checked = await checkTrailer(checkout.root, canonicalRepositoryIdentity(remote), required(flags, 'check'), async commit_sha => {
+          const rpc = await apiRequest<{ result?: { isError?: boolean; content?: { text?: string }[] } }>(config, '/mcp', {
+            method: 'POST', headers: { accept: 'application/json, text/event-stream' },
+            body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method: 'tools/call',
+              params: { name: 'history_for', arguments: { team, project, commit_sha, limit: 10 } } }),
+          });
+          if (!rpc.result || rpc.result.isError) throw new Error('History unavailable.');
+          return JSON.parse(rpc.result.content?.[0]?.text ?? '');
+        });
+        console.log(JSON.stringify(checked));
+        if (!checked.linked) process.exitCode = 2;
+      } catch (error) {
+        fail(error instanceof VerifyError ? error.message : 'Could not read STMA history. Check the credential and project.');
+      }
+      return;
+    }
+    const work = required(flags, 'work'), run = required(flags, 'run'), rev = required(flags, 'revision');
+    const checkpoint = one(flags, 'checkpoint');
+    if (!RUN_ID_SHAPE.test(work) || !RUN_ID_SHAPE.test(run) || !/^[1-9][0-9]{0,8}$/.test(rev) ||
+        (checkpoint !== undefined && !RUN_ID_SHAPE.test(checkpoint))) fail('Use complete UUIDs and a positive revision number.');
+    console.log([`STMA-Work: ${work}`, `STMA-Revision: ${rev}`, `STMA-Run: ${run}`,
+      ...(checkpoint ? [`STMA-Checkpoint: ${checkpoint}`] : [])].join('\n'));
+    return;
+  }
+  if (group === 'verify') {
+    try {
+      const checkout = terminalGitContext();
+      if (!checkout) fail('Run stma verify at the root of a Git checkout.');
+      const remote = safeRepositoryRemote(shell('git', ['remote', 'get-url', 'origin']) ?? '');
+      if (!remote) fail('A network origin is required to identify the repository.');
+      if (argv.includes('--run')) {
+        const { flags } = parseFlags(argv.slice(1));
+        const runId = required(flags, 'run');
+        const saved = loadProfileConfig(required(flags, 'profile')).stopVerification;
+        const parsed = workArtifactSchema.safeParse(saved?.artifact);
+        if (!RUN_ID_SHAPE.test(runId) || saved?.runId !== runId || !parsed.success || parsed.data.kind !== 'code' ||
+            !parsed.data.integrity || parsed.data.commit_sha !== gitPosition().headSha ||
+            parsed.data.repository_identity !== canonicalRepositoryIdentity(remote) || !gitContext().worktreeClean ||
+            [...flags.keys()].some((key) => !['run', 'profile'].includes(key))) fail('No current local comparison for that run. Use stma verify --base FULL_SHA.');
+        console.log(JSON.stringify(parsed.data));
+      } else console.log(JSON.stringify(verifyDelivery(checkout.root, remote, argv.slice(1))));
+    } catch (error) {
+      fail(error instanceof VerifyError ? error.message : 'Could not inspect the local Git commits.');
+    }
+    return;
+  }
+  if (group === 'handoff-manifest') {
+    const checkout = terminalGitContext();
+    if (!checkout) fail('Run stma handoff-manifest at the root of a Git checkout.');
+    try {
+      console.log(JSON.stringify(handoffManifest(checkout.root, argv.slice(1))));
+    } catch (error) {
+      fail(requestError(error));
+    }
+    return;
+  }
   // `connect CODE --server …`: the code is positional because it is pasted, not typed.
   if (group === 'connect') {
     const positional = action && !action.startsWith('--') ? action : undefined;
@@ -3642,11 +3963,12 @@ export async function main(): Promise<void> {
   if (group === 'policy' && action === 'publish') return publishPolicy(flags);
   if (group === 'policy' && action === 'pull') return pullPolicy(flags);
   if (group === 'knowledge' && action === 'receipt') return reportKnowledgeReceipt(flags);
+  if (group === 'env' && action === 'surface') return environment(flags, 'surface');
   if (group === 'env' && action === 'baseline') return environment(flags, 'baseline');
   if (group === 'env' && action === 'preflight') return environment(flags, 'preflight');
   if (group === 'adapter' && action === 'install') return adapterInstall(flags);
   if (group === 'adapter' && action === 'activate') return adapterActivate(flags);
-  if (group === 'adapter' && action === 'hook') return withHookRuntime(required(flags, 'event'), () => adapterHook(flags));
+  if (group === 'adapter' && action === 'hook') return withHookRuntime(required(flags, 'event'), () => runNativeHook(flags));
   if (group === 'adapter' && action === 'status') return adapterStatus(flags);
   if (group === 'adapter' && action === 'doctor') return adapterDoctor(flags);
   if (group === 'adapter' && action === 'repair') return adapterRepair(flags);

@@ -93,9 +93,16 @@ describe('copy-ready native MCP setup requests', () => {
     expect(prompt).not.toContain('enrollment code:');
   });
 
-  it('keeps Codex on its one user-config identity and says so', () => {
+  it('targets one named Codex entry without claiming the whole machine has one identity', () => {
     const prompt = mcpConnectPrompt({ ...scope, client: 'codex' });
-    expect(prompt).toContain('every Codex task on this machine shares this one STMA identity');
+    expect(prompt).toContain('Codex loads this entry across checkouts');
+    expect(prompt).toContain('Use only stma-payments-api at https://stma.example.test/mcp');
+    const alternate = { ...scope, distinguishServer: true };
+    const alias = mcpServerAlias(alternate);
+    expect(alias).toMatch(/^stma-payments-api-[a-f0-9]{8}$/);
+    expect(alias).not.toEqual(mcpServerAlias({ ...alternate, baseUrl: 'https://stage.example.test' }));
+    expect(alias).not.toEqual(mcpServerAlias({ ...alternate, teamSlug: 'another' }));
+    expect(mcpConnectPrompt({ ...alternate, client: 'codex' })).toContain(`codex mcp get ${alias} >/dev/null 2>&1`);
     expect(prompt).not.toContain('SERVER_NAME');
   });
 

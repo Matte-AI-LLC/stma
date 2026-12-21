@@ -2270,7 +2270,8 @@ it('connects from inside a project on the one connections page, and refuses ther
   const again = await refused.text();
   expect(again).toContain('Name one agent and one machine');
   expect(again).toContain('value="mac-mini"');
-  expect(again).toContain('<option value="codex" selected="">');
+  expect(again).toContain('id="codex-terminal" data-initial=""');
+  expect(again).toContain('<input type="hidden" name="client" value="codex"/>');
   expect(again).not.toContain('stma_enroll_');
   expect(lit(again)).toEqual(['Agent connections']);
 

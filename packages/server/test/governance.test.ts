@@ -586,6 +586,8 @@ describe('policy from the UI', () => {
       protectedPaths: 'db/migrations/**',
       requiredEnvVarNames: 'DATABASE_URL',
       runtimes: 'node=22.14.0\npython=3.12.4',
+      handoffMode: 'strict',
+      handoffRequired: 'fixtures:data/cities.json\nenvVarNames:DATABASE_URL',
     });
     expect(res.status).toBe(302);
     expect(res.location).toContain('ok=');
@@ -597,6 +599,7 @@ describe('policy from the UI', () => {
     expect(html).toContain('db/migrations/**');
     expect(html).toContain('DATABASE_URL');
     expect(html).toContain('22.14.0');
+    expect(html).toContain('fixtures:data/cities.json');
     // Blank lines and stray whitespace are dropped, not published as rules.
     expect(html).not.toContain('<li></li>');
   });
@@ -615,6 +618,10 @@ describe('policy from the UI', () => {
     // the owner saw — not a second, web-only representation.
     expect(body.document.permissions.deny).toContain('push to main');
     expect(body.document.environment.runtimes.node).toBe('22.14.0');
+    expect(body.document.environment).toMatchObject({
+      handoffMode: 'strict',
+      handoffRequired: ['fixtures:data/cities.json', 'envVarNames:DATABASE_URL'],
+    });
     expect(body.hash).toMatch(/^[0-9a-f]{64}$/);
   });
 
@@ -624,6 +631,8 @@ describe('policy from the UI', () => {
     const html = (await page('/app/teams/bare-team/policy', ownerJar)).html;
     expect(html).toContain('Ship behind a feature flag');
     expect(html).toContain('node=22.14.0');
+    expect(html).toMatch(/value="strict" selected/);
+    expect(html).toContain('fixtures:data/cities.json\nenvVarNames:DATABASE_URL');
     // …and it says what the agents will receive, next to the form that changes it.
     expect(html).toContain('What get_policy will serve');
   });

@@ -1,5 +1,8 @@
 import { z } from 'zod/v3';
 import { CLAIM_RESOURCE_TYPES } from './agents';
+import { HANDOFF_MODES, HANDOFF_REQUIREMENTS_PER_SCOPE, handoffRequirementSchema } from './reproducibility';
+
+export const handoffRequirementsSchema = z.array(handoffRequirementSchema).max(HANDOFF_REQUIREMENTS_PER_SCOPE);
 
 export const policyDocumentSchema = z.object({
   guidance: z.array(z.string().trim().min(1).max(2_000)).max(200).default([]),
@@ -15,6 +18,10 @@ export const policyDocumentSchema = z.object({
     .object({
       requiredEnvVarNames: z.array(z.string().trim().min(1).max(200)).max(500).default([]),
       runtimes: z.record(z.string().trim().max(200)).default({}),
+      // An explicit Strict pins a workspace minimum. An unset mode lets a
+      // project choose its own, with Strict applied only after the merge.
+      handoffMode: z.enum(HANDOFF_MODES).optional(),
+      handoffRequired: handoffRequirementsSchema.optional(),
     })
     .default({ requiredEnvVarNames: [], runtimes: {} }),
   /**
@@ -73,6 +80,16 @@ export function mergePolicyDocuments(
   override?: PolicyDocument,
 ): PolicyDocument {
   if (!override) return base;
+  const workspaceMode = base.environment.handoffMode;
+  const projectMode = override.environment.handoffMode;
+  const handoffMode =
+    !workspaceMode || (projectMode && HANDOFF_MODES.indexOf(projectMode) > HANDOFF_MODES.indexOf(workspaceMode))
+      ? projectMode
+      : workspaceMode;
+  const handoffRequired = unique([
+    ...(base.environment.handoffRequired ?? []),
+    ...(override.environment.handoffRequired ?? []),
+  ]);
   return {
     guidance: unique([...base.guidance, ...override.guidance]),
     permissions: {
@@ -90,6 +107,9 @@ export function mergePolicyDocuments(
         ...override.environment.requiredEnvVarNames,
       ]),
       runtimes: { ...base.environment.runtimes, ...override.environment.runtimes },
+      // Existing documents and their policy receipt hashes stay unchanged.
+      ...(handoffMode ? { handoffMode } : {}),
+      ...(handoffRequired.length ? { handoffRequired } : {}),
     },
     autonomy: {
       // Union, like every other list here: a project may add ground that needs a

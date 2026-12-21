@@ -1,4 +1,4 @@
-import { ACTIVE_AGENT_RUN_STATUSES, WORK_VIEWS, parseWorkKey, type WorkScope } from '@bridge/shared';
+import { ACTIVE_AGENT_RUN_STATUSES, WORK_LIMITS, WORK_VIEWS, parseWorkKey, type WorkScope } from '@bridge/shared';
 import { and, asc, count, desc, eq, inArray, isNull, sql } from 'drizzle-orm';
 import { alias } from 'drizzle-orm/pg-core';
 import { Hono, type Context } from 'hono';
@@ -13,6 +13,7 @@ import {
   knowledgeItems,
   memberships,
   projects,
+  teamIntegrations,
   users,
   workCriteria,
   workItems,
@@ -32,7 +33,7 @@ import { NO_EVIDENCE, evidenceState, readEvidence, type WorkEvidenceState } from
 import { blockingState, type WorkBlockingState } from '../domain/workGraph';
 import { getWork, listWork } from '../domain/workRead';
 import { knowledgeReadableBy } from '../domain/knowledgeAccess';
-import { loadRevision } from '../domain/workRevisions';
+import { loadRevision, templateCheck } from '../domain/workRevisions';
 import { humanPrincipal, type WorkRefusalError } from '../domain/workTypes';
 import { timeAgo } from '../lib/format';
 import { ensureRail } from '../lib/rail';
@@ -47,7 +48,14 @@ import {
   nameRows,
   rowFromCriterion,
 } from '../lib/workForm';
-import { workQueue } from '../lib/workQueue';
+import { pageWindow } from '../lib/pagination';
+import { workQueue, workspaceWorkLog } from '../lib/workQueue';
+import { providerTargets, sendProviderPost, statusComment } from '../domain/providerPosts';
+import { changeLinearLink } from '../domain/linearSync';
+import { deliveryStamps } from '../domain/deliveryStamp';
+import { changePeerReview, configureReviewRoute, peerPanel, routingPanel } from '../domain/peerReviews';
+import { compareAttempts, projectWaves } from '../lib/workPlanning';
+import { boardSignals, type BoardSignal } from '../lib/workBoard';
 import { workExecutions } from '../lib/workExecution';
 import type { AppEnv, User } from '../types';
 import {
@@ -69,6 +77,7 @@ import {
   type WorkFormOptions,
 } from '../ui/WorkPages';
 import { dispatchedLedger } from './sessions';
+import { projectWorkPreview, WorkLogCard, WORK_LOG_PREVIEW_SIZE } from './projectWorkLog';
 import { runHref } from './runs';
 
 /**
@@ -366,9 +375,10 @@ const takers = alias(agentInstallations, 'work_console_taker');
  * accepted, an agent that accepted, a run recorded as active. Never "running":
  * nothing here observes a process.
  */
-async function agentSides(db: Db, ids: readonly string[]): Promise<Map<string, string[]>> {
+async function agentSides(db: Db, ids: readonly string[], boardProject?: string) {
   const out = new Map<string, string[]>();
-  if (!ids.length) return out;
+  const signals = new Map<string, BoardSignal>();
+  if (!ids.length) return { agents: out, signals };
   const add = (workId: string, line: string) => out.set(workId, [...(out.get(workId) ?? []), line]);
   const offers = await db
     .select({
@@ -408,7 +418,7 @@ async function agentSides(db: Db, ids: readonly string[]): Promise<Map<string, s
     );
   }
   const runs = await db
-    .select({ workId: workLinks.workId, status: agentRuns.status, agent: agentInstallations.name })
+    .select({ workId: workLinks.workId, status: agentRuns.status, agent: agentInstallations.name, runId: agentRuns.id })
     .from(workLinks)
     .innerJoin(agentRuns, eq(agentRuns.id, workLinks.runId))
     .innerJoin(agentInstallations, eq(agentInstallations.id, agentRuns.installationId))
@@ -421,7 +431,16 @@ async function agentSides(db: Db, ids: readonly string[]): Promise<Map<string, s
       ),
     )
     .limit(200);
+  const byRun = boardProject ? await boardSignals(db, boardProject, runs.map((run) => run.runId)) : undefined;
   for (const run of runs) {
+    const signal = byRun?.get(run.runId);
+    if (signal) {
+      const prior = signals.get(run.workId);
+      signals.set(run.workId, {
+        claims: (prior?.claims ?? 0) + signal.claims,
+        overlap: prior?.overlap === 'write' ? 'write' : signal.overlap ?? prior?.overlap,
+      });
+    }
     add(
       run.workId,
       run.status === 'waiting' || run.status === 'blocked'
@@ -429,22 +448,23 @@ async function agentSides(db: Db, ids: readonly string[]): Promise<Map<string, s
         : `run ${run.status === 'starting' ? 'starting' : 'active'} (${run.agent})`,
     );
   }
-  return out;
+  return { agents: out, signals };
 }
 
-async function rowExtras(db: Db, items: readonly ListItem[]): Promise<Map<string, RowExtras>> {
+async function rowExtras(db: Db, items: readonly ListItem[], boardProject?: string): Promise<Map<string, RowExtras>> {
   const ids = items.map((item) => item.id);
   const blocking = await blockingState(
     db,
     items.filter((item) => item.flags.blocked).map((item) => item.id),
   );
   const evidence = await evidenceState(db, ids);
-  const sides = await agentSides(db, ids);
+  const sides = await agentSides(db, ids, boardProject);
   return new Map(
     items.map((item) => [
       item.id,
       {
-        agents: sides.get(item.id) ?? [],
+        agents: sides.agents.get(item.id) ?? [],
+        signal: sides.signals.get(item.id),
         waiting: waitingWords(blocking.get(item.id)),
         evidence: evidenceWords(item.state, evidence.get(item.id)),
       },
@@ -470,14 +490,14 @@ workRoutes.get(PATH, async (c) => {
   const db = c.get('db');
   const principal = humanPrincipal(f.user.id);
   const rawTab = c.req.query('tab') ?? 'all';
-  const tab = rawTab === 'dispatched' || LIST_TABS.includes(rawTab) ? rawTab : 'all';
+  const tab = rawTab === 'dispatched' || rawTab === 'board' || LIST_TABS.includes(rawTab) ? rawTab : 'all';
   const archived = c.req.query('archived') === '1';
   await ensureRail(db, f.user, f.team.slug, f.project.slug);
 
-  const view = tab === 'dispatched' ? 'all' : tab;
+  const view = tab === 'dispatched' || tab === 'board' ? 'all' : tab;
   let cursor = c.req.query('cursor') || undefined;
   // The dispatched tab needs only the counts; it reads one row for them.
-  const limit = tab === 'dispatched' ? 1 : 20;
+  const limit = tab === 'dispatched' ? 1 : tab === 'board' ? WORK_LIMITS.listMax : 20;
   let result = await listWork(db, principal, f.project.id, { view, include_archived: archived }, { cursor, limit });
   if (isError(result) && result.error.code === 'INVALID_INPUT' && cursor) {
     // A cursor from another page of another day: start the view again rather than refuse it.
@@ -498,6 +518,11 @@ workRoutes.get(PATH, async (c) => {
 
   const items = result.items as ListItem[];
   const ok = c.req.query('ok');
+  const [extras, workLog, waves] = await Promise.all([
+    rowExtras(db, items, tab === 'board' ? f.project.id : undefined),
+    tab === 'all' && !cursor && !archived ? projectWorkPreview(db, f.team.slug, f.project) : null,
+    tab === 'board' ? projectWaves(db, f.project.id) : undefined,
+  ]);
   return c.html(
     <WorkListPage
       managedAnalyst={c.get('capabilities').managedAnalyst}
@@ -510,7 +535,9 @@ workRoutes.get(PATH, async (c) => {
       nextCursor={(result.next_cursor as string | null) ?? null}
       counts={counts}
       dispatched={dispatched}
-      extras={await rowExtras(db, items)}
+      extras={extras}
+      workLog={workLog}
+      waves={waves}
       ok={ok && OK_TEXT[ok] ? ok : undefined}
     />,
   );
@@ -869,16 +896,35 @@ async function renderDetail(
         }
       : {}),
   };
+  const posts = f.role === 'owner' && !detail.archived_at ? await providerTargets(db, f.team.id, f.project.id, detail.id) : undefined;
+  // Rendering Work needs the unambiguous workspace name alone. Secret
+  // access is reserved for an explicit connection action.
+  const linear = isAuthority ? await db.select({ repo: teamIntegrations.repo }).from(teamIntegrations)
+    .where(and(eq(teamIntegrations.teamId, f.team.id), eq(teamIntegrations.provider, 'linear'))).limit(2) : [];
+  const stamps = await deliveryStamps(db, principal, f.project.id, detail.id);
+  const reviews = await peerPanel(db, principal, f.project.id, detail.id);
+  const routing = isAuthority ? await routingPanel(db, principal, f.project.id, detail.id) : undefined;
+  const attempts = await compareAttempts(db, f.project.id, detail.id as string, Number(detail.spec_revision));
+  const checkTemplate = revision?.acceptancePolicy.check_template ?? undefined;
+  const managedCheckId = checkTemplate ? templateCheck(checkTemplate).id : undefined;
   const page = (refused: Refused | undefined) => (
     <WorkDetailPage
       user={f.user}
       team={f.team}
       project={f.project}
       work={detail}
+      attempts={attempts}
+      reviews={reviews}
+      routing={routing}
+      stamps={stamps}
+      linear={linear.length === 1 ? linear[0]!.repo : undefined}
+      posts={posts ? { ...posts, status: statusComment(detail.key, detail.spec_revision, detail.state) } : undefined}
       evidence={evidence as Rec}
       execution={execution}
       managedExecution={managedExecution}
-      criteriaRows={(revision?.criteria ?? []).map((criterion) =>
+      checkTemplate={checkTemplate}
+      managedCheckId={managedCheckId}
+      criteriaRows={(revision?.criteria ?? []).filter((row) => row.id !== managedCheckId).map((criterion) =>
         rowFromCriterion({
           id: criterion.id,
           text: criterion.text,
@@ -1089,6 +1135,59 @@ async function connectedWithOwnHooks(db: Db, installationId: string): Promise<bo
   return Array.isArray(row?.capabilities) && (row.capabilities as unknown[]).includes(TERMINAL_CONNECT_CAPABILITY);
 }
 
+workRoutes.post(`${PATH}/:key/provider-comment`, async (c) => {
+  if (c.req.header('origin') !== new URL(c.get('env').baseUrl).origin || c.req.header('sec-fetch-site') === 'cross-site') return c.notFound();
+  const f = await scopeFor(c);
+  if (f instanceof Response) return f;
+  if (f.role !== 'owner') return c.notFound();
+  const db = c.get('db'), key = c.req.param('key');
+  const id = await workIdFor(db, f.project.id, key);
+  if (!id) return c.notFound();
+  const form = new Form(await c.req.parseBody({ all: true }).catch(() => ({})));
+  const outcome = await sendProviderPost(db, c.get('env'), f.user.id, f.project.id, id, {
+    version: form.text('expected_version'), digest: form.text('digest'), targetId: form.text('target_id'),
+    connectionVersion: form.text('connection_version'), number: form.text('pr_number'), confirmed: form.text('confirm') === 'yes',
+  });
+  if (outcome !== 'sent') return c.text('Comment delivery was not confirmed (' + outcome + '). Check recent posts and reload before any new action.', 409);
+  return c.redirect(`${workItemHref(f.team.slug, f.project.slug, key)}#provider-comments`, 303);
+});
+
+workRoutes.post(`${PATH}/:key/linear`, async (c) => {
+  if (c.req.header('origin') !== new URL(c.get('env').baseUrl).origin || c.req.header('sec-fetch-site') === 'cross-site') return c.notFound();
+  const f = await scopeFor(c);
+  if (f instanceof Response) return f;
+  const db = c.get('db'), key = c.req.param('key');
+  const id = await workIdFor(db, f.project.id, key);
+  if (!id) return c.notFound();
+  const form = new Form(await c.req.parseBody({ all: true }).catch(() => ({})));
+  const result = await changeLinearLink(db, c.get('env'), f.user.id, f.project.id, {
+    work_id: id, request_id: form.text('request_id'), expected_version: form.text('expected_version'),
+    action: form.text('action'), identifier: form.text('identifier') || undefined, ref_id: form.text('ref_id') || undefined,
+  });
+  return isError(result) ? c.text(result.error.message, 409)
+    : c.redirect(`${workItemHref(f.team.slug, f.project.slug, key)}#external`, 303);
+});
+
+workRoutes.post(`${PATH}/:key/peer-review`, async (c) => {
+  if (c.req.header('origin') !== new URL(c.get('env').baseUrl).origin || c.req.header('sec-fetch-site') === 'cross-site') return c.notFound();
+  const f = await scopeFor(c);
+  if (f instanceof Response) return f;
+  const db = c.get('db'), key = c.req.param('key');
+  const workId = await workIdFor(db, f.project.id, key);
+  if (!workId) return c.notFound();
+  const form = new Form(await c.req.parseBody({ all: true }).catch(() => ({})));
+  const result = form.text('action') === 'routing' ? await configureReviewRoute(db, humanPrincipal(f.user.id), {
+    work_id: workId, expected_version: form.text('expected_version'), request_id: form.text('request_id'),
+    spec_revision: Number(form.text('spec_revision')), reviewer: form.text('reviewer'),
+  }) : await changePeerReview(db, humanPrincipal(f.user.id), {
+    work_id: workId, expected_version: form.text('expected_version'), request_id: form.text('request_id'),
+    spec_revision: Number(form.text('spec_revision')), delivery_id: form.text('delivery_id'),
+    commit_sha: form.text('commit_sha'), reviewer: form.text('reviewer'),
+  });
+  if (isError(result)) return c.text(result.error.message, 409);
+  return c.redirect(`${workItemHref(f.team.slug, f.project.slug, key)}#delivery-review`, 303);
+});
+
 workRoutes.post(`${PATH}/:key/decision`, async (c) => {
   const f = await scopeFor(c);
   if (f instanceof Response) return f;
@@ -1127,5 +1226,15 @@ workRoutes.get('/app/teams/:slug/work', async (c) => {
   const found = await teamForUser(db, user.id, c.req.param('slug') ?? '');
   if (!found) return c.notFound();
   await ensureRail(db, user, found.team.slug, null);
-  return c.html(<WorkQueuePage user={user} team={found.team} queue={await workQueue(db, found.team.id, user.id)} />);
+  const w = pageWindow(c.req.query('page'), WORK_LOG_PREVIEW_SIZE);
+  const [queue, reports] = await Promise.all([
+    workQueue(db, found.team.id, user.id),
+    workspaceWorkLog(db, found.team.id, w),
+  ]);
+  return c.html(<WorkQueuePage user={user} team={found.team} queue={queue}
+    workLog={reports.items.length || w.page > 1 ? (
+      <WorkLogCard team={found.team.slug} rows={reports.items} href={`/app/teams/${found.team.slug}/work`}
+        workspace={{ window: w, hasMore: reports.hasMore }} />
+    ) : null}
+  />);
 });

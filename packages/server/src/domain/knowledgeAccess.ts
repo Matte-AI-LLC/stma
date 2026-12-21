@@ -1,6 +1,6 @@
-import { and, inArray, isNull, not, or, sql, type SQL } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, not, or, sql, type SQL } from 'drizzle-orm';
 import type { Db } from '../db';
-import { knowledgeItems, knowledgeReadGrants, memberships } from '../db/schema';
+import { knowledgeAudienceProjects, knowledgeItems, knowledgeReadGrants, knowledgeVersions, memberships } from '../db/schema';
 
 /**
  * Who may read a restricted Knowledge record (2026-12-05, migration 0068).
@@ -38,6 +38,53 @@ export function knowledgeReadableBy(readerId: string | null): SQL {
         and read_grant.user_id = ${readerId}
         and read_grant.granted_at >= grant_member.created_at)`,
   )!;
+}
+
+export function audienceCondition(
+  teamId: string,
+  projectId: string | null,
+  projectCredential: boolean,
+): SQL {
+  const selected = projectId
+    ? sql`exists (
+        select 1 from ${knowledgeAudienceProjects}
+        where ${knowledgeAudienceProjects.versionId} = ${knowledgeVersions.id}
+          and ${knowledgeAudienceProjects.teamId} = ${teamId}
+          and ${knowledgeAudienceProjects.projectId} = ${projectId}
+      )`
+    : sql`false`;
+  if (projectCredential) {
+    // A project credential is intentionally narrower than a human/team token:
+    // workspace_members is not inherited merely because its owner is a member.
+    return and(eq(knowledgeVersions.audienceType, 'selected_projects'), selected)!;
+  }
+  return projectId
+    ? or(eq(knowledgeVersions.audienceType, 'workspace_members'), selected)!
+    : eq(knowledgeVersions.audienceType, 'workspace_members');
+}
+
+export function currentKnowledgeFor(teamId: string, projectId: string | null, projectCredential: boolean, readerId: string | null): SQL[] {
+  return [
+    eq(knowledgeItems.teamId, teamId),
+    eq(knowledgeItems.state, 'active'),
+    eq(knowledgeVersions.status, 'published'),
+    or(isNull(knowledgeVersions.validUntil), gt(knowledgeVersions.validUntil, new Date()))!,
+    audienceCondition(teamId, projectId, projectCredential),
+    // Restriction is a second gate on top of the audience, in SQL, so it holds
+    // before any count, page or snippet is taken.
+    knowledgeReadableBy(readerId),
+  ];
+}
+
+/** Resolve only current publications the credential and reader can both reach. */
+export async function visibleLinkedKnowledge(db: Db, teamId: string, projectId: string, projectCredential: boolean,
+  readerId: string, ids: string[]) {
+  if (!ids.length) return new Set<string>();
+  const rows = await db.select({ id: knowledgeItems.id }).from(knowledgeItems)
+    .innerJoin(knowledgeVersions, and(eq(knowledgeVersions.id, knowledgeItems.currentVersionId),
+      eq(knowledgeVersions.itemId, knowledgeItems.id), eq(knowledgeVersions.teamId, teamId)))
+    .where(and(inArray(knowledgeItems.id, ids), ...currentKnowledgeFor(teamId, projectId, projectCredential, readerId)));
+  return new Set(rows.map((r) => r.id));
 }
 
 /**

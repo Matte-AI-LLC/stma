@@ -1087,6 +1087,123 @@ describe('scenario G: a client that knows nothing about work', () => {
   });
 });
 
+describe('delivery change reports', () => {
+  it('binds the report to its artifact, displays the scope comparison and leaves the decision to the reviewer', async () => {
+    const agent = agents.analyst!;
+    const work = await fileWork(DESK, {
+      title: 'Format the delivery address',
+      goal: 'Keep each address line under the label width.',
+      artifact_kind: 'code',
+      acceptor: 'bob',
+      scope_paths: 'tests/**',
+      c0_text: 'The long address fits on the label.',
+    });
+    await press(work, 'edit-contract', { scope_paths: 'src/labels/**', change_reason: 'Limit the change to rendering.' });
+    await markReady(work);
+    await assignTo(work, agent);
+    const taken = await takeAssignment(agent, work.key);
+    const base = sha();
+    const head = sha();
+    const started = await must('start_run', { request_id: randomUUID(), ...taken.startWith, head_sha: base }, agent);
+    await must('update_handoff', { session_id: taken.sessionId, action: 'resume' }, agent);
+    const cp = await checkpoint(agent, started.runId, head, 'delivery');
+    const before = await workRow(work.id);
+    expect(before.specRevision).toBe(2);
+    const file = { path: 'tests/address.test.ts', scan: 'text', skips_added: 1, assertions_removed: 2, suppressions_added: 1 };
+    const integrity = {
+      version: 1, repository_identity: REPO, base_sha: base, head_sha: head, total_paths: 2,
+      files: [file, { ...file, path: 'src/labels/address.ts', skips_added: 0, assertions_removed: 0, suppressions_added: 0 }],
+    };
+    const input = {
+      request_id: randomUUID(), work_id: work.id, expected_version: before.version.toString(),
+      run_id: started.runId, spec_revision: 2,
+      evidence: [{ criterion_id: 'c1', assertion: 'pass', source_kind: 'agent_report', source_ref: 'label preview', source_version: head }],
+    };
+    const artifact = { kind: 'code', repository_identity: `https://${REPO}.git`, commit_sha: head, checkpoint_id: cp };
+    const submit = (report: Record<string, unknown>, revision = 2) =>
+      call('submit_work', { ...input, spec_revision: revision, artifacts: [{ ...artifact, integrity: report }] }, agent.token);
+
+    const stale = await submit(integrity, 1);
+    expect(stale.isError).toBe(true);
+    expect(stale.data.error.code).toBe('CONTRACT_CHANGED');
+    for (const invalid of [
+      { ...integrity, repository_identity: 'github.com/acme/unrelated' },
+      { ...integrity, head_sha: sha() },
+    ]) {
+      const refused = await submit(invalid);
+      expect(refused.isError, refused.text).toBe(true);
+      expect(refused.data.error).toMatchObject({ code: 'INVALID_INPUT', fields: ['artifacts[0].integrity'] });
+    }
+    for (const invalid of [
+      { ...integrity, files: [{ ...file, diff: 'never persist a raw patch' }], total_paths: 1 },
+      { ...integrity, files: [{ ...file, path: '../secrets.txt' }] },
+      { ...integrity, files: [file, file] },
+      { ...integrity, files: [{ ...file, scan: 'unscanned' }] },
+      { ...integrity, files: Array.from({ length: 101 }, (_, i) => ({ ...file, path: `tests/test-${i}.ts` })), total_paths: 101 },
+    ]) {
+      const refused = await submit(invalid);
+      expect(refused.isError, refused.text).toBe(true);
+    }
+    expect(await workRow(work.id)).toMatchObject({
+      state: before.state, version: before.version, evidenceEpoch: before.evidenceEpoch, currentDeliveryId: null,
+    });
+    expect(await srv.db.select().from(workDeliveries).where(eq(workDeliveries.workId, work.id))).toHaveLength(0);
+    expect(await srv.db.select().from(workEvents).where(and(
+      eq(workEvents.workId, work.id), eq(workEvents.type, 'work_delivered'),
+    ))).toHaveLength(0);
+
+    // The refusals did not spend the request ID. A success pins the report too.
+    const delivery = await submit(integrity);
+    expect(delivery.isError, delivery.text).toBe(false);
+    const reports = [{
+      artifact_index: 0, source: 'client_report', base_sha: base, head_sha: head,
+      total_paths: 2, scanned: 2, omitted: 0, scope_declared: true, scope_unknown: 0,
+      outside_scope: [file.path], skips_added: 1, assertions_removed: 2, suppressions_added: 1,
+    }];
+    expect(delivery.data).toMatchObject({
+      state: 'in_review', sequence: 1, readiness: { ready_for_review: true }, change_reports: reports,
+    });
+    expect((await submit(integrity)).data).toMatchObject({ result_ref: delivery.data.delivery_id, replayed: true });
+    expect((await submit({ ...integrity, files: [], total_paths: 0 })).data.error.code).toBe('REQUEST_ID_REUSED');
+    const read = await readWork(agent, work.id, { view: 'detail', sections: ['deliveries', 'evidence'] });
+    expect(read.sections.deliveries.items).toMatchObject([{
+      id: delivery.data.delivery_id, spec_revision: 2, artifacts: [{ repository_identity: REPO, commit_sha: head, integrity }],
+      change_reports: reports,
+    }]);
+    expect(read.sections.evidence.items).toMatchObject([{ provenance: 'agent_reported', source_kind: 'agent_report' }]);
+    const review = card(await page(work.url, bobCookie), 'delivery-review');
+    expect(review).toContain('Change report');
+    expect(review).toContain('Outside scope (1)');
+    expect(review).toContain(file.path);
+    expect(await acceptancesOf(work.id)).toHaveLength(0);
+    const reason = 'Reviewed the test changes and checked the printed label.';
+    const { sent } = await decide(work, { decision: 'accept', reason });
+    expect(sent.status).toBe(303);
+    expect((await workRow(work.id)).state).toBe('accepted');
+    await must('update_handoff', { session_id: taken.sessionId, action: 'complete' }, agent);
+    await must('finish_run', { run_id: started.runId }, agent);
+
+    // Reopening under a different scope cannot rewrite what the reviewer saw.
+    await press(work, 'edit-contract', {
+      scope_paths: 'tests/**', goal: 'Add examples for other label sizes.',
+      change_reason: 'Focus on the test suite.', reopen_reason: 'Check the new label format.',
+    });
+    expect((await workRow(work.id)).specRevision).toBe(3);
+    const reopened = await readWork(agent, work.id, { view: 'detail', sections: ['deliveries'] });
+    expect(reopened.sections.deliveries.items).toMatchObject([{ spec_revision: 2, change_reports: reports }]);
+    const historical = {
+      work_id: work.id, delivery_id: delivery.data.delivery_id, spec_revision: 2, commit_sha: head,
+      goal: 'Keep each address line under the label width.', decision: { decision: 'accept', reason },
+    };
+    const target = { team: TEAM, project: 'parcel-desk' };
+    const byPath = await must('history_for', { ...target, path: file.path }, agent);
+    expect(byPath.deliveries).toMatchObject([{ ...historical, match: 'reported_diff_path' }]);
+    const byCommit = await must('history_for', { ...target, commit_sha: head }, agent);
+    expect(byCommit.deliveries).toMatchObject([{ ...historical, match: 'code_artifact_commit' }]);
+    expect(byCommit.checkpoints).toContainEqual(expect.objectContaining({ checkpoint_id: cp, run_id: started.runId }));
+  });
+});
+
 /**
  * The top-level keys each reply of scenario G had before Native Work existed,
  * read by running the same round against the commit Native Work branched from

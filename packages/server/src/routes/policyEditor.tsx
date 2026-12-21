@@ -52,6 +52,10 @@ function servedText(doc: PolicyDocument, team: string, version: number | null): 
   if (runtimes.length > 0) {
     out.push(`Runtimes: ${runtimes.map(([n, v]) => (v ? `${n} ${v}` : n)).join(', ')}`);
   }
+  if (doc.environment.handoffMode) out.push(`Handoff checks: ${doc.environment.handoffMode}`);
+  if (doc.environment.handoffRequired?.length) {
+    out.push(`Required handoff inputs: ${doc.environment.handoffRequired.join(', ')}`);
+  }
   if (doc.autonomy.requireApprovalFor.length > 0) {
     out.push(`A person must approve: ${doc.autonomy.requireApprovalFor.join(' · ')}`);
   }
@@ -139,13 +143,14 @@ export async function renderPolicyEditor(
     .limit(1);
   const live = bundles[0];
   const draft = live ? policyDocumentSchema.parse(live.document) : null;
+  const handoffMode = typed('handoffMode', draft?.environment.handoffMode ?? '');
   const nextVersion = (live?.version ?? 0) + 1;
 
   // What the tool would serve at this scope right now — merged, because that is
   // what an agent gets, and hashed the same way.
   const served = await effectivePolicy(db, user.id, {
     team: team.slug,
-    project: scopeProject?.name,
+    projectId: scopeProject?.id,
   });
   const servedDoc = 'error' in served ? null : served.document;
 
@@ -366,6 +371,42 @@ export async function renderPolicyEditor(
             </textarea>
             <span class="help">
               One <code>name=version</code> per line. Preflight calls a mismatch critical.
+            </span>
+          </div>
+
+          <div class="field">
+            <label for="pf-handoff-mode">Handoff checks</label>
+            <select class="in" id="pf-handoff-mode" name="handoffMode" aria-describedby="pf-handoff-help">
+              <option value="" selected={!handoffMode}>
+                {scopeProject ? 'Inherit workspace mode (Strict by default)' : 'Default (Strict unless a project chooses its own mode)'}
+              </option>
+              <option value="advisory" selected={handoffMode === 'advisory'}>Advisory · Warn on differences</option>
+              <option value="strict" selected={handoffMode === 'strict'}>Strict · Block critical differences</option>
+              <option value="reproducible" selected={handoffMode === 'reproducible'}>Reproducible · Require a full match</option>
+            </select>
+            <span class="help" id="pf-handoff-help">
+              Applies when resuming code handoffs. Projects can tighten an explicit workspace mode.
+              All modes require a clean checkout at the exact repository and commit.
+            </span>
+          </div>
+
+          <div class="field">
+            <label for="pf-handoff-required">Required handoff inputs</label>
+            <textarea
+              class="in"
+              id="pf-handoff-required"
+              name="handoffRequired"
+              rows={3}
+              placeholder="fixtures:tests/users.json&#10;lockfiles:package-lock.json&#10;runtimes:node"
+              aria-describedby="pf-handoff-required-help"
+            >
+              {typed('handoffRequired', listToLines(draft?.environment.handoffRequired ?? []))}
+            </textarea>
+            <span class="help" id="pf-handoff-required-help">
+              Enter one input per line. Use a repo path after <code>fixtures:</code>, <code>schemas:</code>,{' '}
+              <code>seeds:</code> or <code>lockfiles:</code>. Use a name after <code>runtimes:</code>,{' '}
+              <code>sdks:</code> or <code>envVarNames:</code>. You can also require <code>platform</code>,{' '}
+              <code>arch</code> or <code>timezone</code>. Keep values and file contents local.
             </span>
           </div>
 

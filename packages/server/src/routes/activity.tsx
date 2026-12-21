@@ -5,6 +5,9 @@ import type { Db } from '../db';
 import { activity, memberships, projects, teams, tokens, users } from '../db/schema';
 import { loginRedirect } from '../auth/session';
 import { projectForTeam } from '../domain/access';
+import { projectWorkHistory } from '../domain/workRead';
+import { humanPrincipal } from '../domain/workTypes';
+import { actorWords, eventSentence, workItemHref } from '../ui/WorkPages';
 import { activityFilterChoices } from '../domain/formOptions';
 import { historyRetentionNote } from '../lib/cleanup';
 import { grantedOrOwnPlan } from '../lib/planGrants';
@@ -164,6 +167,48 @@ const activityPage = async (c: Context<AppEnv>) => {
     ? await projectForTeam(db, team.id, projectQuery)
     : undefined;
   if (inPath && !scopeProject) return c.notFound();
+  const root = scopeProject ? `/app/teams/${team.slug}/projects/${encodeURIComponent(scopeProject.slug)}` : null;
+  const historyPath = root + '/activity';
+  const views = root ? (
+    <nav class="row" aria-label="Project history">
+      <a class="btn btn-sm" href={historyPath}>All activity</a>
+      <a class="btn btn-sm" href={historyPath + '?view=changes'}>Work changes</a>
+      <a class="btn btn-sm" data-log-zone="" href={root + '/work-log'}>Agent work log</a>
+    </nav>
+  ) : null;
+  if (scopeProject && c.req.query('view') === 'changes') {
+    const key = c.req.query('key')?.trim().toUpperCase().slice(0, 40);
+    const events = await projectWorkHistory(db, humanPrincipal(user.id), team.id, scopeProject.id, win, key);
+    if (!events) return c.notFound();
+    const page = slicePage(events, win);
+    return c.html(
+      <AppLayout user={user} active="activity" title={`Work changes · ${scopeProject.name}`}
+        head={<PageHead trail={scopedTrail({ team, project: scopeProject }, 'Activity')}
+          title="Work changes" sub="Who changed each work item, when and why. Times are in UTC." />}>
+        {views}
+        <form method="get" action={historyPath} class="card card-pad row">
+          <input type="hidden" name="view" value="changes" />
+          <label>Work key <input name="key" class="in" value={key} placeholder="WORK-42" /></label>
+          <button type="submit" class="btn btn-sm">Filter</button>
+          <a href={historyPath + '?view=changes'}>Clear</a>
+        </form>
+        <div class="card">
+          <ol class="wk-timeline">
+            {page.items.map((event) => (
+              <li>
+                <time datetime={event.at.toISOString()}>{event.at.toISOString().slice(0, 19).replace('T', ' ')}</time>{' '}
+                <a href={workItemHref(team.slug, scopeProject.slug, event.key)}>{event.key}</a>{' '}
+                <b>{actorWords(event.actor)}</b> {eventSentence(event.type, event.payload)}
+                {typeof event.payload.reason === 'string' ? <span> · {event.payload.reason.slice(0, 240)}</span> : null}
+                <span class="muted"> · v{event.version}</span>
+              </li>
+            ))}
+          </ol>
+          <Pager path={historyPath} query={{ view: 'changes', key }} window={win} page={page} noun="changes" />
+        </div>
+      </AppLayout>,
+    );
+  }
   /** This page's own address: paging, clearing and the export stay where the reader is. */
   const path = sectionHref(team.slug, inPath ? scopeProject!.slug : null, 'activity');
   /** The workspace address, for the two controls that pick a project by writing a query. */
@@ -228,7 +273,7 @@ const activityPage = async (c: Context<AppEnv>) => {
         <PageHead
           trail={scopedTrail({ team, project: scopeProject }, 'Activity')}
           title="Activity"
-          sub={`A log, not a feed: what every member's agent did on the bridge, newest first, ${PAGE_SIZE} per page.`}
+          sub={`Workspace activity from people and agents, newest first, ${PAGE_SIZE} per page.`}
           actions={
             win.page === 1 ? (
               <button
@@ -255,6 +300,7 @@ const activityPage = async (c: Context<AppEnv>) => {
           the window as new events arrive at the top. */}
       {win.page === 1 ? <div data-autorefresh="30" style="display:none"></div> : null}
 
+      {views}
       {/* The filter bar leads with a project picker, so it answers at the workspace
           address too; everything it narrows is in the query either way. */}
       <form method="get" action={everyProject} class="card card-pad activity-filters">
