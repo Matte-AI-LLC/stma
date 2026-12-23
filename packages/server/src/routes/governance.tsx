@@ -1,3 +1,4 @@
+import { responsePanel, saveResponses } from './responses';
 import { changeProjectControls, renderProjectControls } from './projectControls';
 import { PolicyPreview } from '../ui/PolicyPreview';
 import { snapshotSchema, type PolicyDocument } from '@bridge/shared';
@@ -767,6 +768,7 @@ const governancePage = async (c: Context<AppEnv>) => {
         )}
       </details>
 
+      {scopeProject ? await responsePanel(c, scopeProject, team.slug, user.id, isOwner) : null}
       {scopeProject ? await renderProjectControls(c, scopeProject, team.slug, user.id, isOwner, limits) : null}
 
       <details class="card fold-card" id="policy-receipts">
@@ -1185,6 +1187,7 @@ const governancePage = async (c: Context<AppEnv>) => {
   );
 };
 
+governanceRoutes.post('/app/teams/:slug/projects/:project/governance/responses', saveResponses);
 governanceRoutes.post('/app/teams/:slug/projects/:project/governance/controls', changeProjectControls);
 governanceRoutes.get('/app/teams/:slug/governance', governancePage);
 governanceRoutes.get('/app/teams/:slug/projects/:project/governance', governancePage);

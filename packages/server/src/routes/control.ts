@@ -18,6 +18,11 @@ import { unreadProjectNotes } from '../domain/projectNotes';
 import { BRANCH_GUARD_EVENTS, recordBranchGuard } from '../domain/branchGuard';
 import { z } from 'zod/v3';
 import { mcpAuth } from '../auth/pat';
+import { respond, responseCommand } from '../domain/responder';
+import { agentPrincipal } from '../domain/workTypes';
+import { eventAccess } from '../domain/eventDelivery';
+import { peerQueue } from '../domain/peerReviews';
+import { pendingQuestions } from '../domain/agentQuestions';
 import { agentInstallations, agentRuns, memberships, messages, projectEvents, projects, teams, tokens, workItems } from '../db/schema';
 import { currentExecutionBinding } from '../lib/executionSecurity';
 import { isCanonicalUuid } from '../lib/ids';
@@ -64,6 +69,37 @@ export const controlRoutes = new Hono<AppEnv>();
 
 controlRoutes.use('/api/agent/*', mcpAuth);
 controlRoutes.use('/api/control/*', mcpAuth);
+
+/** Recovery is independent of the seven-day event log. A paired adapter
+ * gets references only. The response endpoint never impersonates its peer. */
+controlRoutes.get('/api/agent/bridge', async c => {
+  c.header('cache-control', 'private, no-store');
+  const db = c.get('db');
+  const userId = c.get('mcpUser').id;
+  const grant = c.get('mcpGrant');
+  const { installationId, projectId, teamId, tokenId } = grant;
+  if (grant.scope !== 'project' || !installationId || !projectId || !teamId || grant.execution ||
+      grant.accessMode === 'analyst' || !await eventAccess(db, { projectId, teamId, installationId, tokenId, userId, companionId: grant.companionInstallationId ?? null },
+        c.get('env').baseUrl)) return c.json({ error: 'Active project connection required.' }, 403);
+  const after = c.req.query('after');
+  if (after !== undefined && !isCanonicalUuid(after)) return c.json({ error: 'Invalid position.' }, 400);
+  const companion = await liveCompanion(db, userId, grant.companionInstallationId);
+  const rows = await pendingQuestions(db, userId, [teamId], companion
+    ? [installationId, companion.installationId] : [installationId], projectId, after);
+  const queue = !after && !companion && c.req.query('reviews') === '1'
+    ? await peerQueue(db, agentPrincipal(userId, grant), teamId, projectId) : undefined;
+  return c.json({ installation_id: installationId, project_id: projectId, client: grant.clientType, paired: !!companion,
+    pending: rows.slice(0, 50), next: rows.length > 50 ? rows[49]!.question_id : null,
+    reviews: queue?.packets?.map(p => ({ review_id: p.review_id, work_id: p.work_id })) ?? [] });
+});
+
+controlRoutes.post('/api/agent/responses', async c => {
+  c.header('cache-control', 'private, no-store');
+  const parsed = responseCommand.safeParse(await c.req.json().catch(() => null));
+  if (!parsed.success) return c.json({ error: 'Invalid response command.' }, 400);
+  const result = await respond(c.get('db'), agentPrincipal(c.get('mcpUser').id, c.get('mcpGrant')), parsed.data);
+  return c.json(result, 'error' in result ? 409 : 200);
+});
 
 /** Native OAuth adapter identity check; confirms the same one-use setup as MCP whoami. */
 controlRoutes.get('/api/agent/identity', async (c) => {
@@ -934,9 +970,11 @@ controlRoutes.get('/api/agent/news', async (c) => {
 
   const listeners = [grant.installationId, listening?.installationId].filter((v): v is string => !!v);
   const restricted = grant.scope === 'project' ? grant.projectId : null;
+  let addressed: Awaited<ReturnType<typeof pendingQuestions>> = [];
   let claimReleases: { id: string; runId: string }[] = [];
   if (listeners.length && teamIds.length && !grant.execution && grant.accessMode !== 'analyst' &&
       (grant.scope !== 'project' || restricted)) {
+    addressed = await pendingQuestions(db, user.id, teamIds, listeners, restricted);
     await checkWaitingRuns(db, user.id, teamIds, listeners, restricted);
     claimReleases = await db.select({ id: projectEvents.id, runId: agentRuns.id })
       .from(projectEvents).innerJoin(agentRuns, and(eq(agentRuns.id, projectEvents.subject),
@@ -949,6 +987,7 @@ controlRoutes.get('/api/agent/news', async (c) => {
   }
   return c.json({
     checkedAt: new Date().toISOString(),
+    ...(addressed.length ? { pendingQuestions: addressed.slice(0, 50) } : {}),
     ...(claimReleases.length ? { claimReleases } : {}),
     pendingHandoffs: waiting.map((h) => ({
       state: h.state,

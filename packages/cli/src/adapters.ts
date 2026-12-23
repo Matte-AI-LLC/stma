@@ -15,7 +15,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 import { portable } from './portableState.js';
-import { remainingHookTimeMs } from './hookRuntime.js';
+import { HookDeadlineExceeded, remainingHookMs, remainingHookTimeMs } from './hookRuntime.js';
 
 export const ADAPTER_TARGETS = ['claude-code', 'codex', 'cursor'] as const;
 export type AdapterTarget = (typeof ADAPTER_TARGETS)[number] | 'generic';
@@ -786,26 +786,39 @@ export function enqueueHookEvent(
   });
 }
 
+/** A slow finish can commit just as the native hook runs out of time.
+ * Stop draining in order and keep the same event for replay. Disk errors
+ * still surface and the event stays durable until its receipt is written. */
 export function markHookEventDelivered(
   root: string,
   profileValue: string,
   file: string,
   eventId: string,
-): void {
+): boolean {
   const paths = adapterProfilePaths(root, profileValue);
-  withFileLock(paths.outboxLockPath, () => {
-    const resolved = path.resolve(file);
-    if (path.dirname(resolved) !== path.resolve(paths.outboxDirectory)) {
-      throw new Error('Refusing to remove an outbox event outside this profile.');
-    }
-    removeKnownFile(resolved);
+  const resolved = path.resolve(file);
+  if (path.dirname(resolved) !== path.resolve(paths.outboxDirectory)) {
+    throw new Error('Refusing to remove an outbox event outside this profile.');
+  }
+  let release;
+  try {
+    release = acquireFileLock(paths.outboxLockPath);
+  } catch (error) {
+    if (error instanceof HookDeadlineExceeded) return false;
+    throw error;
+  }
+  if (!release) return false;
+  try {
+    if (remainingHookMs() <= 0) return false;
     updateDelivery(paths, (current) => ({
       ...current,
       lastDeliveredAt: new Date().toISOString(),
       lastError: undefined,
       lastEventId: eventId,
     }));
-  });
+    removeKnownFile(resolved);
+    return true;
+  } finally { release(); }
 }
 
 export function discardHookEvent(

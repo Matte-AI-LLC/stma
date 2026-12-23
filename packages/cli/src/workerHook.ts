@@ -11,7 +11,7 @@ import { clientHeaders } from './version.js';
 
 export interface WorkerHookContext {
   schema: 1; checkout: string; server: string; token: string; sessionId: string; installationId: string;
-  attemptId: string; startCall: Record<string, unknown>; repositoryIdentity: string | null; branch: string | null;
+  attemptId: string; expectedHead?: string; startCall: Record<string, unknown>; repositoryIdentity: string | null; branch: string | null;
 }
 export type WorkerGuardTool = 'Write' | 'Edit' | 'MultiEdit' | 'NotebookEdit' | 'unknown';
 export type WorkerGuardStage = 'run_state' | 'file_claims' | 'guard_request' | 'guard_response' | 'content_policy' | 'completion';
@@ -89,6 +89,7 @@ export function workerStartRequest(context: WorkerHookContext): Record<string, u
   const branch = gitValue(context.checkout, ['branch', '--show-current']);
   if (context.branch && context.branch !== branch) throw new Error('Assignment branch does not match checkout.');
   const commit = gitValue(context.checkout, ['rev-parse', 'HEAD']);
+  if (context.expectedHead && context.expectedHead !== commit) throw new Error('The checkout has moved from the reviewed delivery commit.');
   const remote = gitValue(context.checkout, ['remote', 'get-url', 'origin']);
   if (context.repositoryIdentity && canonicalRepositoryIdentity(context.repositoryIdentity) !== canonicalRepositoryIdentity(remote)) throw new Error('Assignment repository does not match checkout.');
   const clean = gitValue(context.checkout, ['status', '--porcelain']) === '';
@@ -158,6 +159,8 @@ export async function runWorkerHook(event: string, contextFile = process.env.STM
       if (!state.started || !state.runId || state.finished) throw new Error('No live managed run.');
       if (event === 'guard') {
         if (state.runClosed) throw new Error('The managed run is closed; further writes require a new authorized execution.');
+        if (context.expectedHead && gitValue(context.checkout, ['rev-parse', 'HEAD']) !== context.expectedHead)
+          throw new Error('The conditional checkout moved before the write.');
         guardStage = 'file_claims';
         const claims = workerFileClaims(context.checkout, payload);
         guardStage = 'guard_request';

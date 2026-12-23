@@ -15,6 +15,7 @@ import { isCanonicalUuid } from '../lib/ids';
 import { redactSecrets } from '../lib/redact';
 import { runWorkCommand } from './work';
 import { artifactVersionLabel, buildEvidenceManifest, resolveArtifact } from './workEvidence';
+import { blockedDependents } from './workSignals';
 import { blockingState } from './workGraph';
 import { loadRevision, templateCheck } from './workRevisions';
 import {
@@ -397,6 +398,7 @@ async function applyDecision(tx: Db, ctx: WorkOpContext, input: WorkDecisionInpu
     // The manifest was read as of this instant; a later staleness check rebuilds it as of the same one.
     createdAt: ctx.now,
   });
+  const waiting = input.decision === 'accept' ? await blockedDependents(tx, work) : [];
   const to = input.decision === 'accept' ? 'accepted' : 'in_progress';
   await tx
     .update(workItems)
@@ -420,6 +422,7 @@ async function applyDecision(tx: Db, ctx: WorkOpContext, input: WorkDecisionInpu
     events: [
       { workId: work.id, type: input.decision === 'accept' ? 'work_accepted' : 'work_changes_requested', payload },
     ],
+    blockedDependents: waiting,
     resultRef: acceptanceId,
     response: {
       acceptance_id: acceptanceId,

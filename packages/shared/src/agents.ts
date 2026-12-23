@@ -2,6 +2,38 @@ import { z } from 'zod/v3';
 import { runCheckpointSchema } from './checkpoints';
 import { testRunObservationSchema } from './testRuns';
 
+/** An ellipsis copied from the example, punctuation or invisible text is not an answer. */
+export function hasResponseContent(text: string) {
+  return !text.includes('\0') && /[\p{L}\p{N}\p{S}]/u.test(text);
+}
+
+/** Only these short excerpts may cross the one-turn provider boundary. */
+export const answerReferences = z.array(z.strictObject({
+  kind: z.enum(['work_log', 'work', 'knowledge']),
+  text: z.string().min(1).max(480).refine(hasResponseContent),
+})).min(1).max(3);
+
+export type AnswerReference = z.infer<typeof answerReferences>[number];
+
+/** Check quoted values in both directions. An answer cannot invent a
+ * number. If asked for a reference, it also cannot silently omit the one
+ * unambiguous labelled code in the excerpt. This isn't a semantic check. */
+export function supportedAnswerValues(question: string, answer: string, text: string) {
+  const words = (s: string): string[] => s.match(/[\p{L}\p{N}]+(?:[.\-_/][\p{L}\p{N}]+)*/gu) ?? [];
+  const numbered = (word: string) => /\p{N}/u.test(word);
+  const source = words(text);
+  const known = new Set(source.filter(numbered));
+  const given = words(answer).filter(numbered);
+  if (!given.every(value => known.has(value))) return false;
+
+  const label = (word?: string) => !!word && /^(?:ref|references?|codes?|referans[ıi]?|kodu?)$/iu.test(word);
+  const asked = words(question);
+  if (!asked.some(label)) return true;
+  const requested = new Set(source.filter((word, i) => numbered(word) && !asked.includes(word) &&
+    (label(source[i - 1]) || (source[i - 1]?.toLowerCase() === 'is' && label(source[i - 2])))));
+  return requested.size !== 1 || given.some(value => requested.has(value));
+}
+
 export const AGENT_CLIENT_TYPES = [
   'generic',
   'claude-code',

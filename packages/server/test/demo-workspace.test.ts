@@ -511,6 +511,7 @@ describe('the demo workspace', () => {
 
     await refuses('list_issues', { team: t }, /GitHub/);
     await refuses('list_clickup_tasks', { team: t, project: 'parcel-desk' }, /ClickUp/);
+    await refuses('update_question', { team: t, project: 'parcel-desk', action: 'cancel', question_id: 'e4b1c2d3-3040-4a5b-8c6d-0e1f2a3b4c5d' }, /question/i);
     await refuses('launch_check', { launch_id: 'e4b1c2d3-3040-4a5b-8c6d-0e1f2a3b4c5d', action: 'status' }, /launch/i);
     await refuses(
       'record_delivery_receipt',
@@ -588,6 +589,7 @@ describe('the demo workspace', () => {
       'record_work_evidence',
       'submit_peer_review',
       'submit_work',
+      'update_question',
       'verify_connection',
     ]);
   }, 180_000);

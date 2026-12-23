@@ -35,13 +35,14 @@ export async function seedWorkQuestionFixture(db: Db, env: Env, clientType = 'cl
     { id: leadSid, userId: lead!.id, expiresAt: new Date(Date.now() + 3_600_000) },
     { id: memberSid, userId: receiver!.id, expiresAt: new Date(Date.now() + 3_600_000) },
   ]);
-  async function connection(name: string, opts: { foreign?: boolean; companionOf?: string; analyst?: boolean } = {}) {
+  async function connection(name: string, opts: { foreign?: boolean; companionOf?: string; analyst?: boolean; fromLead?: boolean } = {}) {
     const pat = generatePat();
     const bound = opts.foreign ? otherProject! : project!;
-    const [token] = await db.insert(tokens).values({ userId: receiver!.id, name, tokenHash: pat.hash,
+    const userId = opts.fromLead ? lead!.id : receiver!.id;
+    const [token] = await db.insert(tokens).values({ userId, name, tokenHash: pat.hash,
       prefix: pat.prefix, scope: 'project', teamId: team!.id, projectId: bound.id,
       ...(opts.analyst ? { accessMode: 'analyst' } : {}) }).returning();
-    const [installation] = await db.insert(agentInstallations).values({ userId: receiver!.id, tokenId: token!.id,
+    const [installation] = await db.insert(agentInstallations).values({ userId, tokenId: token!.id,
       name, clientType, deviceFingerprint: randomUUID(), companionOf: opts.companionOf }).returning();
     const grant: AgentGrant = {
       tokenId: token!.id, scope: 'project', teamId: team!.id, teamSlug: team!.slug, teamName: team!.name,

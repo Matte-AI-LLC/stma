@@ -1,6 +1,7 @@
 import { mergePolicyDocuments, policyDocumentSchema, type PolicyDocument } from '@bridge/shared';
 import { and, desc, eq, max, or, sql } from 'drizzle-orm';
 import type { Db } from '../db';
+import { publishProjectEvent } from './projectEvents';
 import {
   agentInstallations,
   agentRuns,
@@ -97,6 +98,11 @@ export async function insertPolicyVersion(
     action: 'policy_published',
     subjectId: rows[0]!.id,
   });
+  // A workspace policy is inherited by every project. Always take event
+  // heads in the same order for changes that span more than one project.
+  const affected = input.projectId ? [{ id: input.projectId }] :
+    await tx.select({ id: projects.id }).from(projects).where(eq(projects.teamId, input.teamId)).orderBy(projects.id);
+  for (const { id } of affected) await publishProjectEvent(tx, id, 'policy.published', id);
   return rows[0]!;
 }
 

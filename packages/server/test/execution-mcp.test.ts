@@ -124,7 +124,7 @@ it('lists metadata through an ordinary connector without starting any job', asyn
   });
   expect(initialized.status).toBe(200);
   const catalog = await rpc(lead, 'tools/list');
-  expect(catalog.body.result.tools).toHaveLength(65);
+  expect(catalog.body.result.tools).toHaveLength(66);
   const result = await call(lead, 'list_execution_targets', { project_id: projectId });
   expect(result.failed, result.text).toBe(false);
   expect(result.data.targets).toContainEqual(expect.objectContaining({ target_id: targetId, readiness: 'disabled' }));

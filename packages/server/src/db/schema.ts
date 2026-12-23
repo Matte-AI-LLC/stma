@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import type { ExecutionJobDto, HandoffCheck, HandoffPolicy, Reproducibility } from '@bridge/shared';
+import type { ExecutionJobDto, HandoffCheck, HandoffPolicy, Reproducibility, WorkClaim } from '@bridge/shared';
 import {
   bigint,
   boolean,
@@ -2834,3 +2834,178 @@ export const projectWorkLog = pgTable('project_work_log', {
   index('project_work_log_recent').on(t.projectId, t.createdAt),
   check('project_work_log_status', sql`status in ('in_progress', 'completed')`),
 ]);
+
+/** Routing is per installation. A disconnected or deleted installation must
+ * never turn an addressed message into a broadcast or a new name binding.
+ * The thread owns the content and its retention, including the answer. */
+export const agentQuestions = pgTable('agent_questions', {
+  id: uuid('id').primaryKey().references(() => messages.id, { onDelete: 'cascade' }),
+  sessionId: uuid('session_id').notNull().references(() => debugSessions.id, { onDelete: 'cascade' }),
+  teamId: uuid('team_id').notNull().references(() => teams.id, { onDelete: 'cascade' }),
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  sender: uuid('sender').notNull(),
+  senderUser: uuid('sender_user').notNull(),
+  target: uuid('target').notNull(),
+  targetUser: uuid('target_user').notNull(),
+  requestId: uuid('request_id').notNull(),
+  requestHash: text('request_hash').notNull(),
+  requestedKind: text('requested_kind').notNull().default('question'),
+  expectsReply: boolean('expects_reply').notNull().default(true),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }),
+  receivedAt: timestamp('received_at', { withTimezone: true }),
+  cancelledAt: timestamp('cancelled_at', { withTimezone: true }),
+  escalatedAt: timestamp('escalated_at', { withTimezone: true }),
+  answeredAt: timestamp('answered_at', { withTimezone: true }),
+  answerId: uuid('answer_id').unique().references(() => messages.id, { onDelete: 'set null' }),
+  answeredBy: text('answered_by'),
+  answerReceivedAt: timestamp('answer_received_at', { withTimezone: true }),
+  attemptId: uuid('attempt_id').unique(),
+  attemptUntil: timestamp('attempt_until', { withTimezone: true }),
+}, (t) => [
+  unique('agent_question_request').on(t.sender, t.requestId),
+  index('agent_question_target').on(t.target, t.projectId, t.createdAt).where(sql`${t.answeredAt} is null and ${t.cancelledAt} is null`),
+  index('agent_question_sender').on(t.sender, t.projectId, t.createdAt).where(sql`${t.answerReceivedAt} is null`),
+  index('agent_question_thread').on(t.sessionId),
+  index('agent_question_quiet').on(t.projectId, t.id)
+    .where(sql`${t.expectsReply} and ${t.escalatedAt} is null and ${t.answeredAt} is null and ${t.cancelledAt} is null`),
+  check('agent_question_parties', sql`${t.target} <> ${t.sender}`),
+  check('agent_question_closed', sql`${t.answeredAt} is null or (${t.expectsReply} and ${t.cancelledAt} is null)`),
+]);
+
+/** The project ceiling and each local consent have independent authors
+ * and revisions. A capability is the intersection of the two rows. */
+export const responsePolicies = pgTable('response_policies', {
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  subject: text('subject').notNull(), // project or an installation UUID
+  revision: uuid('revision').notNull().defaultRandom(),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  enabled: boolean('enabled').notNull(),
+  questions: boolean('questions').notNull(),
+  workContext: boolean('work_context').notNull().default(false),
+  knowledgeContext: boolean('knowledge_context').notNull().default(false),
+  reviews: boolean('reviews').notNull(),
+  environment: boolean('environment').notNull(),
+  perHour: integer('per_hour').notNull(),
+  perDay: integer('per_day').notNull(),
+  attemptCents: integer('attempt_cents'),
+  dailyCents: integer('daily_cents'),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  primaryKey({ columns: [t.projectId, t.subject] }),
+  check('response_context_questions', sql`${t.questions} or not (${t.workContext} or ${t.knowledgeContext})`),
+  check('response_policy_bounds', sql`${t.perHour} between 1 and 100 and ${t.perDay} between 1 and 500
+    and ((${t.attemptCents} is null and ${t.dailyCents} is null) or
+    (${t.attemptCents} is not null and ${t.dailyCents} is not null and ${t.attemptCents} between 1 and ${t.dailyCents} and ${t.dailyCents} <= 100000))`),
+]);
+
+/** No prompt, response, API key, or attempt bearer is retained here. A
+ * lost launch consumes its allowance and cannot be repeated automatically. */
+export const responseAttempts = pgTable('response_attempts', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  installationId: uuid('installation_id').notNull(),
+  tokenId: uuid('token_id').notNull(),
+  kind: text('kind').notNull(),
+  subjectId: uuid('subject_id').notNull().unique(),
+  sourceHash: text('source_hash').notNull(),
+  withContext: boolean('with_context').notNull().default(false),
+  projectRevision: uuid('project_revision').notNull(),
+  deviceRevision: uuid('device_revision').notNull(),
+  leaseHash: text('lease_hash').notNull(),
+  runtime: text('runtime').notNull(),
+  reservedCents: integer('reserved_cents'),
+  reportedCents: integer('reported_cents'),
+  reportedTokens: integer('reported_tokens'),
+  startedAt: timestamp('started_at', { withTimezone: true }).notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+  resultHash: text('result_hash'),
+  state: text('state').notNull().default('reserved'),
+}, t => [
+  index('response_attempt_usage').on(t.projectId, t.startedAt),
+  index('response_attempt_expiry').on(t.expiresAt).where(sql`${t.state} = 'reserved'`),
+  check('response_attempt_state', sql`${t.state} in ('reserved','completed','needs_human','expired','cancelled')`),
+]);
+
+/** Peers already notified about a wait. No paths or user text. */
+export const claimNotices = pgTable('claim_notices', {
+  runId: uuid('run_id').notNull().references(() => agentRuns.id, { onDelete: 'cascade' }),
+  installationId: uuid('installation_id').notNull().references(() => agentInstallations.id, { onDelete: 'cascade' }),
+}, t => [primaryKey({ columns: [t.runId, t.installationId] })]);
+
+/** Short-lived subscriptions only. The opaque cursor never advances over
+ * a delivery waiting for acknowledgement. A lease fences replica retries. */
+export const eventWebhooks = pgTable('event_webhooks', {
+  id: text('id').primaryKey(),
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  teamId: uuid('team_id').notNull().references(() => teams.id, { onDelete: 'cascade' }),
+  tokenId: uuid('token_id').notNull().references(() => tokens.id, { onDelete: 'cascade' }),
+  installationId: uuid('installation_id').notNull().references(() => agentInstallations.id, { onDelete: 'cascade' }),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  name: text('name').notNull(),
+  url: text('url').notNull(),
+  secret: text('secret').notNull(),
+  priorSecret: text('prior_secret'),
+  priorUntil: timestamp('prior_until', { withTimezone: true }),
+  cursor: text('cursor').notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  readyAt: timestamp('ready_at', { withTimezone: true }).notNull(),
+  lease: uuid('lease'),
+  messageId: text('message_id'),
+  pendingCursor: text('pending_cursor'),
+  failures: integer('failures').notNull().default(0),
+  lastFailure: text('last_failure'),
+  lastSuccess: timestamp('last_success', { withTimezone: true }),
+}, t => [
+  index('event_webhook_ready').on(t.readyAt),
+  index('event_webhook_token').on(t.tokenId),
+  index('event_webhook_ttl').on(t.expiresAt),
+  check('event_webhook_sealed', sql`${t.secret} like 'enc:v1:%' and (${t.priorSecret} is null or ${t.priorSecret} like 'enc:v1:%')`),
+]);
+
+/** A browser authorizes one condition on one existing Native Work
+ * assignment. An answer, a failed check or an event never grants authority. */
+export const executionFollowups = pgTable('execution_followups', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  targetId: uuid('target_id').notNull().references(() => executionTargets.id, { onDelete: 'cascade' }),
+  sessionId: uuid('session_id').notNull().references(() => debugSessions.id, { onDelete: 'cascade' }),
+  handoffId: uuid('handoff_id').notNull().references(() => handoffs.id, { onDelete: 'cascade' }),
+  workId: uuid('work_id').notNull().references(() => workItems.id, { onDelete: 'cascade' }),
+  actorId: uuid('actor_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  actorSessionProof: text('actor_session_proof').notNull(),
+  grantVersion: integer('grant_version').notNull(),
+  specRevision: integer('spec_revision').notNull(),
+  bindingHash: text('binding_hash').notNull(),
+  trigger: text('trigger').$type<NonNullable<ExecutionJobDto['assignment']['followup']>['trigger']>().notNull(),
+  provider: text('provider').$type<'github' | 'azure-devops'>(),
+  workflow: text('workflow'),
+  afterPosition: bigint('after_position', { mode: 'number' }).notNull(),
+  maxStarts: integer('max_starts').notNull(),
+  starts: jsonb('starts').$type<Array<{ job: string; event: string; fingerprint: string; head: string | null }>>().notNull().default([]),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  stoppedAt: timestamp('stopped_at', { withTimezone: true }),
+  reason: text('reason'),
+}, t => [
+  uniqueIndex('execution_followup_current').on(t.handoffId).where(sql`${t.stoppedAt} is null`),
+  index('execution_followup_target').on(t.targetId, t.expiresAt),
+  check('execution_followup_bounded', sql`${t.maxStarts} between 1 and 3 and jsonb_array_length(${t.starts}) <= ${t.maxStarts}`),
+]);
+
+/** Server-created correlation. A user's reply must identify a single
+ * question from the original, stopped attempt. No message text is copied. */
+export const executionQuestions = pgTable('execution_questions', {
+  questionId: uuid('question_id').primaryKey().references(() => messages.id, { onDelete: 'cascade' }),
+  jobId: uuid('job_id').notNull().references(() => executionJobs.id, { onDelete: 'cascade' }),
+  attemptId: uuid('attempt_id').notNull().references(() => executionAttempts.id, { onDelete: 'cascade' }),
+  recipient: uuid('recipient').notNull().references(() => users.id, { onDelete: 'cascade' }),
+}, t => [index('execution_question_job').on(t.jobId)]);
+
+/** A refused guard does not acquire a claim. Keep only bounded file targets
+ * for rechecking until the editor changes scope or the conflict clears. */
+export const claimWaits = pgTable('claim_waits', {
+  runId: uuid('run_id').primaryKey().references(() => agentRuns.id, { onDelete: 'cascade' }),
+  requested: jsonb('requested').$type<WorkClaim[]>().notNull(),
+  overflow: boolean('overflow').notNull().default(false),
+}, t => [check('claim_waits_bounded', sql`jsonb_array_length(${t.requested}) <= 200`)]);

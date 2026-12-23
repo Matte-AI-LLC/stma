@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { loginGate } from '../src/auth/attempts';
 import { loadEnv } from '../src/env';
 import { mailOutbox } from '../src/lib/mailer';
 import { startServer, type StartedServer } from '../src/server';
@@ -54,6 +55,14 @@ beforeAll(async () => {
   mailOutbox.clear();
 });
 
+// HTTP requests can span the quarter-hour reset even in a fast test.
+// Pin the counter clock per scenario. Leave server timers and I/O real.
+beforeEach(() => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  return () => { clock.mockRestore(); };
+});
+
 afterAll(async () => {
   await srv?.close();
   rmSync(dataDir, { recursive: true, force: true });
@@ -82,6 +91,13 @@ it('makes a run of wrong passwords wait, and tells the account holder', async ()
   // And once per window, not once per guess.
   const mails = mailOutbox.all().filter((m) => m.to === VICTIM);
   expect(mails).toHaveLength(1);
+
+  const gate = await loginGate(srv.db, VICTIM);
+  expect(gate.locked).toBe(true);
+  vi.mocked(Date.now).mockReturnValue(gate.resetAt.getTime() - 1);
+  expect((await loginGate(srv.db, VICTIM)).locked).toBe(true);
+  vi.mocked(Date.now).mockReturnValue(gate.resetAt.getTime());
+  expect((await loginGate(srv.db, VICTIM)).locked).toBe(false);
 });
 
 it('counts per address, and a success ends the run before it', async () => {

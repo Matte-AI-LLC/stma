@@ -34,7 +34,7 @@ export const executionDispatchSchema = z.object({
 }).strict();
 export type ExecutionDispatchInput = z.infer<typeof executionDispatchSchema>;
 export const executionClaimSchema = z.object({ target_id: z.string().uuid(), worker_id: z.string().uuid() }).strict();
-export const executionMeteredClaimSchema = executionClaimSchema.extend({ supports_usd_limit: z.literal(true).optional() }).strict();
+export const executionMeteredClaimSchema = executionClaimSchema.extend({ supports_usd_limit: z.literal(true).optional(), supports_followups: z.literal(true).optional() }).strict();
 export const executionLeaseSchema = executionClaimSchema.extend({ attempt_id: z.string().uuid(), fence: z.number().int().positive() }).strict();
 export type ExecutionLeaseInput = z.infer<typeof executionLeaseSchema>;
 export const executionEventSchema = executionLeaseSchema.extend({
@@ -66,7 +66,9 @@ export interface ExecutionJobDto {
   id: string; target_id: string; session_id: string; state: ExecutionState;
   work_id: string | null; spec_revision: number | null;
   max_runtime_seconds: number; max_turns: number; max_usd?: number; created_at: string;
-  assignment: { task: string; brief: string; branch: string | null; repository_identity: string | null; start_call: Record<string, unknown> };
+  assignment: { task: string; brief: string; branch: string | null; repository_identity: string | null; start_call: Record<string, unknown>;
+    followup?: { rule_id: string; event_id: string; trigger: 'ci.failed' | 'delivery.changes_requested' | 'work.unblocked' | 'question.answered';
+      sequence: number; limit: number; head: string | null; source_id: string } };
 }
 export interface ExecutionClaimDto { job: ExecutionJobDto; attempt: ExecutionAttemptDto; attempt_token: string; child_token?: string; }
 export interface ExecutionHeartbeatDto { state: ExecutionState; lease_expires_at: string; cancel_requested: boolean; }

@@ -1,6 +1,6 @@
 import type { LocalObservation } from '@bridge/shared';
 import { recordObservation } from './budgets';
-import { publishProjectEvent } from './projectEvents';
+import { eventTransaction, publishProjectEvent } from './projectEvents';
 import { recordUsage, type UsageReport } from './budgets';
 import { parseCommandRules, parseContentRules } from '@bridge/shared';
 import { membershipUser } from '../lib/securityHooks';
@@ -37,6 +37,8 @@ import {
   agentEvents,
   agentInstallations,
   agentRuns,
+  claimNotices,
+  claimWaits,
   handoffs,
   memberships,
   policyReceipts,
@@ -65,7 +67,7 @@ import { adapterListeningFor } from './companions';
 import { effectivePolicy } from './policies';
 import { mutateWorkInTransaction } from './work';
 import { workAccess } from './workAccess';
-import { activeRunLink, linkRunToWork, liveRunOfAgentForWork, runWorkReply, workRefusalText, workScopeOf } from './workLinks';
+import { activeRunLink, runContractChanged, linkRunToWork, liveRunOfAgentForWork, runWorkReply, workRefusalText, workScopeOf } from './workLinks';
 import { agentPrincipal, WorkRefusal, workError, type WorkRefusalError } from './workTypes';
 
 const ACTIVE = [...ACTIVE_AGENT_RUN_STATUSES];
@@ -430,8 +432,7 @@ export async function startAgentRun(
   const requestHash = input.requestId ? startRunRequestHash(input) : null;
   let started;
   try {
-    started = await db.transaction(async (transaction) => {
-      const tx = transaction as unknown as Db;
+    started = await eventTransaction(db, async tx => {
       await lockClaimWorkspace(tx, access.team.id);
       // One installation is the idempotency namespace. Locking it makes two
       // concurrent retries observe the same committed run instead of racing a
@@ -649,8 +650,7 @@ export async function replaceRunClaims(
   claimLeaseMinutes: number,
   source: ClaimSource = 'planned',
 ) {
-  return db.transaction(async (transaction) => {
-    const tx = transaction as unknown as Db;
+  return eventTransaction(db, async tx => {
     await lockRunClaimWorkspace(tx, runId, userId);
     const found = await runForOwnerLocked(tx, runId, userId);
     if (!found || !ACTIVE.includes(found.run.status as (typeof ACTIVE)[number])) return [];
@@ -679,8 +679,11 @@ async function replaceRunClaimsForFound(
   claims: WorkClaim[],
   claimLeaseMinutes: number,
   source: ClaimSource = 'planned',
+  explicit = true,
 ) {
   const runId = found.run.id;
+  const resetWait = found.run.waitingForGround && source === 'planned' && explicit;
+  if (resetWait) await db.delete(claimWaits).where(eq(claimWaits.runId, runId));
   const uniqueClaims = [
     ...new Map(
       claims.map((claim) => [
@@ -736,7 +739,11 @@ async function replaceRunClaimsForFound(
       ]),
     ).values(),
   ];
-  return conflictsForRun(db, found, runId, allClaims);
+  const result = await conflictsForRun(db, found, runId, allClaims);
+  const declared = new Set(uniqueClaims.map(claimDeclarationKey));
+  if (found.run.projectId && (resetWait || before.some(row => !declared.has(claimDeclarationKey(row)))))
+    await recheckWaiters(db, found.run.projectId);
+  return result;
 }
 
 /**
@@ -857,8 +864,11 @@ async function conflictsForRun(db: Db, found: RunOwner, runId: string, claims: W
   });
   if (observeOnly) return conflicts;
   if (found.run.projectId && conflicts.some((c) => c.rightOfWay === 'theirs' && !isReadOverlap(c))) {
+    const blocking = new Set(conflicts.filter(c => c.rightOfWay === 'theirs' && !isReadOverlap(c)).map(c => c.existing.runId));
     await db.update(agentRuns).set({ waitingForGround: true })
       .where(and(eq(agentRuns.id, runId), eq(agentRuns.waitingForGround, false)));
+    await announceConflict(db, found.run.projectId, runId, [found.installation.id,
+      ...existingRows.filter(r => blocking.has(r.run.id)).map(r => r.installation.id)]);
   }
   if (conflicts.length > 0) {
     // Only when the collision is new or has changed. This function runs on every
@@ -894,6 +904,68 @@ async function conflictsForRun(db: Db, found: RunOwner, runId: string, claims: W
   return conflicts;
 }
 
+/** Both sides get one reference per incident, even after repeated guards.
+ * A release only means "check again". It never transfers a write lease. */
+async function announceConflict(tx: Db, projectId: string, runId: string, peers: string[]) {
+  const inserted = await tx.insert(claimNotices).values([...new Set(peers)].map(installationId => ({ runId, installationId })))
+    .onConflictDoNothing().returning();
+  for (const { installationId } of inserted)
+    await publishProjectEvent(tx, projectId, 'conflict.detected', runId, { installationId });
+}
+async function rememberDeniedWrite(tx: Db, runId: string, denied: WorkClaim[]) {
+  const [prior] = await tx.select().from(claimWaits).where(eq(claimWaits.runId, runId));
+  if (prior?.overflow) return;
+  const items = [...new Map([...(prior?.requested ?? []), ...denied].map(c => [claimDeclarationKey(c), c])).values()];
+  const next = { requested: items.slice(0, 200), overflow: items.length > 200 };
+  await tx.insert(claimWaits).values({ runId, ...next }).onConflictDoUpdate({ target: claimWaits.runId, set: next });
+}
+
+async function closeConflict(tx: Db, projectId: string, runId: string) {
+  await tx.delete(claimWaits).where(eq(claimWaits.runId, runId));
+  const removed = await tx.delete(claimNotices).where(eq(claimNotices.runId, runId)).returning();
+  for (const { installationId } of removed)
+    await publishProjectEvent(tx, projectId, 'conflict.resolved', runId, { installationId });
+}
+
+/** Called under the same workspace claim lock on scope changes and finishes.
+ * Polling still covers lease expiry, missed notifications and busy projects. */
+async function recheckWaiters(tx: Db, projectId: string) {
+  const waiting = await tx.select({ id: agentRuns.id, owner: agentInstallations.userId }).from(agentRuns)
+    .innerJoin(agentInstallations, eq(agentInstallations.id, agentRuns.installationId))
+    .where(and(eq(agentRuns.projectId, projectId), eq(agentRuns.waitingForGround, true),
+      inArray(agentRuns.status, ACTIVE))).orderBy(agentRuns.lastHeartbeatAt).limit(20);
+  for (const { id, owner } of waiting) await recheckWaiter(tx, id, owner);
+}
+
+async function recheckWaiter(tx: Db, id: string, userId: string) {
+  const found = await runForOwnerLocked(tx, id, userId);
+  if (!found?.run.waitingForGround || !found.run.projectId || found.installation.revokedAt ||
+      !ACTIVE.includes(found.run.status as (typeof ACTIVE)[number])) return;
+  const held = await tx.select().from(workClaims).where(and(eq(workClaims.runId, id), stillHeld));
+  const claims = held.map((row) => ({ resourceType: row.resourceType as WorkClaim['resourceType'],
+    resourceKey: row.resourceKey, access: row.access as WorkClaim['access'], operation: row.operation ?? undefined }));
+  const [pending] = await tx.select().from(claimWaits).where(eq(claimWaits.runId, id));
+  // Unknown scope cannot announce a release. A new planned scope resets it.
+  if (pending?.overflow) return;
+  const requested = [...claims, ...(pending?.requested ?? [])];
+  const current = (await conflictsForRun(tx, found, id, requested, true)).filter(c => !isReadOverlap(c));
+  if (current.length) {
+    const holders = await tx.select({ installation: agentRuns.installationId }).from(agentRuns)
+      .where(inArray(agentRuns.id, [...new Set(current.map(c => c.existing.runId))]));
+    const peers = [found.installation.id, ...holders.map(h => h.installation)];
+    const resolved = await tx.delete(claimNotices).where(and(eq(claimNotices.runId, id),
+      notInArray(claimNotices.installationId, peers))).returning();
+    for (const { installationId } of resolved)
+      await publishProjectEvent(tx, found.run.projectId, 'conflict.resolved', id, { installationId });
+    await announceConflict(tx, found.run.projectId, id, peers);
+    return;
+  }
+  await tx.update(agentRuns).set({ waitingForGround: false }).where(eq(agentRuns.id, id));
+  await closeConflict(tx, found.run.projectId, id);
+  if (requested.length) await publishProjectEvent(tx, found.run.projectId, 'claim.released', id,
+    { userId, installationId: found.run.installationId });
+}
+
 /**
  * Re-evaluate an actual waiting run on the reader's poll. This works for an
  * explicit release, a scope change and a lease expiring while no process was
@@ -908,17 +980,7 @@ export async function checkWaitingRuns(db: Db, userId: string, teamIds: string[]
   for (const item of waiting) await db.transaction(async (transaction) => {
     const tx = transaction as unknown as Db;
     await lockClaimWorkspace(tx, item.teamId);
-    const found = await runForOwnerLocked(tx, item.id, userId);
-    if (!found?.run.waitingForGround || !found.run.projectId || found.installation.revokedAt ||
-        !ACTIVE.includes(found.run.status as (typeof ACTIVE)[number])) return;
-    const held = await tx.select().from(workClaims).where(and(eq(workClaims.runId, item.id), stillHeld));
-    const claims = held.map((row) => ({ resourceType: row.resourceType as WorkClaim['resourceType'],
-      resourceKey: row.resourceKey, access: row.access as WorkClaim['access'], operation: row.operation ?? undefined }));
-    const current = await conflictsForRun(tx, found, item.id, claims, true);
-    if (current.some((c) => !isReadOverlap(c))) return;
-    await tx.update(agentRuns).set({ waitingForGround: false }).where(eq(agentRuns.id, item.id));
-    if (claims.length) await publishProjectEvent(tx, found.run.projectId, 'claim.released', item.id,
-      { userId, installationId: found.run.installationId });
+    await recheckWaiter(tx, item.id, userId);
   });
 }
 
@@ -1166,8 +1228,7 @@ export async function heartbeatAgentRun(
   generation?: number,
   observation?: LocalObservation,
 ) {
-  return db.transaction(async (transaction) => {
-    const tx = transaction as unknown as Db;
+  return eventTransaction(db, async tx => {
     await lockRunClaimWorkspace(tx, runId, userId);
     // Finish, handoff and heartbeat all serialize on this row. A heartbeat
     // which began before finish but waited for the lock re-reads the terminal
@@ -1306,8 +1367,7 @@ export async function guardRunWrite(
   input: { claims: WorkClaim[]; repositoryIdentity: string; worktree: string },
   claimLeaseMinutes: number,
 ) {
-  return db.transaction(async (transaction) => {
-    const tx = transaction as unknown as Db;
+  return eventTransaction(db, async tx => {
     await lockRunClaimWorkspace(tx, runId, userId);
     const found = await runForOwnerLocked(tx, runId, userId);
     // A rotated run names its successor, so the hook asking for a closed run can
@@ -1370,12 +1430,17 @@ export async function guardRunWrite(
     // round, and an agent stopped by a live holder was told only that "another
     // run finished on this ground", so it could not say who it was waiting for
     // (T3 Mac round, 2026-09-23).
-    if (blocking.length) reason = 'work_conflict';
+    if (blocking.length) {
+      reason = 'work_conflict';
+      const keys = new Set(blocking.map(c => claimDeclarationKey(c.current)));
+      await rememberDeniedWrite(tx, runId, input.claims.filter(c => keys.has(claimDeclarationKey(c))));
+    }
+    if (!reason && await runContractChanged(tx, runId)) reason = 'contract_changed';
     const conflictRuns = [...new Set(blocking.map((c) => c.existing.runId))];
     const ownConflicts = conflictRuns.length ? await tx.select({ id: agentRuns.id }).from(agentRuns)
       .where(and(inArray(agentRuns.id, conflictRuns), eq(agentRuns.installationId, found.installation.id))) : [];
     const allowed = !reason;
-    if (allowed) await replaceRunClaimsForFound(tx, found, claims, claimLeaseMinutes);
+    if (allowed) await replaceRunClaimsForFound(tx, found, claims, claimLeaseMinutes, 'planned', false);
     await addAgentEvent(tx, runId, 'write_guard_decision', {
       allowed, reason: reason ?? 'scope_reserved', installationId: found.installation.id,
       claimCount: input.claims.length, otherRunIds: [...new Set(blocking.map((c) => c.existing.runId))],
@@ -1457,6 +1522,10 @@ export async function releaseGroundAfterCompletion(
     if (!found || !ACTIVE.includes(found.run.status as (typeof ACTIVE)[number])) return undefined;
     const released = await releaseHeldClaims(tx, found.run.id);
     if (released === 0) return undefined;
+    if (found.run.projectId) {
+      if (found.run.waitingForGround) await tx.delete(claimWaits).where(eq(claimWaits.runId, found.run.id));
+      await recheckWaiters(tx, found.run.projectId);
+    }
     await addAgentEvent(tx, found.run.id, 'claims_released', {
       reason: 'work_completed', sessionId, count: released, installationId: scope.installationId,
     });
@@ -1562,8 +1631,8 @@ export async function finishAgentRun(
   source?: 'rest',
   observation?: LocalObservation,
 ) {
-  return db.transaction(async (transaction) => {
-    const tx = transaction as unknown as Db;
+  return eventTransaction(db, async tx => {
+    await lockRunClaimWorkspace(tx, runId, userId);
     const found = await runForOwnerLocked(tx, runId, userId);
     if (!found) return undefined;
     // Before the replay answer below: a rotated run is `completed` too, and
@@ -1604,6 +1673,10 @@ export async function finishAgentRun(
       .returning({ id: agentRuns.id });
     if (!updated) return undefined;
     await tx.update(workClaims).set({ leaseExpiresAt: now }).where(and(eq(workClaims.runId, runId), stillHeld));
+    if (found.run.projectId) {
+      if (found.run.waitingForGround) await closeConflict(tx, found.run.projectId, runId);
+      await recheckWaiters(tx, found.run.projectId);
+    }
     await addAgentEvent(tx, runId, 'run_finished', {
       status,
       detail: detail ? redactSecrets(detail) : undefined,
@@ -1829,8 +1902,7 @@ export async function rotateRunForWork(
 
   let rotated: { reply: RunRotation; committed?: (db: Db) => Promise<void> };
   try {
-    rotated = await db.transaction(async (transaction) => {
-      const tx = transaction as unknown as Db;
+    rotated = await eventTransaction(db, async tx => {
       await lockClaimWorkspace(tx, input.teamId);
       const found = await runForOwnerLocked(tx, candidate, userId);
       if (!found) {
@@ -1957,7 +2029,15 @@ export async function rotateRunForWork(
         .set({ runId: successor.id })
         .where(and(eq(workClaims.runId, found.run.id), stillHeld))
         .returning({ type: workClaims.resourceType, key: workClaims.resourceKey, access: workClaims.access });
-      await tx.update(agentRuns).set({ rotatedToRunId: successor.id }).where(eq(agentRuns.id, found.run.id));
+      await tx.update(agentRuns).set({ rotatedToRunId: successor.id, waitingForGround: false }).where(eq(agentRuns.id, found.run.id));
+      if (found.run.waitingForGround && found.run.projectId) {
+        // A denied path is deliberately absent from the owned claims. Keep
+        // waiting for it on rotation and retire references to the old run.
+        await tx.update(claimWaits).set({ runId: successor.id }).where(eq(claimWaits.runId, found.run.id));
+        await closeConflict(tx, found.run.projectId, found.run.id);
+        await tx.update(agentRuns).set({ waitingForGround: true }).where(eq(agentRuns.id, successor.id));
+        await recheckWaiter(tx, successor.id, userId);
+      }
       // The rules the session answered for go on with it. The receipt is what
       // the server served the session and what its runtime reported having
       // applied, both about this checkout; nothing runs the policy step again

@@ -220,7 +220,7 @@ const deliveredKey = (repositoryIdentity: string, commitSha: string) => `${repos
  * which reads as a check STMA cannot observe (`repository_not_bound`), never
  * as a pass.
  */
-function bindingRepositoryIdentities(provider: string, fullName: string): string[] {
+export function bindingRepositoryIdentities(provider: string, fullName: string): string[] {
   if (provider === 'github') return [canonicalRepositoryIdentity(`https://github.com/${fullName}`)];
   if (provider !== 'azure-devops') return [];
   const locator = parseAdoLocator(fullName);

@@ -8,6 +8,12 @@ import { serve } from '@hono/node-server';
 import { EXECUTION_PERMISSION_PROFILE, EXECUTION_RUNTIME, type ExecutionClaimDto, type ExecutionResult } from '@bridge/shared';
 import { connectDb, type Db } from '../src/db';
 import { projectBudgets, agentInstallations, agentRuns, debugSessions, executionAttemptGrants, executionAttempts, executionJobs, executionTargets, handoffs, memberships, projects, teams, tokens, users, webSessions, workerInstances, workItems, workLinks } from '../src/db/schema';
+import { executionFollowups, executionQuestions, messages, projectEvents, repositoryBindings,
+  teamIntegrations, providerObservations, workAcceptances, workDeliveries } from '../src/db/schema';
+import { publishProjectEvent } from '../src/domain/projectEvents';
+import { applyInboxDecision, inboxDetail } from '../src/domain/approvalInbox';
+import { conversationPost } from '../src/domain/agentQuestions';
+import { currentExecutionBinding, guardExecutionTool } from '../src/lib/executionSecurity';
 import { loadEnv } from '../src/env';
 import { createApp } from '../src/app';
 import { generatePat } from '../src/auth/pat';
@@ -46,7 +52,7 @@ beforeAll(async () => {
 });
 afterAll(async () => { await close?.(); if (dir && path.resolve(dir).startsWith(path.resolve(tmpdir()) + path.sep)) rmSync(dir, { recursive: true, force: true }); });
 
-async function assignmentFixture(scope = { teamId, projectId, teamSlug: 'execution', projectSlug: 'api', repositoryIdentity: 'github.com/acme/api' }) {
+async function assignmentFixture(scope = { teamId, projectId, teamSlug: 'execution', projectSlug: 'api', repositoryIdentity: 'github.com/acme/api' }, metered = false) {
   const { teamId, projectId, teamSlug, projectSlug, repositoryIdentity } = scope;
   const pat = generatePat();
   const token = (await db.insert(tokens).values({ userId, name: 'worker fixture', tokenHash: pat.hash, prefix: pat.prefix, scope: 'project', teamId, projectId }).returning())[0]!;
@@ -54,7 +60,8 @@ async function assignmentFixture(scope = { teamId, projectId, teamSlug: 'executi
   const grant: AgentGrant = { tokenId: token.id, scope: 'project', teamId, teamSlug, teamName: 'Execution', projectId, projectSlug, projectName: 'api', installationId: installation.id,
     installationName: installation.name, deviceLabel: null, companionInstallationId: null, clientType: 'claude-code' };
   const configured = ok(await configureExecutionTarget(db, userId, grant, { checkout_path: `C:/dedicated/${installation.id}`, checkout_fingerprint: sha256hex(installation.id), runtime: EXECUTION_RUNTIME,
-    runtime_version: 'fixture', permission_profile: EXECUTION_PERMISSION_PROFILE, max_runtime_seconds: 300, max_turns: 5, dedicated: true }));
+    runtime_version: 'fixture', permission_profile: EXECUTION_PERMISSION_PROFILE, max_runtime_seconds: 300, max_turns: 5, dedicated: true,
+    ...(metered ? { max_usd: 0.30 } : {}) }));
   const human = humanPrincipal(userId);
   const { target } = ok(await setExecutionTargetEnabled(db, human, configured.target.id, true));
   const assignment = await db.transaction(tx => writeAssignment(tx as unknown as Db, env, { team: { id: teamId, slug: teamSlug }, project: { id: projectId, name: projectSlug, repositoryIdentity },
@@ -80,8 +87,8 @@ const report = (f: Fixture, c: ExecutionClaimDto, state: 'starting'|'running'|'s
   process_stopped: stopped, reason: state === 'needs_input' ? 'permission_required' : state === 'starting' ? 'spawn_intent' : state === 'running' ? 'session_observed' : state === 'cancelled' ? 'cancelled' : 'turn_completed',
 });
 
-async function workAssignmentFixture() {
-  const target = await assignmentFixture();
+async function workAssignmentFixture(metered = false) {
+  const target = await assignmentFixture(undefined, metered);
   const work = okWork(await createWork(db, target.human, {
     request_id: randomUUID(), project: projectId, owner: 'execution-owner', acceptor: 'execution-owner',
     contract: { title: 'Pinned assignment', goal: 'Read the fixture.', artifact_kind: 'code' },
@@ -813,4 +820,265 @@ it('requires current browser approval of the specific managed assignment when th
   } finally {
     await db.delete(projectBudgets).where(eq(projectBudgets.projectId, projectId));
   }
+});
+
+async function conditional(metered = true) {
+  const f = await workAssignmentFixture(metered);
+  const sid = randomHex(32);
+  await db.insert(webSessions).values({ id: sid, userId, expiresAt: new Date(Date.now() + 3600_000) });
+  const session = f.assignment.sessionId;
+  const url = '/app/sessions/' + session;
+  const app = createApp({ db, env });
+  const headers = { 'x-forwarded-for': '127.0.0.1', cookie: 'sid=' + sid };
+  const review = async () => (await app.request(url + '/dispatch', { headers })).text();
+  const read = async () => {
+    const html = await review();
+    expect(html).toContain('Enable conditional starts');
+    return /name="review" value="([^"]+)"/.exec(html)![1]!;
+  };
+  const submit = (data: Record<string, string>, path = 'followups') => app.request(url + '/' + path, {
+    headers, method: 'POST', body: new URLSearchParams({ target_id: f.target.id, ...data }),
+  });
+  const arm = async (trigger: string, max = '1') => {
+    const form = { review: await read(), confirm: 'allow', minutes: '60', max_starts: max, trigger,
+      workflow: 'API checks', provider: 'github' };
+    const res = await submit(form);
+    expect(res.status, await res.text()).toBe(303);
+    return form;
+  };
+  const poll = async (optIn = true) => ok(await claimExecution(db, userId, f.grant, {
+    target_id: f.target.id, worker_id: f.workerId, supports_usd_limit: true, ...(optIn ? { supports_followups: true } : {}),
+  })) as ExecutionClaimDto;
+  const rule = async () => (await db.select().from(executionFollowups).where(eq(executionFollowups.sessionId, session)))[0]!;
+  const id = f.work.work_id;
+  const change = async (operation: string, payload: object) => {
+    const [row] = await db.select().from(workItems).where(eq(workItems.id, id));
+    return okWork(await updateWork(db, f.human, {
+      request_id: randomUUID(), expected_version: String(row!.version), work_id: id, operation, payload,
+    }));
+  };
+  const block = async () => (await change('set_blocker', { kind: 'access', reason: 'Waiting for the test environment.',
+    next_action: 'Confirm access.' })).blocker_id;
+  const clear = (blocker_id: unknown) => change('resolve_blocker', { blocker_id, reason: 'Ready to test.' });
+  return { ...f, sid, session, app, headers, review, read, submit, arm, poll, rule, id, change, block, clear };
+}
+
+it('conditional starts require a metered target, a current browser review, one trigger and both opt-ins', async () => {
+  const unmetered = await conditional(false);
+  expect(await unmetered.review()).not.toContain('Enable conditional starts');
+  const f = await conditional();
+  const stale = await f.read();
+  const first = await f.block();
+  const second = await f.block();
+  const form = { review: stale, minutes: '60', trigger: 'work.unblocked', max_starts: '1', confirm: 'allow' };
+  expect((await f.submit(form)).status).toBe(409);
+  expect((await f.submit({ ...form, review: await f.read(), confirm: '' })).status).toBe(400);
+  expect((await f.submit({ ...form, review: await f.read(), max_starts: '2' })).status).toBe(400);
+  const approval = await f.arm('work.unblocked');
+  expect((await f.submit(approval)).status).toBe(409);
+  expect((await f.rule()).actorSessionProof).toBe(sha256hex(f.sid));
+  await f.clear(first);
+  expect((await f.poll()).job).toBeNull();
+  await f.clear(second);
+  expect((await f.poll(false)).job).toBeNull();
+  const claims = await Promise.all([f.poll(), f.poll()]);
+  expect(claims.filter(c => c.job)).toHaveLength(1);
+  const c = claims.find(c => c.job)!;
+  expect(c.job.assignment.followup).toMatchObject({ sequence: 1, limit: 1, trigger: 'work.unblocked', source_id: f.id });
+  expect(c.job.max_usd).toBe(0.30);
+  expect((await f.rule()).starts).toHaveLength(1);
+  expect(await f.review()).toContain('Start limit reached');
+  const grant = await childGrant(f, c);
+  await withExecutionRequest(db, grant, async tx => {
+    expect(await guardExecutionTool(tx, grant, 'update_handoff', { session_id: f.session, action: 'complete' })).toMatch(/conditional/i);
+    expect(await guardExecutionHttp(tx, grant, '/api/agent/work/' + f.id + '/deliveries', 'POST', {})).toMatch(/conditional/i);
+  });
+  expect((await f.submit({ stop: (await f.rule()).id })).status).toBe(303);
+  expect(ok(await heartbeatExecution(db, userId, f.grant, lease(f, c))).cancel_requested).toBe(true);
+  expect(ok(await report(f, c, 'cancelled', true)).state).toBe('cancelled');
+  await f.clear(await f.block());
+  expect((await f.poll()).job).toBeNull();
+});
+
+it('does not repeat a cancelled manual attempt from an older unblock signal', async () => {
+  const f = await conditional();
+  await f.arm('work.unblocked');
+  await f.clear(await f.block());
+  expect((await f.submit({ request_id: randomUUID(), grant_version: String(f.target.grant_version) }, 'dispatch')).status).toBe(303);
+  const manual = await f.poll(false);
+  expect(manual.job.assignment.followup).toBeUndefined();
+  ok(await report(f, manual, 'starting'));
+  ok(await report(f, manual, 'running'));
+  expect(ok(await report(f, manual, 'cancelled', true)).state).toBe('cancelled');
+  expect((await f.poll()).job).toBeNull();
+  expect((await f.rule()).reason).toBe('previous_attempt_not_successful');
+});
+
+it('skips terminal assignments and finished runs when notifying the current work owner', async () => {
+  const f = await conditional();
+  await db.update(handoffs).set({ state: 'cancelled' }).where(eq(handoffs.id, f.assignment.handoffId));
+  await f.clear(await f.block());
+  const notices = await db.select({ target: projectEvents.installationId, owner: projectEvents.userId })
+    .from(projectEvents).where(and(eq(projectEvents.name, 'work.unblocked'), eq(projectEvents.subject, f.id)));
+  expect(notices).toEqual([{ target: null, owner: userId }]);
+});
+
+it('conditional starts ignore pre-approval events and stop after browser, budget or contract revocation', async () => {
+  for (const revocation of ['session', 'budget', 'contract', 'expiry'] as const) {
+    const f = await conditional();
+    await f.clear(await f.block());
+    await f.arm('work.unblocked');
+    expect((await f.poll()).job).toBeNull();
+    await f.clear(await f.block());
+    if (revocation === 'session') await db.delete(webSessions).where(eq(webSessions.id, f.sid));
+    if (revocation === 'expiry') await db.update(executionFollowups).set({ expiresAt: new Date(0) }).where(eq(executionFollowups.sessionId, f.session));
+    if (revocation === 'budget') await db.insert(projectBudgets).values({ projectId, approveDispatch: true });
+    if (revocation === 'contract') await db.update(workItems).set({ specRevision: 2 }).where(eq(workItems.id, f.id));
+    try {
+      expect((await f.poll()).job).toBeNull();
+      expect((await f.rule()).starts).toHaveLength(0);
+    } finally {
+      if (revocation === 'budget') await db.delete(projectBudgets).where(eq(projectBudgets.projectId, projectId));
+    }
+  }
+});
+
+it('conditional human reply uses the exact managed questions, separate browser approval and a fresh stopped attempt', async () => {
+  const f = await conditional();
+  await f.arm('question.answered');
+  expect((await f.submit({ request_id: randomUUID(), grant_version: String(f.target.grant_version) }, 'dispatch')).status).toBe(303);
+  const prior = await f.poll(false);
+  ok(await report(f, prior, 'starting'));
+  ok(await report(f, prior, 'running'));
+  for (const body of ['Which size?', 'Which color?']) {
+    const res = await f.app.request('/mcp', { method: 'POST', headers: { 'x-forwarded-for': '127.0.0.1',
+      authorization: 'Bearer ' + prior.attempt_token, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'post_message', arguments: { session_id: f.session, kind: 'question', body } } }) });
+    const text = await res.text();
+    expect(res.status, text).toBe(200);
+    expect(text).not.toContain('"isError":true');
+  }
+  const pending = await db.select().from(executionQuestions).where(eq(executionQuestions.jobId, prior.job.id));
+  expect(pending).toHaveLength(2);
+  expect(ok(await report(f, prior, 'succeeded', true)).state).toBe('needs_input');
+  const actor = { userId, sessionId: f.sid };
+  const answer = async (index: number) => {
+    const detail = await inboxDetail(db, actor, 'question', pending[index]!.questionId);
+    expect(detail?.kind).toBe('question');
+    expect(await applyInboxDecision(db, env, actor, detail!, randomUUID(), 'Human decision ' + index, 'web')).toBe(true);
+    expect(await applyInboxDecision(db, env, actor, detail!, randomUUID(), 'Replay', 'web')).toBe(false);
+  };
+  await answer(1);
+  await conversationPost(db, { sessionId: f.session, authorId: userId, kind: 'answer', body: 'Unrelated reply.' });
+  expect((await f.poll()).job).toBeNull();
+  await answer(0);
+  const next = await f.poll();
+  expect(next.job?.assignment.followup).toMatchObject({ trigger: 'question.answered', source_id: pending[0]!.questionId });
+  expect(next.job.id).not.toBe(prior.job.id);
+  expect(next.attempt.id).not.toBe(prior.attempt.id);
+  expect(await resolveExecutionCredential(db, sha256hex(prior.attempt_token))).toBeNull();
+  ok(await report(f, next, 'starting'));
+  ok(await report(f, next, 'running'));
+  expect(ok(await report(f, next, 'succeeded', true)).state).toBe('succeeded');
+  expect((await f.poll()).job).toBeNull();
+});
+
+async function deliverForFollowup(f: Awaited<ReturnType<typeof conditional>>, head: string, sequence = 1) {
+  const [delivery] = await db.insert(workDeliveries).values({ workId: f.id, specRevision: 1, sequence,
+    artifacts: [{ kind: 'code', repository_identity: 'github.com/acme/api', commit_sha: head }],
+    artifactSetHash: sha256hex(head), submittedByKind: 'agent', submittedById: f.grant.installationId!, submittedByUserId: userId }).returning();
+  await db.update(workItems).set({ state: 'in_review', currentDeliveryId: delivery!.id }).where(eq(workItems.id, f.id));
+  return delivery!.id;
+}
+
+it('conditional CI matches only fresh latest verified workflow failure on the exact commit and stops on a repeat', async () => {
+  const f = await conditional();
+  const head = 'a'.repeat(40);
+  await deliverForFollowup(f, head);
+  const [connection] = await db.insert(teamIntegrations).values({ teamId, createdBy: userId, provider: 'github', repo: 'acme/api', token: randomUUID() }).returning();
+  const [binding] = await db.insert(repositoryBindings).values({ teamId, projectId, connectionId: connection!.id, provider: 'github',
+    fullName: 'acme/api', repositoryId: '415', verifiedAt: new Date() }).returning();
+  const observe = async (commitSha: string, attempt: number, state = 'failure', name = 'API checks') => {
+    const [obs] = await db.insert(providerObservations).values({ bindingId: binding!.id, projectId, deliveryId: randomUUID(),
+      kind: 'workflow', subjectId: '91', subjectName: name, subjectDefinition: '24', attempt, state, observedAt: new Date(), commitSha }).returning();
+    await publishProjectEvent(db, projectId, state === 'failure' ? 'ci.failed' : 'ci.completed', obs!.id);
+    return obs!.id;
+  };
+  await f.arm('ci.failed', '3');
+  await observe('b'.repeat(40), 1);
+  expect((await f.poll()).job).toBeNull();
+  await observe(head, 2);
+  await observe(head, 3, 'success');
+  expect((await f.poll()).job).toBeNull();
+  const source = await observe(head, 4);
+  await db.update(repositoryBindings).set({ verifiedAt: null }).where(eq(repositoryBindings.id, binding!.id));
+  expect((await f.poll()).job).toBeNull();
+  await db.update(repositoryBindings).set({ verifiedAt: new Date() }).where(eq(repositoryBindings.id, binding!.id));
+  const job = await f.poll();
+  expect(job.job?.assignment.followup).toMatchObject({ trigger: 'ci.failed', source_id: source, head, limit: 3 });
+  const child = await childGrant(f, job);
+  await withExecutionRequest(db, child, async tx => {
+    const repo = 'github.com/acme/api';
+    const start = { repositoryIdentity: repo, workId: f.id, expectedSpecRevision: 1, headSha: head,
+      checkpoint: { repositoryIdentity: repo, worktreeClean: true, commitSha: head } };
+    const startPath = '/api/agent/runs/start';
+    expect(await guardExecutionHttp(tx, child, startPath, 'POST', start)).toBeNull();
+    expect(await guardExecutionHttp(tx, child, startPath, 'POST', { ...start, headSha: 'b'.repeat(40) })).toMatch(/commit/i);
+  });
+  ok(await report(f, job, 'starting'));
+  ok(await report(f, job, 'running'));
+  const repositoryIdentity = 'github.com/acme/api', worktree = '/tmp/pinned-conditional';
+  const post = (endpoint: string, body: object) => f.app.request('/api/agent/runs/' + endpoint, {
+    method: 'POST', headers: { 'x-forwarded-for': '127.0.0.1', authorization: 'Bearer ' + job.attempt_token,
+      'content-type': 'application/json' }, body: JSON.stringify(body),
+  });
+  const start = (sha: string) => post('start', {
+    requestId: job.attempt.id, installationId: f.grant.installationId, team: 'execution', project: 'api',
+    taskKey: 'Fixture', intent: 'Apply the requested fix', repo: repositoryIdentity, repositoryIdentity,
+    branch: 'main', worktree, headSha: sha, baseSha: sha, claims: [], workId: f.id, expectedSpecRevision: 1,
+    checkpoint: { requestId: job.attempt.id, kind: 'start', repositoryIdentity, commitSha: sha, worktreeClean: true, tests: [] },
+  });
+  expect((await start('b'.repeat(40))).status).toBe(403);
+  const started = await start(head);
+  const data = await started.json() as { run?: { id: string } };
+  expect(started.status, JSON.stringify(data)).toBe(200);
+  const runId = data.run!.id;
+  const guard = await post(runId + '/write-guard', {
+    repositoryIdentity, worktree, claims: [{ resourceType: 'path', resourceKey: 'src/fixture.ts', access: 'write' }],
+  });
+  expect(await guard.json()).toMatchObject({ ok: true, allowed: true, runId });
+  expect(await (await post(runId + '/finish', { status: 'completed' })).json()).toMatchObject({ ok: true, runId });
+  const [unchanged] = await db.select().from(workItems).where(eq(workItems.id, f.id));
+  expect(unchanged!.state).toBe('in_review');
+  expect(ok(await report(f, job, 'succeeded', true)).state).toBe('succeeded');
+  expect((await f.poll()).job).toBeNull();
+  await observe(head, 5);
+  expect((await f.poll()).job).toBeNull();
+  expect((await f.rule()).reason).toBe('repeated_failure');
+});
+
+it('conditional changes requests require a human decision on this delivery and stop on repeated feedback across commits', async () => {
+  const f = await conditional();
+  await f.arm('delivery.changes_requested', '3');
+  const decide = async (commit: string, sequence: number) => {
+    const deliveryId = await deliverForFollowup(f, commit, sequence);
+    const [decision] = await db.insert(workAcceptances).values({ workId: f.id, specRevision: 1, deliveryId,
+      evidenceManifest: {}, evidenceManifestHash: sha256hex(commit), evidenceEpoch: 1n, decision: 'request_changes',
+      reason: 'Check access control', actorUserId: userId, actorScopeSnapshot: {} }).returning();
+    await db.update(workItems).set({ state: 'in_progress' }).where(eq(workItems.id, f.id));
+    await publishProjectEvent(db, projectId, 'delivery.changes_requested', f.id, { userId, installationId: f.grant.installationId });
+    return decision!.id;
+  };
+  await publishProjectEvent(db, projectId, 'delivery.changes_requested', f.id, { userId });
+  expect((await f.poll()).job).toBeNull();
+  const source = await decide('c'.repeat(40), 1);
+  const first = await f.poll();
+  expect(first.job?.assignment.followup?.source_id).toBe(source);
+  ok(await report(f, first, 'starting'));
+  ok(await report(f, first, 'running'));
+  ok(await report(f, first, 'succeeded', true));
+  await decide('d'.repeat(40), 2);
+  expect((await f.poll()).job).toBeNull();
+  expect((await f.rule()).reason).toBe('repeated_failure');
 });

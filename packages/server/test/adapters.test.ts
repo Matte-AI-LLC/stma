@@ -14,6 +14,7 @@ import {
   installAdapter,
   installedHookCount,
   loadAdapterProfile,
+  markHookEventDelivered,
   mergeAdapterHooks,
   migrateLegacyProfile,
   normalizeProfileId,
@@ -24,6 +25,7 @@ import {
   type AdapterConfig,
   type QueuedHookEvent,
 } from '../../cli/src/adapters';
+import { withHookRuntime } from '../../cli/src/hookRuntime';
 import {
   buildNativeHeartbeatRequest,
   buildNativeStartRequest,
@@ -222,6 +224,46 @@ describe('native lifecycle adapters', () => {
     const second = migrateLegacyProfile(root);
     expect(second.migrated).toBe(false);
     expect(readQueuedHookEvents(root, first.profile!.id).events).toHaveLength(1);
+  });
+
+  it('keeps an acknowledged finish queued when the deadline expires around the outbox lock', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'stma-adapter-'));
+    temporaryRoots.push(root);
+    const profile = 'late-finish';
+    const event: QueuedHookEvent = { id: randomUUID(), event: 'finish',
+      queuedAt: new Date().toISOString(), payload: { session_id: 'late' } };
+    enqueueHookEvent(root, profile, event);
+    const { file } = readQueuedHookEvents(root, profile).events[0]!;
+    const acknowledge = () => markHookEventDelivered(root, profile, file, event.id);
+    for (const expireOn of [1, 2]) {
+      let ticks = 0;
+      await withHookRuntime('finish', async () => {
+        expect(acknowledge()).toBe(false);
+        expect(readQueuedHookEvents(root, profile).events.map((e) => e.event.id)).toEqual([event.id]);
+        expect(adapterDeliveryStatus(root, profile).lastDeliveredAt).toBeUndefined();
+        expect(existsSync(adapterProfilePaths(root, profile).outboxLockPath)).toBe(false);
+      }, { now: () => ticks++ < expireOn ? 0 : 2_200 });
+    }
+    await withHookRuntime('start', async () => {
+      expect(acknowledge()).toBe(true);
+      expect(readQueuedHookEvents(root, profile).events).toEqual([]);
+      expect(adapterDeliveryStatus(root, profile).lastDeliveredAt).toBeTruthy();
+    });
+  });
+
+  it('leaves the event intact on corrupt delivery status and refuses an out-of-profile receipt', () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'stma-adapter-'));
+    temporaryRoots.push(root);
+    const profile = 'damaged-receipt';
+    const event: QueuedHookEvent = { id: randomUUID(), event: 'finish',
+      queuedAt: new Date().toISOString(), payload: { session_id: 'late' } };
+    enqueueHookEvent(root, profile, event);
+    const paths = adapterProfilePaths(root, profile);
+    const { file } = readQueuedHookEvents(root, profile).events[0]!;
+    expect(() => markHookEventDelivered(root, profile, paths.deliveryPath, event.id)).toThrow(/outside/);
+    writeFileSync(paths.deliveryPath, '{');
+    expect(() => markHookEventDelivered(root, profile, file, event.id)).toThrow();
+    expect(readQueuedHookEvents(root, profile).events[0]?.event.id).toBe(event.id);
   });
 
   it('uses per-event durable writes, reports overflow and quarantines corruption', async () => {

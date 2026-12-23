@@ -10,7 +10,12 @@ import { humanPrincipal } from '../src/domain/workTypes';
 import { TERMINAL_CONNECT_CAPABILITY } from '../src/domain/enrollments';
 import { compareAttempts } from '../src/lib/workPlanning';
 import { proposeKnowledge, publishKnowledge } from '../src/domain/knowledge';
-import { updateWork } from '../src/domain/work';
+import { policyDocumentSchema } from '@bridge/shared';
+import { publishPolicy } from '../src/domain/policies';
+import { writeProjectNote } from '../src/domain/projectNotes';
+import { recordDecision } from '../src/domain/workAcceptance';
+import { createWork, updateWork } from '../src/domain/work';
+import { guardRunWrite } from '../src/domain/agents';
 import { changePeerReview, peerPanel } from '../src/domain/peerReviews';
 import { publishProjectEvent } from '../src/domain/projectEvents';
 import { readEvidence } from '../src/domain/workEvidence';
@@ -77,7 +82,7 @@ it('keeps probes passive and only confirms terminal setup on an authenticated mo
   expect(await activated()).toBeInstanceOf(Date);
 });
 
-it('discovers only poll events, resumes a bounded cursor and enforces audience, scope and header binding', async () => {
+it('discovers poll and push events, resumes a bounded cursor and enforces audience, scope and header binding', async () => {
   const f = await t.fixture();
   const { pat, installationId } = f.agent;
   const other = await f.connection('other');
@@ -85,9 +90,12 @@ it('discovers only poll events, resumes a bounded cursor and enforces audience, 
   expect(discovery.result?.capabilities?.extensions).toHaveProperty('io.modelcontextprotocol/events');
   const list = await t.rpc(pat, 'events/list');
   expect(list.result.events.map((x: any) => x.name).sort()).toEqual([
-    'claim.released', 'handoff.created', 'review.requested', 'work.assigned',
+    'ci.completed', 'ci.failed', 'claim.released', 'conflict.detected', 'conflict.resolved', 'contract.changed',
+    'delivery.changes_requested', 'delivery.decided', 'handoff.created', 'knowledge.changed', 'message.posted', 'note.shared',
+    'policy.published', 'project.activity', 'question.answered', 'question.asked', 'question.cancelled', 'question.escalated',
+    'question.received', 'review.requested', 'snapshot.requested', 'work.assigned', 'work.unblocked',
   ]);
-  expect(list.result.events.every((x: any) => x.delivery.join() === 'poll')).toBe(true);
+  expect(list.result.events.every((x: any) => x.delivery.join() === 'poll,push')).toBe(true);
   expect((await t.rpc(pat, 'events/poll', { name: 'work.assigned', cursor: null },
     { 'mcp-name': 'handoff.created' })).status).toBe(400);
   const before = (await poll(pat, 'work.assigned', null)).result;
@@ -115,8 +123,14 @@ it.each(['release', 'expiry', 'finish'])('wakes a waiter once after %s, only whe
   const open = (pat: string) => call(pat, 'start_run', {
     request_id: randomUUID(), repository_identity: repo, task: 'work' + randomUUID().slice(0, 5), scope,
   });
+  const ownerCursor = (await poll(f.agent.pat, 'conflict.detected', null)).result.cursor;
+  const waitingCursor = (await poll(waiter.pat, 'conflict.detected', null)).result.cursor;
   const owner = await open(f.agent.pat);
   const waiting = await open(waiter.pat);
+  await call(waiter.pat, 'update_run', { run_id: waiting.runId, scope });
+  for (const [pat, cursor] of [[f.agent.pat, ownerCursor], [waiter.pat, waitingCursor]]) {
+    expect((await poll(pat, 'conflict.detected', cursor)).result.events).toMatchObject([{ data: { run_id: waiting.runId } }]);
+  }
   const late = await open(third.pat);
   expect(waiting.conflicts[0]).toMatchObject({ severity: 'critical' });
   const initial = (await poll(waiter.pat, 'claim.released', null)).result;
@@ -132,6 +146,8 @@ it.each(['release', 'expiry', 'finish'])('wakes a waiter once after %s, only whe
     .where(eq(workClaims.runId, owner.runId));
   expect((await check()).events).toEqual([]);
   await call(third.pat, 'finish_run', { run_id: late.runId });
+  // Finishing a writer rechecked and released the waiter before any reader polled.
+  expect((await t.db.select().from(agentRuns).where(eq(agentRuns.id, waiting.runId)))[0]!.waitingForGround).toBe(false);
   const released = await check();
   expect(released.events).toMatchObject([{ data: { run_id: waiting.runId, recheck: true } }]);
   expect((await poll(waiter.pat, 'claim.released', released.cursor)).result.events).toEqual([]);
@@ -347,8 +363,12 @@ it('keeps history titles inside both the live Knowledge audience and the credent
     expect(linked).not.toHaveProperty('error');
     return { itemId, versionId: published.published.versionId };
   }
+  const cursor = (await poll(pat, 'knowledge.changed', null)).result.cursor;
   const visible = await link('project-notes', true);
   const other = await link('workspace-notes', false);
+  const notices = (await poll(pat, 'knowledge.changed', cursor)).result.events;
+  expect(notices).toMatchObject([{ data: { project_id: f.project.id } }]);
+  expect(JSON.stringify(notices)).not.toMatch(/Sensitive|project-notes|workspace-notes/);
   await t.submit(f);
   const history = () => call(pat, 'history_for', { path: 'src/cart.ts' });
   const first = await history();
@@ -375,4 +395,97 @@ it('shows only the bounded resolution of a session linked to the exact checkpoin
   expect(onCommit.resolutions).toMatchObject([{ session_id: offer.sessionId, run_id: started.runId, ...resolution }]);
   expect(JSON.stringify(onCommit)).not.toContain('Unrelated handoff summary');
   expect((await get('b'.repeat(40))).resolutions).toEqual([]);
+});
+
+it('does not release a denied file-tool write simply because the blocked file is outside the previously held scope', async () => {
+  const f = await t.fixture();
+  const b = await f.connection('blocked at edit');
+  const start = (pat: string, key: string) => call(pat, 'start_run', { request_id: randomUUID(), task: 'Update ' + key,
+    repository_identity: repo, scope: [{ type: 'path', key, access: 'write' }] });
+  const holder = await start(f.agent.pat, 'a.ts');
+  const waiting = await start(b.pat, 'b.ts');
+  const run = (await t.db.select().from(agentRuns).where(eq(agentRuns.id, waiting.runId)))[0]!;
+  const original = (await poll(b.pat, 'claim.released', null)).result;
+  const denied = () => guardRunWrite(t.db, waiting.runId, f.receiver.id, {
+    repositoryIdentity: repo, worktree: run.worktree!, claims: [{ resourceType: 'path', access: 'write', resourceKey: 'a.ts' }],
+  }, 5);
+  expect(await denied()).toMatchObject({ allowed: false, reason: 'work_conflict' });
+  expect((await poll(b.pat, 'claim.released', original.cursor)).result.events).toEqual([]);
+  expect(await denied()).toMatchObject({ allowed: false, reason: 'work_conflict' });
+  const claims = await t.db.select().from(workClaims).where(eq(workClaims.runId, waiting.runId));
+  expect(claims.map(c => c.resourceKey)).toEqual(['b.ts']);
+  await call(f.agent.pat, 'finish_run', { run_id: holder.runId });
+  expect((await poll(b.pat, 'claim.released', original.cursor)).result.events).toMatchObject([{ data: { run_id: waiting.runId } }]);
+  expect(await denied()).toMatchObject({ allowed: false, reason: 'stale_ground' });
+});
+
+it('sends reference-only policy, note and contract notices, then rejects a guarded edit on the old revision', async () => {
+  const f = await t.fixture();
+  const run = await t.start(f);
+  const [row] = await t.db.select().from(agentRuns).where(eq(agentRuns.id, run.runId));
+  const pat = f.agent.pat;
+  const cursor = (await poll(pat, 'project.activity', null)).result.cursor;
+  const work = await call(pat, 'get_work', { work_id: f.workId });
+  const patch = { request_id: randomUUID(), work_id: f.workId, expected_version: work.version, operation: 'patch',
+    payload: { contract: { goal: 'Inspect all fixture changes.' }, change_reason: 'New scope for this test.' } };
+  expect(await updateWork(t.db, f.human, patch)).toMatchObject({ revised: true });
+  expect(await updateWork(t.db, f.human, patch)).toMatchObject({ replayed: true });
+  expect(await publishPolicy(t.db, f.lead.id, { team: f.team.slug, project: f.project.slug,
+    document: policyDocumentSchema.parse({}) }, f.project.id)).toHaveProperty('policy');
+  const written = await writeProjectNote(t.db, f.project, { userId: f.lead.id, installationId: null,
+    agentName: null, deviceLabel: null, tokenId: null }, { title: 'Internal note', body: 'Do not send this body.' });
+  expect(written).toHaveProperty('note');
+  const events = (await poll(pat, 'project.activity', cursor)).result.events;
+  expect(events.map((e: any) => e.data.event)).toEqual(['contract.changed', 'policy.published', 'note.shared']);
+  expect(JSON.stringify(events)).not.toMatch(/scope|Internal|body/);
+  expect(await guardRunWrite(t.db, run.runId, f.receiver.id, { repositoryIdentity: repo,
+    worktree: row!.worktree!, claims: [{ access: 'write', resourceType: 'path', resourceKey: 'src/a.ts' }] }, 5))
+    .toMatchObject({ allowed: false, reason: 'contract_changed' });
+});
+
+it.each(['accept', 'request_changes'])('delivers the real %s decision and rechecks the dependent work owner', async decision => {
+  const f = await t.fixture();
+  await t.submit(f);
+  const downstream = await createWork(t.db, f.human, { request_id: randomUUID(), project: f.project.id,
+    owner: f.receiver.username, acceptor: f.lead.username,
+    contract: { title: 'Next item', goal: 'Follow up.', artifact_kind: 'code' }, criteria: [{ text: 'Complete the next task.' }] });
+  if ('error' in downstream) throw Error(JSON.stringify(downstream.error));
+  const added = await updateWork(t.db, f.human, { work_id: downstream.work_id, expected_version: downstream.version,
+    request_id: randomUUID(), operation: 'add_dependency', payload: { depends_on: f.workId } });
+  expect(added).not.toHaveProperty('error');
+  const before = await readEvidence(t.db, f.human, f.workId) as any;
+  const command = { request_id: randomUUID(), expected_version: before.version, decision,
+    reason: 'Reviewed the pinned evidence.', delivery_id: before.delivery_id, spec_revision: before.spec_revision,
+    evidence_epoch: before.evidence_epoch, evidence_manifest_hash: before.evidence_manifest_hash,
+    criteria: decision === 'accept' ? [] : ['c1'], human_checks: [] };
+  const cursor = (await poll(f.agent.pat, 'project.activity', null)).result.cursor;
+  const result = await recordDecision(t.db, f.human, f.workId, command);
+  expect(result).not.toHaveProperty('error');
+  expect(await recordDecision(t.db, f.human, f.workId, command)).toMatchObject({ replayed: true });
+  const events = (await poll(f.agent.pat, 'project.activity', cursor)).result.events.map((r: any) => r.data);
+  expect(events).toMatchObject(decision === 'accept'
+    ? [{ event: 'delivery.decided', subject_id: f.workId }, { event: 'work.unblocked', subject_id: downstream.work_id }]
+    : [{ event: 'delivery.changes_requested', subject_id: f.workId }]);
+});
+
+it('moves a denied write wait to the successor when an unrelated hook run adopts a Work assignment', async () => {
+  const f = await t.fixture();
+  const holder = await f.connection('Holder');
+  const held = await call(holder.pat, 'start_run', { request_id: randomUUID(), repository_identity: repo,
+    scope: [{ type: 'path', key: 'shared.ts', access: 'write' }] });
+  const pending = await call(f.agent.pat, 'start_run', { request_id: randomUUID(), repository_identity: repo,
+    scope: [{ type: 'path', key: 'own.ts', access: 'write' }] });
+  const [run] = await t.db.select().from(agentRuns).where(eq(agentRuns.id, pending.runId));
+  const cursor = (await poll(f.agent.pat, 'claim.released', null)).result.cursor;
+  expect(await guardRunWrite(t.db, pending.runId, f.receiver.id, {
+    repositoryIdentity: repo, worktree: run!.worktree!,
+    claims: [{ resourceType: 'path', access: 'write', resourceKey: 'shared.ts' }],
+  }, 5)).toMatchObject({ allowed: false, reason: 'work_conflict' });
+  const { run_rotation: rotated } = await call(f.agent.pat, 'update_handoff', {
+    session_id: f.sessionId, action: 'accept', run_id: pending.runId });
+  expect(rotated).toMatchObject({ done: true, from: pending.runId });
+  expect((await poll(f.agent.pat, 'claim.released', cursor)).result.events).toEqual([]);
+  await call(holder.pat, 'finish_run', { run_id: held.runId });
+  expect((await poll(f.agent.pat, 'claim.released', cursor)).result.events)
+    .toMatchObject([{ data: { run_id: rotated.run_id } }]);
 });

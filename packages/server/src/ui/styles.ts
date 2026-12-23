@@ -438,6 +438,16 @@ table.tbl { width: 100%; border-collapse: collapse; }
    In a field it already stretches to the field's width, so a wide screen draws
    nothing differently. */
 .field > select.in { width: 100%; }
+#response-controls .card-pad { min-width: 0; overflow-wrap: anywhere; }
+.response-options { margin-top: 14px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; max-width: 540px; }
+.response-options .field { min-width: 0; max-width: none; font-weight: 500; font-size: 13px; }
+.response-options .in { width: 100%; min-width: 0; max-width: none; }
+.response-limits { display: grid; align-items: end; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(min(116px, 100%), 1fr)); }
+.response-options:has(option[value="calls"]:checked) .field:has([name="mode"]) + .response-limits { display: none; }
+@media (max-width: 640px) {
+  #response-controls .response-options .in { font-size: 16px; min-height: 44px; }
+  #response-controls .response-options .btn { width: 100%; min-height: 44px; }
+}
 /* Whether a field must be filled, said on the label rather than left to a red
    asterisk nobody has a legend for. Both states are marked: "unmarked means
    optional" is a convention every form claims and no reader knows. */

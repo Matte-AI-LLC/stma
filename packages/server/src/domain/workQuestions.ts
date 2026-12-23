@@ -52,7 +52,8 @@ async function pinnedWork(db: Db, session: Session, offer: Handoff) {
   return { ...row, revision: row.link.specRevision };
 }
 
-async function activeRecipient(db: Db, session: Session, offer: Handoff) {
+export async function activeRecipient(db: Db, session: Pick<Session, 'teamId' | 'projectId'> & { id?: string },
+  offer: Pick<Handoff, 'targetInstallationId' | 'targetUserId'>) {
   if (!offer.targetInstallationId || !session.projectId) return null;
   const [row] = await db.select({ installation: agentInstallations, token: tokens, target: executionTargets })
     .from(agentInstallations)
@@ -73,7 +74,7 @@ async function activeRecipient(db: Db, session: Session, offer: Handoff) {
   }, async () => {
     const [member] = await db.select({ id: memberships.userId }).from(memberships)
       .where(and(eq(memberships.teamId, session.teamId), membershipUser(installation.userId)));
-    return member && !(await authorizeSecurity(db, 'credential', { session_id: session.id })) ? row : null;
+    return member && !(await authorizeSecurity(db, 'credential', session.id ? { session_id: session.id } : { team_id: session.teamId, project_id: session.projectId })) ? row : null;
   });
 }
 

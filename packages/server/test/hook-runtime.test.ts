@@ -12,7 +12,7 @@ vi.mock('../../cli/src/trustedCommand', () => ({
 }));
 vi.mock('../../cli/src/oauthLocal', async (original) => ({ ...await original<typeof import('../../cli/src/oauthLocal')>(), localOAuthConnection: mock.credential }));
 
-import { apiRequest, buildNativeHeartbeatRequest, connection, dirtyFiles, gitContext, gitPosition } from '../../cli/src/index';
+import { apiRequest, buildNativeHeartbeatRequest, canStartHookDelivery, connection, dirtyFiles, gitContext, gitPosition } from '../../cli/src/index';
 import { scanEcosystems } from '../../cli/src/collect';
 
 const config = { server: 'https://stma.example', connection: { client: 'oauth-local', alias: 'profile-one' } };
@@ -166,6 +166,25 @@ it('bounds ecosystem subprocesses by the hook budget and propagates expiry inste
   });
   await expect(withHookRuntime('start', async () => scanEcosystems(root), { budgetMs: 80, now: () => now })).rejects.toBeInstanceOf(HookDeadlineExceeded);
   expect(mock.spawn).toHaveBeenCalledTimes(1);
+});
+
+it('uses a short remaining window for the queued finish without extending its deadline', async () => {
+  let now = 0;
+  await withHookRuntime('finish', async () => {
+    now += 1_120; // Persisting the outbox used more than one second.
+    expect(remainingHookMs()).toBe(1_080);
+    expect(canStartHookDelivery('start')).toBe(false);
+    expect(canStartHookDelivery('heartbeat')).toBe(false);
+    expect(canStartHookDelivery('finish')).toBe(true);
+    await expect(withHookTimeReserve(1_400, async () => {})).rejects.toBeInstanceOf(HookDeadlineExceeded);
+    await withRequestBudget(1_200, undefined, async () => {
+      expect(remainingHookMs()).toBe(1_080);
+      now += 1_079;
+    });
+    expect(canStartHookDelivery('finish')).toBe(true);
+    now++;
+    expect(canStartHookDelivery('finish')).toBe(false);
+  }, { now: () => now });
 });
 
 it('reserves finish time after credential opening even when optional evidence consumes its whole allowance', async () => {

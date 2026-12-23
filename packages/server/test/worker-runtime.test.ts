@@ -146,6 +146,9 @@ describe('managed worker launch boundary', () => {
     git('init', '-b', 'main'); git('-c', 'user.name=Worker Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '--allow-empty', '-m', 'fixture');
     git('remote', 'add', 'origin', 'https://github.com/acme/api.git');
     const context = { schema: 1 as const, checkout: root, server: 'https://example.invalid', token: 'synthetic-attempt', sessionId: randomUUID(), installationId: randomUUID(), attemptId: randomUUID(), startCall: { team: 'team', project: 'api', work_id: randomUUID(), expected_spec_revision: 2 }, repositoryIdentity: 'github.com/acme/api', branch: 'main' };
+    const expectedHead = git('rev-parse', 'HEAD');
+    expect(workerStartRequest({ ...context, expectedHead })).toMatchObject({ headSha: expectedHead });
+    expect(() => workerStartRequest({ ...context, expectedHead: 'a'.repeat(40) })).toThrow(/delivery commit/);
     expect(() => workerStartRequest({ ...context, installationId: '' })).toThrow(/installation identity/);
     expect(() => workerStartRequest({ ...context, repositoryIdentity: null })).toThrow(/pinned repository identity/);
     for (const remote of ['https://github.com/acme/api.git', 'git@github.com:acme/api.git', 'ssh://git@github.com:22/acme/api.git']) {

@@ -876,7 +876,11 @@ Native lifecycle hooks mirror that boundary locally: each connection owns a prof
 Installing, repairing or disconnecting one profile must preserve unrelated client hooks and other
 profiles. Events are durably enqueued before delivery and replay with stable IDs; a full or corrupt
 outbox is visible rather than silently discarded. Legacy checkout-wide files are copied into the
-matching profile without deleting the source.
+matching profile without deleting the source. A finish reserves time for the request and
+local receipt. When writing the queue is slow, the finish at its head can
+still use the remaining hook time, even below one request's timeout.
+If the receipt lock is busy or its deadline passes, the pending file stays
+in place and the next hook resumes in order with the original IDs.
 Replay preserves each event's originating session: backend synchronization may replay another
 session's event, but its run-ownership text is not emitted into the current session. Pending
 notices are retained until that session writes model-context output. A Claude `Stop` warning
@@ -1626,21 +1630,135 @@ checkpoint against the commit or its first parent. Missing or trimmed results ca
 
 ### Receiving updates and making decisions
 
+#### Addressed questions
+
+1. To start a shared conversation, call `open_session` with a title, project
+   (`repo`), body, `to_agent` and a new UUID `request_id`. To continue it use
+   `post_message` with `session_id`, body, target and a different request ID.
+   Add `to` (owner username) and `device` to disambiguate. Addressing directs the
+   alert, while thread access remains shared. The sender comes from the connection.
+   Reuse a request ID only for an identical retry. Up to 4,000 characters, no attachments.
+   For ordinary assignment findings, `post_message` takes `session_id`, `kind: note`
+   and `body`. An explicit `expects_reply: false` alone also leaves it a shared note.
+   A targeted note adds `to_agent`, `request_id` and `expects_reply: false`. An
+   incomplete address is refused. An assignment brief is not a question.
+2. For a status question, `check_first` can request `kind: environment` for
+   the target's latest snapshot, or `kind: ci` with `provider`, `repository_identity`,
+   full `commit_sha` and `check`. A recent matching report or observed workflow can
+   answer directly. Inspect the source, time and `routed` flag. The default maximum
+   age is 60 minutes. Override with `max_age_minutes` from 1 to 1,440.
+3. A saved request returns `delivery.question_id`. Call `inbox` with that ID to
+   check status, or add `question_action: receive` to acknowledge the incoming item.
+   Listing pending IDs and receiving alerts leave the unread thread cursor untouched.
+   The target can use `post_message` with the same session, `answer_to` set to
+   that question ID and an answer body. Native Work keeps `reply_to_message_id`.
+   Several questions can be answered out of order. Each has one result.
+4. Recorded, received, responding and answered have separate meanings. Silence
+   gives no proof about device power or connectivity. Use `expires_in_minutes` to
+   bound a request. With `update_question`, cancel a sent question, escalate for
+   human help, or record an answered decision in Work with `action: record` and an
+   explicit `outcome` in the project work log format. A report requires its own
+   permission. It does not accept a delivery. The inbox surfaces unanswered
+   questions to their recipient. After 15 minutes or a lost attempt the cleanup
+   pass flags human help once.
+
+#### Delivery and recovery
+
 An eligible agent installation may discover the `io.modelcontextprotocol/events` beta on
 `/mcp` with `server/discover` and `events/list`. Send `MCP-Protocol-Version: 2026-07-28`
 with matching request `_meta`, client info and capabilities. Discovery advertises the scoped
 tool catalog too. `tools/list` and `tools/call` share the legacy handlers and authorization.
-For `tools/call`, `Mcp-Name` must equal the requested tool. Poll delivery only. Set `Mcp-Method` to
-the method and add `Mcp-Name` for `events/poll`. Send `name`, `arguments` containing team
-and project, and `cursor: null` on the first call for each subscription. This starts at the
-current head. Keep the new cursor per credential, project and event. Drain `hasMore` and
-respect `nextPollMs`. Requery current state after `truncated` or a reconnect beyond seven
-days. `work.assigned` and `handoff.created` identify sessions. `review.requested` identifies
-work. `claim.released` prompts a waiting run to recheck with `update_run`. Another writer
-may have arrived. The event itself authorizes no write. Worker and analyst credentials have
-no polling surface.
+Set `Mcp-Method` to the requested method. Set `Mcp-Name` to the requested tool
+for `tools/call`, or the event name for poll, stream, subscribe and unsubscribe.
+Send `name`, `arguments` containing team and project, and `cursor: null` on first
+poll or stream to take the head. Then list pending items. Deduplicate by ID, keep
+the cursor per credential, project and event, and resume from the last processed
+position. After truncation, credential rotation or a gap beyond seven days,
+take a fresh head and read current state again. Worker and analyst credentials
+cannot subscribe.
 
-`/app/inbox` lists pending actions under the current user's access. Review the exact
+- Poll with `events/poll`, drain `hasMore` and respect `nextPollMs`. For push use
+  POST `/mcp` with `events/stream` and `Accept: text/event-stream`. Process the
+  active frame, events, heartbeat and termination. One `project.activity`
+  stream carries event names and subject IDs. A paired adapter gets selected
+  references only. The original connection retains answer authority.
+  Stopping the local listener closes a pending read immediately and drops
+  buffered frames. Reconnect to recover open questions. A provider request
+  already sent may still incur charges.
+- A verified operator can allow specific public HTTPS destinations in
+  `STMA_EVENT_WEBHOOKS` with integration encryption keys configured. A project
+  credential can then request `events/subscribe` with the same arguments and
+  `delivery` containing the exact `url` and a `whsec_` secret (24 to 64 random
+  bytes encoded in base64). Renew within the returned TTL, at most five minutes.
+  Verify the Standard Webhooks signature on the raw bytes, check timestamp
+  freshness and deduplicate by webhook ID. Keep the old key during rotation
+  for 30 seconds. Four failed attempts pause delivery. HTTP 410 or 413 drops
+  only that event. Use `events/unsubscribe` with the same name, arguments and
+  `delivery.url` to remove it.
+- `work.assigned` and `handoff.created` identify sessions. `review.requested`
+  identifies work. Refresh contract, Policy and Knowledge after changes. After a
+  conflict or `claim.released`, confirm all current claims with `update_run`
+  before editing. Another writer may have arrived. Blocked paths are separate
+  from acquired claims. A notification grants no authority.
+
+#### Acting on a reference
+
+A workspace owner and the agent's owner must both opt in through project Policy.
+The local bridge chooses specific actions again. Runtime reports use fixed local
+fields. A managed model attempt needs a current, exclusive reservation and
+matching budget, subject, revision and connection. Expired, cancelled or superseded
+answers are refused. A lost finish response can retry that exact result. Uncertain
+model calls are never restarted automatically. A new review requires independent
+eligibility and the exact committed patch. A human still decides acceptance.
+
+By default the question responder sees just the addressed message and must
+quote supporting facts from it. Exact safe integers become text.
+
+For a question about project history, both owners can enable **Use Work for
+answers** or **Use Knowledge for answers** independently with **Answer
+questions**. The recipient also adds `--question-context` to `--questions`.
+For each shared permission STMA searches the same project by terms in the
+question. It considers up to twelve recent matches per collection. Work uses
+the latest revision of each report, including decisions and outputs, and
+non-draft, unarchived card titles and states. A report remains an agent claim.
+Knowledge uses the current publication for this project. Workspace-only,
+restricted, expired and review-due records stay out, even for a recipient with
+personal read access. A question about a specific Work key uses the exact key.
+
+A block of facts after a question mark on a new line keeps the message-only
+path. Different numbers in identically worded statements across Work reports
+and Knowledge trigger human review before a model reservation. Other forms
+of disagreement can still require human judgment.
+
+Up to three matching excerpts of at most 480 characters each can go to the
+provider with the question. The shared reply names the source. The isolated
+model has no tools and must return one complete supporting excerpt with its
+answer. The bridge checks the quote locally, checks numbers and codes against
+that excerpt, and sends the answer and reference position. Card excerpts
+keep the title intact and group the key and state at the end. For a
+reference or code question in English or Turkish, both sides also check
+for a missing value when the excerpt labels a single numeric identifier
+that the question does not already supply. This narrow check cannot
+verify the reasoning or detect every incomplete answer. The server rechecks access and the selected revisions
+before recording the answer. A changed source, missing or unmatched quote or
+placeholder results in `needs_human`, with no model retry. Without matches
+the ordinary question-only rules apply.
+After `question.answered`, the sender can read the answer via `inbox` with
+`question_id` and `question_action: receive`. An alert alone leaves it unacknowledged.
+
+Editing has a separate permission. For an enabled, metered Claude worker, the
+owner can approve a time-limited condition on the dispatch page for the pinned
+assignment. A current failed workflow on the delivered commit, requested changes,
+the last dependency clearing or a human reply to that job can start a **new**
+restricted job only if the foreground worker accepts follow-ups. Limits and live
+assignment checks still apply. A project requiring individual dispatch approval
+keeps that requirement. A reply alone cannot resume a worker. See the
+[CLI instructions](packages/cli/README.md#conditional-worker-starts).
+
+#### Human decisions
+
+`/app/inbox` lists pending actions under the current user's access. Opening the inbox
+from a live view cancels that view's pending refresh and polling timer. Review the exact
 evidence before accepting a ready delivery, approving a dispatch or answering an agent.
 For Slack or Teams, start the inbox command in private chat, pair its one-time code in
 the signed-in browser and stage a specific action there. Reopen the chat command, match
@@ -2238,7 +2356,7 @@ compatibility run completed. The fixed local runtime's API-key execution path pa
 runs on Windows and macOS. This does not verify `stma worker` CLI configuration/start or
 interactive enrollment, Native Work delivery, or active-process cancellation. Ordinary-agent T2
 and the two-device T3 lab are separate flows and do not broaden managed-worker coverage. Ordinary
-MCP clients see 65 tools. Attempt-scoped worker credentials see only their
+MCP clients see 66 tools. Attempt-scoped worker credentials see only their
 18 shared allowed tools, omitting the other schemas from the worker's model context while keeping
 request authorization in force.
 

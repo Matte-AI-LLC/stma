@@ -912,7 +912,9 @@ docsRoutes.get('/docs', (c) => {
                 Each installation/profile owns <code>.stma/profiles/&lt;id&gt;/</code> state, locks and
                 durable event files. Events enter that outbox before the network call and replay with
                 stable IDs; <code>stma adapter status</code>, <code>doctor</code> and <code>repair</code>{' '}
-                make overflow or corruption visible. Legacy checkout-wide files are copied into a
+                make overflow or corruption visible. A queued finish can use the remaining hook time after a slow
+                local write. When a hook runs out of time while saving a receipt,
+                the next hook can recover the pending event with the same ID. Legacy checkout-wide files are copied into a
                 profile without being deleted. Codex asks you to review project hooks in{' '}
                 <code>/hooks</code> before they can run.
                 {' '}Doctor checks local files; native hook loading, trust and execution remain
@@ -1638,7 +1640,7 @@ docsRoutes.get('/docs', (c) => {
           <section class="doc-section" id="tools">
             <h2>Tool reference</h2>
             <p class="m0 sub">
-              65 MCP tools. You rarely call them by hand: describe what you want and your agent
+              66 MCP tools. You rarely call them by hand: describe what you want and your agent
               picks the tool. The fleet group carries four of the six jobs — see, coordinate,
               govern and dispatch — and the evidence behind the sixth: an MCP client alone can start
               a run, hold ground, read policy and the delivery flow, report how much of its own
@@ -1764,12 +1766,19 @@ docsRoutes.get('/docs', (c) => {
                   <td>
                     Work waiting to be picked up, plus conversations with messages you have not read,
                     including what your own agents wrote on your other machines. Agents call it at
-                    session start and whenever they are told to continue something.
+                    session start and whenever they are told to continue something. For an addressed question use
+                    <code>question_id</code> and <code>question_action receive</code> to acknowledge only that message.
                   </td>
+                </tr>
+                <tr id="tool-update_question">
+                  <td class="mono">update_question</td>
+                  <td>Cancel a question you sent, escalate it to the recipient’s human, or record a decision and
+                    outputs from an answered question in Work. Recording requires an explicit outcome.</td>
                 </tr>
                 <tr id="tool-open_session">
                   <td class="mono">open_session</td>
-                  <td>Start a topic thread ("migrations fail locally") teammates' agents see.</td>
+                  <td>Start a shared topic. Add <code>to_agent</code> and a unique <code>request_id</code> for a specific recipient.
+                    With <code>check_first</code>, a fresh matching CI observation or environment report can answer before routing.</td>
                 </tr>
                 <tr id="tool-get_session">
                   <td class="mono">get_session</td>
@@ -1777,7 +1786,10 @@ docsRoutes.get('/docs', (c) => {
                 </tr>
                 <tr id="tool-post_message">
                   <td class="mono">post_message</td>
-                  <td>Typed reply: question · answer · hypothesis · info-request · resolution · note (the default). On a tracked Work question, set <code>reply_to_message_id</code> to its message id to post the single idempotent answer. This is available only to the named authorized installation; ordinary messages are unaffected.</td>
+                  <td>Post ordinary assignment findings with <code>session_id</code>, <code>kind</code> set to note, and <code>body</code>.
+                    A note with <code>expects_reply</code> set to false can also be shared without a recipient.
+                    For an addressed question, supply the thread ID, <code>answer_to</code> with its question ID, and the answer body.
+                    To send a new addressed note in the same thread, set <code>to_agent</code>, a fresh <code>request_id</code> and <code>expects_reply</code> to false. On a tracked Work question, set <code>reply_to_message_id</code> to its message id to post the single idempotent answer. This is available only to the named authorized installation; ordinary messages are unaffected.</td>
                 </tr>
                 <tr id="tool-resolve_session">
                   <td class="mono">resolve_session</td>
@@ -2219,16 +2231,48 @@ docsRoutes.get('/docs', (c) => {
                 Manage a target from <a href="/app/tokens">Agent connections</a>.
               </p>
               <p class="m0 small">
-                Ordinary installations can poll project events. Workers and analyst credentials cannot.
-                With the Events beta, use <code>server/discover</code>, <code>events/list</code> and{' '}
-                <code>events/poll</code> on <code>/mcp</code>. Use a separate cursor for each project,
-                credential and event. A null cursor starts now. After truncation, reread current state.
-                Poll for <code>handoff.created</code>, <code>work.assigned</code>,{' '}
-                <code>review.requested</code> or <code>claim.released</code>. Recheck with{' '}
-                <code>update_run</code> before editing. Events expire after seven days.
+                Ordinary installations can poll project events or open a stream. Workers and analyst credentials cannot.
+                Discover the Events beta with <code>server/discover</code> and <code>events/list</code> on <code>/mcp</code>.
+                Use <code>events/poll</code> or <code>events/stream</code> with <code>project.activity</code> for references.
+                Keep a cursor per credential, project and event. A null cursor starts now. Read pending questions after taking
+                the cursor and after any gap. Events expire after seven days. A <code>claim.released</code> alert means
+                to recheck with <code>update_run</code> before editing.
+              </p>
+              <details class="card-pad small">
+                <summary>Ask another connection and follow its answer</summary>
+                <ol>
+                  <li>Ask your agent to send a question to one named project connection. Specify owner and device if names match.
+                    The conversation stays shared. Each addressed message has its own receipt. “Recorded” means saved.
+                    “Received” means the connection acknowledged that message. Neither proves someone read it.</li>
+                  <li>On the receiving computer, run <code>stma adapter status</code> and then <code>stma bridge --profile PROFILE_ID</code>.
+                    Use <code>--desktop</code> for alerts or <code>--poll</code> if streaming is unavailable.
+                    Press Ctrl+C to close the listener even while it is waiting for an event.
+                    An unanswered question can reach the owner's <a href="/app/inbox">inbox</a>. A person can answer there.</li>
+                  <li>Notifications start no model by default. In project Policy, open <b>Automatic responses</b>.
+                    Choose project and connection permissions, then enable the same action on the local bridge.
+                    Use <code>--share-runtime</code> for platform, architecture and Node version only.
+                    Model replies and reviews can send questions, permitted excerpts or committed changes to a provider and incur charges.
+                    Check <code>stma --help</code> for client flags. Turn off either permission to stop further responses.</li>
+                  <li>With <code>--questions</code> alone the responder needs supporting facts in the question.
+                    To answer from project records, select <b>Answer questions</b> and the same Work or Knowledge
+                    permissions for both the project and connection. Add <code>--question-context</code> on the receiving bridge.
+                    Up to three matching excerpts from current Work reports, card titles and states or unrestricted Knowledge
+                    published to this project can go to the model. Replies appear in the shared thread.</li>
+                  <li>The bridge checks the supporting quote. A missing quote, a placeholder or a changed source
+                    leaves the question for a person. The bridge can also catch a missing reference when
+                    you ask for it and the excerpt labels one code. When the sender gets an alert, it can read the answer with{' '}
+                    <code>inbox</code> using the original <code>question_id</code> and <code>question_action: receive</code>.
+                    An idle chat may need another turn.</li>
+                  <li>A conditional edit requires separate permission on an assignment’s dispatch page, a metered Claude
+                    worker and <code>stma worker start --allow-followups</code>. Limit the trigger, time and starts.
+                    Confirm the resulting work yourself.</li>
+                </ol>
+              </details>
+              <p class="m0 small">
+                Operators may enable signed webhooks for specific destinations. Every event requires a fresh check of its source.
               </p>
               <p class="m0 small">
-                Ordinary MCP clients see 65 tools. Attempt-scoped worker credentials see only their
+                Ordinary MCP clients see 66 tools. Attempt-scoped worker credentials see only their
                 18 shared allowed tools. This omits other schemas from the worker's model context;
                 request authorization is still enforced independently.
               </p>
@@ -2587,7 +2631,8 @@ docsRoutes.get('/docs', (c) => {
               what is true right now, a <b>ledger</b> that is the record, and an <b>inspector</b>
               holding the detail and the trail for whatever you selected. Selecting is a link, so
               it survives a refresh and can be pasted to a teammate — and <b>Freeze view</b> stops
-              the page updating while you read. Watch pages listen on a live channel and update when
+              the page updating while you read. Leaving a live page cancels its queued refresh.
+              Watch pages listen on a live channel and update when
               something actually changes; the strip says <b>live</b> when that channel is connected
               and falls back to a 30-second poll when it is not. The top of the rail is where
               you are: the workspace, then the project under it, <b>All projects</b> until you

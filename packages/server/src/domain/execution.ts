@@ -11,7 +11,7 @@ import { and, asc, desc, eq, gt, inArray, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db';
 import {
   agentInstallations, agentRuns, debugSessions, executionAttemptGrants, executionAttempts,
-  executionEvents, executionJobs, executionTargets, handoffs, memberships, messages,
+  executionEvents, executionJobs, executionQuestions, executionTargets, handoffs, memberships, messages,
   projects, teams, tokens, users, webSessions, workerInstances, workItems, workLinks, workProjectCounters,
 } from '../db/schema';
 import { fingerprintJson } from '../lib/canonical';
@@ -25,6 +25,7 @@ import {
   authorizeSecurity, criticalAudit, currentSecurityPrincipal, membershipUser,
   withSecurityPrincipal,
 } from '../lib/securityHooks';
+import { claimFollowup, verifyFollowup } from './followups';
 import { collaborationAccess } from './collaboration';
 import { projectBudget, describeThresholds } from './budgets';
 import { OPEN_HANDOFF_STATES, workAccess } from './workAccess';
@@ -126,6 +127,17 @@ async function liveTargetCredential(db: Db, target: ExecutionTargetRow) {
   if (denied) executionRefuse('NEEDS_AUTH', denied);
   return row;
 }
+export { access as executionAccess };
+
+export async function resolveBrowserProof(db: Db, actorId: string, proof: string) {
+  const [session] = await db.select({ id: webSessions.id }).from(webSessions).where(and(
+    eq(webSessions.userId, actorId), gt(webSessions.expiresAt, new Date()),
+    sql`encode(sha256(convert_to(${webSessions.id}, 'UTF8')), 'hex') = ${proof}`,
+  )).limit(1);
+  if (!session) return executionRefuse('REVOKED', 'The browser session that dispatched this job has expired or been revoked.');
+  return session.id;
+}
+
 /** Original dispatch authority is checked again at claim and every child mutation. */
 export async function executionAuthority(db: Db, target: ExecutionTargetRow, job: ExecutionJobRow) {
   if (!target.enabled || target.quarantined || target.grantVersion !== job.grantVersion) executionRefuse('REVOKED', 'Execution permission is disabled, changed or quarantined.');
@@ -146,12 +158,7 @@ export async function executionAuthority(db: Db, target: ExecutionTargetRow, job
   if (job.actorSessionProof) {
     // Browser session ids are bearer credentials. Persist only the hash, then
     // resolve the original proof for current session/organization checks.
-    const [session] = await db.select({ id: webSessions.id }).from(webSessions).where(and(
-      eq(webSessions.userId, job.actorUserId), gt(webSessions.expiresAt, new Date()),
-      sql`encode(sha256(convert_to(${webSessions.id}, 'UTF8')), 'hex') = ${job.actorSessionProof}`,
-    )).limit(1);
-    if (!session) executionRefuse('REVOKED', 'The browser session that dispatched this job has expired or been revoked.');
-    security.sessionId = session!.id;
+    security.sessionId = await resolveBrowserProof(db, job.actorUserId, job.actorSessionProof);
   }
   const scope = { target_id: target.id, project_id: target.projectId, team_id: target.teamId };
   const denied = await withSecurityPrincipal(security, async () =>
@@ -160,6 +167,10 @@ export async function executionAuthority(db: Db, target: ExecutionTargetRow, job
   if (denied) executionRefuse('REVOKED', denied);
   const [offer] = await db.select().from(handoffs).where(eq(handoffs.id, job.handoffId));
   if (!offer || offer.targetInstallationId !== target.installationId || ['cancelled', 'declined'].includes(offer.state)) executionRefuse('REVOKED', 'The assignment was cancelled or is no longer addressed to this installation.');
+  if (job.assignment.followup) {
+    await withSecurityPrincipal(security, () => verifyFollowup(db, target, job));
+    return;
+  }
   const startCall = job.assignment.start_call;
   if (job.workId || hasWorkPin(startCall)) {
     const pin = await currentAssignmentWork(db, target, job.handoffId, startCall);
@@ -404,7 +415,7 @@ export async function reconcileExecutionCapacity(db: Db, principal: WorkPrincipa
   }));
 }
 
-async function requireDispatchTarget(db: Db, principal: WorkPrincipal, target: ExecutionTargetRow) {
+export async function requireDispatchTarget(db: Db, principal: WorkPrincipal, target: ExecutionTargetRow) {
   if (!target.enabled || target.quarantined) executionRefuse('NOT_ENABLED', 'This target is disabled or quarantined. Its owner must explicitly permit execution.');
   if (!dispatcherAllowed(target, principal.userId)) executionRefuse('FORBIDDEN', 'This workspace has restricted who can dispatch to this target.');
   await liveTargetCredential(db, target);
@@ -432,7 +443,7 @@ const hasWorkPin = (startCall: Record<string, unknown>) =>
 const assignmentContractChanged = () => executionRefuse('CONTRACT_CHANGED',
   'The pinned work contract changed or the assignment link was corrected. Create a new assignment for the current contract.');
 
-async function currentAssignmentWork(db: Db, target: ExecutionTargetRow, handoffId: string, startCall: Record<string, unknown>) {
+export async function currentAssignmentWork(db: Db, target: ExecutionTargetRow, handoffId: string, startCall: Record<string, unknown>) {
   // An after-the-fact link has no revision. A corrected Native Work assignment
   // also cannot become standalone, because its immutable brief still pins Work.
   const [link] = await db.select({ work: workItems, specRevision: workLinks.specRevision }).from(workLinks)
@@ -450,7 +461,7 @@ async function currentAssignmentWork(db: Db, target: ExecutionTargetRow, handoff
   return { workId: link.work.id, specRevision: link.specRevision };
 }
 
-async function lockAssignmentWorkProject(db: Db, projectId: string) {
+export async function lockAssignmentWorkProject(db: Db, projectId: string) {
   // All Work writers lock the counter first. Take this after execution locks
   // and before reading the assignment link so a correction cannot cross admission.
   await db.select({ projectId: workProjectCounters.projectId }).from(workProjectCounters)
@@ -582,7 +593,7 @@ async function workerTarget(tx: Db, userId: string, grant: AgentGrant, targetId:
   if (grant.execution || grant.installationId !== target.installationId || userId !== target.ownerId || !(await collaborationAccess(tx, userId, target.teamId, target.projectId, grant))) executionRefuse('FORBIDDEN', 'Only this dedicated installation may operate its worker.');
   return target;
 }
-export async function claimExecution(db: Db, userId: string, grant: AgentGrant, input: { target_id: string; worker_id: string; supports_usd_limit?: true }): Promise<ExecutionResult<ExecutionClaimDto | { job: null }>> {
+export async function claimExecution(db: Db, userId: string, grant: AgentGrant, input: { target_id: string; worker_id: string; supports_usd_limit?: true; supports_followups?: true }): Promise<ExecutionResult<ExecutionClaimDto | { job: null }>> {
   return result(() => db.transaction(async transaction => {
     const tx = transaction as unknown as Db;
     const target = await workerTarget(tx, userId, grant, input.target_id);
@@ -603,9 +614,12 @@ export async function claimExecution(db: Db, userId: string, grant: AgentGrant, 
       return { job: null };
     }
     if (!target.enabled || target.quarantined) return { job: null };
-    const [job] = await tx.select().from(executionJobs).where(and(eq(executionJobs.targetId, target.id), eq(executionJobs.state, 'queued'))).orderBy(asc(executionJobs.createdAt)).limit(1).for('no key update');
+    const [explicit] = await tx.select().from(executionJobs).where(and(eq(executionJobs.targetId, target.id), eq(executionJobs.state, 'queued'))).orderBy(asc(executionJobs.createdAt)).limit(1).for('no key update');
+    const conditional = input.supports_followups && input.supports_usd_limit && target.maxCostCents != null;
+    if (explicit?.assignment.followup && !conditional) return { job: null };
+    const job = explicit ?? (conditional ? await claimFollowup(tx, target, grant.tokenId) : undefined);
     if (!job) return { job: null };
-    if (job.workId || hasWorkPin(job.assignment.start_call)) {
+    if (explicit && (job.workId || hasWorkPin(job.assignment.start_call))) {
       // The child grant references the worker credential. Establish that FK lock
       // before the Work counter, as Work locks come last.
       await tx.select({ id: tokens.id }).from(tokens).where(eq(tokens.id, grant.tokenId)).for('key share');
@@ -684,12 +698,15 @@ export async function reportExecutionEvent(db: Db, userId: string, grant: AgentG
     if (state === 'starting' && job.state !== 'leased') executionRefuse('INVALID_TRANSITION', 'Only a leased attempt may record spawn intent.');
     if (state === 'running' && job.state !== 'starting') executionRefuse('INVALID_TRANSITION', 'A running observation must follow persisted spawn intent.');
     if (state === 'succeeded' && job.state !== 'running') executionRefuse('INVALID_TRANSITION', 'Completion must follow an observed runtime session.');
+    const waiting = state === 'succeeded' && (await tx.select({ id: executionQuestions.questionId }).from(executionQuestions)
+      .where(and(eq(executionQuestions.jobId, job.id), eq(executionQuestions.attemptId, attempt.id))).limit(1)).length > 0;
+    if (waiting) state = 'needs_input';
     if (state === 'needs_input' && !['leased','starting','running'].includes(job.state)) executionRefuse('INVALID_TRANSITION', 'Input can be needed only by the current attempt.');
     if (state === 'dispatch_unknown') await tx.update(executionTargets).set({ quarantined: true }).where(eq(executionTargets.id, target.id));
     if (END.includes(state) || state === 'dispatch_unknown') await revokeAttempt(tx, job.id);
     await tx.update(executionAttempts).set({ state, processStopped: input.process_stopped }).where(eq(executionAttempts.id, attempt.id));
     await tx.update(executionJobs).set({ state, updatedAt: new Date() }).where(eq(executionJobs.id, job.id));
-    await tx.insert(executionEvents).values({ id: input.event_id, jobId: job.id, attemptId: attempt.id, requestHash: hash, state, reason: input.reason, detail: input.detail ? redactSecrets(input.detail) : null });
+    await tx.insert(executionEvents).values({ id: input.event_id, jobId: job.id, attemptId: attempt.id, requestHash: hash, state, reason: waiting ? 'question_pending' : input.reason, detail: input.detail ? redactSecrets(input.detail) : null });
     return { ok: true, state };
   }));
 }

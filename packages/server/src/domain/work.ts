@@ -46,6 +46,7 @@ import {
   reconcileExternal,
 } from './workExternal';
 import { addDependency, removeDependency, resolveBlocker, setBlocker } from './workGraph';
+import { signalWork } from './workSignals';
 import { assignWork, linkTarget } from './workLinks';
 import {
   activeExecution,
@@ -262,6 +263,7 @@ async function finishScope(scope: LockedScope, result: WorkOpResult, primaryId: 
     .update(workProjectCounters)
     .set({ nextWorkNumber: scope.nextWorkNumber, nextEventSeq: scope.nextEventSeq })
     .where(eq(workProjectCounters.projectId, scope.projectId));
+  await signalWork(scope.tx, scope.projectId, result, rows, scope.works, scope.before, after);
   return { rows, lastSeq, tracked };
 }
 

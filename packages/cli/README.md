@@ -55,6 +55,114 @@ chat or shell history. Use private environment injection. The legacy setup promp
 scoped token privately during redemption; the CLI redeems a code only in `stma connect`, which a
 person runs in a terminal.
 
+## Listening for project events
+
+From an enrolled checkout, use `stma adapter status` to find the profile. Start with
+`stma bridge --profile PROFILE_ID`. Leave it in the foreground. Ctrl+C closes the active stream and discards buffered notifications.
+It cannot undo a request that has already reached a provider.
+It opens one project stream, falls back to polling, and looks for outstanding questions
+when it reconnects. Alerts leave the question unacknowledged until the agent explicitly receives it
+or starts an authorized response. The ordinary thread read cursor stays put. Use `--poll` through a proxy that buffers streams, `--once` for a
+single catch-up or `--desktop` for desktop alerts. `stma watch --live` also enables desktop
+alerts. The ordinary interval-based watch still works without `--live`.
+
+A profile with an installation ID can leave bounded, local references for the next
+native hook. A paired adapter receives selected hints only. Open the linked record
+through the authorized connection. Text from teammates is untrusted. A release alert
+means to check claims again. A policy update refreshes the local command rules on a
+profile bridge. An already running third-party client may see an update only on its
+next tool call.
+
+- `stma bridge --profile PROFILE_ID --preflight --fixture tests/users.json` compares
+  a handoff locally. Repeat the same manifest flags used by the sender. It performs
+  no fetch and grants no write access. Start in the checkout's full, physical
+  path. A symlink, a junction or a Windows short path can block the file check.
+  Resume still checks the actual checkpoint.
+- `stma bridge --profile PROFILE_ID --share-runtime` can answer a new environment
+  request with platform, architecture and Node version. It requires the permissions
+  below. It does not invoke a model.
+- `stma mcp-channel --enable --profile PROFILE_ID --max-per-hour 6` is a separate
+  stdio server for a host supporting Claude channels. Configure it as a local stdio
+  command and explicitly approve it in the host. It exposes no tools. References
+  can cause paid turns under the host's own permissions. The limit applies to
+  notices in this process. It cannot limit host spending or wake a closed client.
+
+### Optional replies and independent reviews
+
+1. In the project's Policy view, expand **Automatic responses**. The workspace
+   owner selects project actions and the connection owner selects actions on their
+   own enrolled device. Both start off. Only new matching requests qualify. Turning
+   either off invalidates a pending attempt. Use a trusted checkout with local
+   connection settings and the matching native client.
+2. Choose hourly and rolling 24-hour quotas. In cost mode STMA reserves before
+   starting and passes a per-call estimate to Claude Code. The provider determines
+   the bill. Codex requires **Limit call count only** on both permissions. Use
+   that setting only if you accept charges without a dollar cap.
+3. For a model action, set a dedicated `STMA_RESPONDER_CODEX_API_KEY` or
+   `STMA_RESPONDER_CLAUDE_API_KEY` in the process environment. Keep it out of the
+   checkout and prompts. Substitute the absolute path of your trusted native
+   executable and an allowed model ID. Pick the actions you intend to enable.
+
+```sh
+stma bridge --profile PROFILE_ID --respond claude-code --runtime-executable /absolute/path/to/claude --model MODEL_ID --questions
+stma bridge --profile PROFILE_ID --respond codex --runtime-executable /absolute/path/to/codex --model MODEL_ID --review-path src/parser.ts
+```
+
+Sending a question with `open_session` is a write. Your client may ask for
+confirmation before sending it, even when the recipient allows automatic replies.
+With `--questions` alone the responder must quote supporting facts from that
+message. Exact safe integers can be sent as text.
+
+To answer from project records, select **Answer questions** and **Use Work for
+answers**, **Use Knowledge for answers**, or both under the project and the
+recipient connection. Both owners must allow each source. Start a recent
+recipient bridge with the extra flag, for example
+
+```sh
+stma bridge --profile PROFILE_ID --respond codex --runtime-executable /absolute/path/to/codex --model MODEL_ID --questions --question-context
+```
+
+The model provider can receive up to three matching excerpts of 480 characters
+each. Work includes current reports, decisions, outputs and non-draft card titles
+and states. Knowledge includes current unrestricted publications shared with
+this project. Restricted records stay private even if the recipient can open
+them. The agent has no general search tools. A question with no match follows
+the usual message-only path. A question with facts on the following line
+also stays message-only. If Work and Knowledge give different numbers in
+the same wording, STMA escalates before launching the model. Other conflicts
+can be missed. When excerpts are supplied, the model must quote
+one of them exactly. The bridge checks the quote and drops it before posting.
+For example, if the question asks for the app and reference code, the excerpt
+says "Reference UI-123", and the answer only names the app, the bridge asks
+a person. This check covers a single labelled code containing digits and
+common English or Turkish labels.
+The shared answer names its source. A changed source, missing quote or placeholder
+leaves the question for a person. A quote match cannot prove the model's
+conclusion. Check the answer before relying on it.
+
+On the sender, handle `question.answered` by calling `inbox` with the original
+`question_id` and `question_action: receive`. A notification alone leaves the
+answer unread. An idle editor may need another turn to fetch it.
+
+A review sends the contract context and the committed
+patch for the authorized files. Repeat `--review-path` for each changed file. Review
+the files for sensitive material before opting in. The repository, clean checkout,
+base and head must match. The local bridge runs a separate one-turn client with a
+temporary home, no tools and a single-request local provider gateway. It uses the
+same OS account. Only a valid structured response can be submitted. No model retry
+on an unknown result. An operator can answer an outstanding question in the inbox.
+
+### Conditional worker starts
+
+To permit edits, use a separate dedicated Claude worker configured with
+`--max-usd`, a pinned Native Work assignment and a current contract. Enable the
+worker, review its dispatch page, choose one trigger, one to three starts and a
+15, 60 or 240 minute window, then run `stma worker start --allow-followups`.
+The ordinary worker does not opt in. A project requiring approval of every
+dispatch cannot enable this option. Each eligible event can start a new limited
+job. Verify and submit results separately. The restricted worker has no shell,
+test runner, Git write, provider publishing or acceptance capability.
+
 ## Common commands
 
 ```bash
@@ -234,7 +342,10 @@ stma adapter install --target claude-code --team acme --project payments --name 
 
 Targets: `claude-code`, `codex`, `cursor`. Existing hooks in your client config are
 preserved; only STMA's own entries are replaced. Lifecycle events are queued in a bounded
-local outbox when the server is unreachable.
+local outbox when the server is unreachable. A finish at the front of the queue
+can use the time left after a slow local write. A pending event can also mean that STMA
+received it but the hook ran out of time to save its local receipt. The next hook
+reuses the event ID. Inspect pending counts with `stma adapter status`.
 
 ## Persistent local worker
 

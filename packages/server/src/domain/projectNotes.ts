@@ -1,5 +1,6 @@
 import { and, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { Db } from '../db';
+import { publishProjectEvent } from './projectEvents';
 import { projectNoteReads, projectNotes, projects, teams, users } from '../db/schema';
 import { redactSecrets } from '../lib/redact';
 
@@ -182,8 +183,8 @@ export async function writeProjectNote(
   if (before) return replay(before);
   let row: NoteRow | undefined;
   try {
-    [row] = await db
-      .insert(projectNotes)
+    row = await db.transaction(async tx => {
+      const [saved] = await tx.insert(projectNotes)
       .values({
         teamId: project.teamId,
         projectId: project.id,
@@ -201,6 +202,9 @@ export async function writeProjectNote(
         requestId,
       })
       .returning();
+      await publishProjectEvent(tx as unknown as Db, project.id, 'note.shared', saved!.id);
+      return saved!;
+    });
   } catch (error) {
     // Two retries of one request racing: the loser reads the winner's note.
     const raced = await existing();

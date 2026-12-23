@@ -64,6 +64,7 @@ export const TOOL_ANNOTATIONS: Readonly<Record<string, ToolHints>> = {
   list_sessions: read(),
   get_session: read(),
   inbox: read(),
+  update_question: write(),
   search_past_issues: read(),
   open_session: write(true),
   post_message: write(true),

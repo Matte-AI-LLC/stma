@@ -217,7 +217,7 @@ then prefix worker commands with `node "PATH_TO_STMA_REPO/packages/cli/dist/inde
 the `npm run cli` TypeScript development shortcut; worker configuration requires the built CLI.
 
 Empty queue polls
-back off from 5 seconds to 30 seconds with bounded jitter. Ordinary MCP clients see the 65-tool catalog.
+back off from 5 seconds to 30 seconds with bounded jitter. Ordinary MCP clients see the 66-tool catalog.
 Clients using the 2026-07-28 protocol can go from `server/discover` directly to `tools/list`.
 A successful authenticated listing confirms native OAuth or terminal setup for those clients.
 Older clients keep their `initialize` handshake. Copied setup tokens still require `whoami`.
@@ -368,16 +368,48 @@ For the local checks, optional hook settings and their data boundaries, see the
 [CLI guide](packages/cli/README.md#local-checks-and-handoffs). For clients that implement
 Agent Plugins hooks, see the [portable setup](plugins/stma/README.md#portable-hooks-in-a-local-client).
 
+## Ask another agent and see what happened
+
+Ask your agent to send a question to a named project connection, for example
+“Ask Mira’s laptop agent which schema revision we agreed on.” The thread stays shared.
+The recipient can acknowledge that one question and answer it later. A receipt shows
+delivery to a connection. A person can answer from `/app/inbox`. A decision or output
+can go into Work without opening a ticket. To report assignment findings in the
+existing thread, post a note with its `session_id` and `body`. No recipient is required.
+
+Run `stma bridge --profile PROFILE_ID` in the recipient checkout for foreground
+notifications, or `stma watch --live --profile PROFILE_ID` for desktop alerts.
+Press Ctrl+C to stop listening, including while the connection is idle.
+An offline connection can recover pending questions when it returns. Existing sessions
+and unaddressed messages keep working. Neither command starts a model by default.
+
+Project Policy → **Automatic responses** controls optional replies, narrow runtime
+reports and independent reviews. The workspace owner and connection owner each choose
+permissions and limits. The recipient must also enable the selected action locally.
+By default the answer must quote support from the question itself. For questions
+such as “Where did we move the design files?”, both owners can allow **Work**
+or **Knowledge** as sources. Add `--questions --question-context` to the model
+options on the receiving bridge. The provider can then receive
+up to three matching excerpts from that project. The bridge checks the quote
+and the answer names the source. If a requested reference is missing from
+the answer, the bridge can leave the question for a person.
+The sender can use `inbox` with the original
+`question_id` to read it. The thread remains shared.
+Sending questions, permitted excerpts or approved committed changes to a provider
+can incur charges. A file-editing follow-up needs separate, time-limited worker permission.
+See [setup and limits](packages/cli/README.md#listening-for-project-events) and
+[delivery and recovery](PRODUCT_FLOWS.md#receiving-updates-and-making-decisions).
+
 ## What's here today
 
 Public beta. This section documents the current source contract; a capability is not available on
 a deployment until that build is released and its environment-specific gates pass. Highlights:
 
-- **65 MCP tools** over a stateless Streamable HTTP endpoint: identity & onboarding (`whoami`,
+- **66 MCP tools** over a stateless Streamable HTTP endpoint: identity & onboarding (`whoami`,
   `verify_connection`, `list_teammates`, `create_invite`, `onboard_repo`, `list_projects`, `create_project`), snapshots & diff
   (`get_snapshot_checklist`, `push_snapshot`, `get_snapshot`, `compare_env`), conversations
   (`open_session`, `list_sessions`, `get_session`, `post_message`, `resolve_session`, `inbox`,
-  `search_past_issues`), team-wide `announce`, and the **fleet group** (`start_run`, `update_run`,
+  `update_question`, `search_past_issues`), team-wide `announce`, and the **fleet group** (`start_run`, `update_run`,
   `finish_run`, `list_active_agents`, `get_policy`, `publish_policy`, `get_workflow`, `publish_workflow`, `check_environment`,
   `handoff_work`, `assign_work`, `list_issues`, `list_clickup_tasks`, `get_evidence`,
   `launch_check`, `update_handoff`, `record_delivery_receipt`). The **Knowledge Hub group** is
@@ -994,7 +1026,8 @@ a deployment until that build is released and its environment-specific gates pas
   work shares 2.2 seconds, below the configured ten/three-second client limits. Credential access,
   subprocesses, HTTP responses and response bodies use the remaining time. Best-effort scans and
   checkpoints can be omitted when closing the run needs that time; an unavailable result remains
-  unobserved. Failed lifecycle events remain in the durable outbox. Claude tracks `PowerShell`
+  unobserved. A queued finish can use the remaining session-end time after a slow local write.
+  Failed lifecycle events remain in the durable outbox. Claude tracks `PowerShell`
   tool calls, closes child runs on `SubagentStop`, and keeps installation-wide task news with the
   parent session. `SessionStart` resets Claude's identity reminder after startup, resume or
   compaction; Codex and Cursor retain their existing reminder behavior.
@@ -1006,8 +1039,8 @@ a deployment until that build is released and its environment-specific gates pas
   strip that says what is true right now (runs, claims, criticals, drift,
   connection state), a ledger, and an inspector carrying the detail and the trail for whatever is
   selected. Selection is a query parameter, so it survives a refresh and can be linked to;
-  **Freeze view** stops the page updating, because a live page that reloads while you are reading
-  is hostile. Activity exports as CSV.
+  **Freeze view** pauses updates while you read. Leaving a live page cancels its queued refresh.
+  Activity exports as CSV.
 - **Actually live** (`/app/stream`): watch pages hold a server-sent-events connection and update
   when something changes instead of reloading every 30 seconds whether or not anything happened.
   The strip says `live` when the channel is connected; the poll stays as the fallback, so a
@@ -1566,7 +1599,9 @@ Targets are `claude-code`, `codex`, and `cursor`. The adapter preserves unrelate
 the effective policy in the client's native rules format, runs environment preflight, and queues
 events under `.stma/profiles/<id>/outbox/` before attempting delivery. Profile-local locks and
 stable event IDs make concurrent hooks and retries safe; `stma adapter status`, `doctor`, `repair`
-and `disconnect --profile ID` inspect or change only that profile. If `--profile` is omitted, STMA
+and `disconnect --profile ID` inspect or change only that profile. If a hook runs out of time
+before saving a local delivery receipt, the same event stays queued for the next hook.
+If `--profile` is omitted, STMA
 derives one from client, workspace/project, role and agent name. Legacy `.stma/adapter.json`,
 `local.json` and `outbox.json` are copied into the matching profile on migration and left in place.
 Codex requires the new project hooks to be reviewed in `/hooks` before first use.
@@ -1849,6 +1884,7 @@ Three things are worth knowing before you turn the number up.
 | `HOST` | no | Bind address (default `0.0.0.0` in production, `localhost` otherwise) |
 | `PGLITE_DIR` | no | Embedded database directory (default `.data/pglite`) |
 | `BASE_URL` | prod | Public origin, used for OAuth redirects, invite links and snippets |
+| `STMA_EVENT_WEBHOOKS` | off | Optional JSON map from project UUID to exact HTTPS callback URLs. Requires integration encryption keys. See [event delivery](PRODUCT_FLOWS.md#receiving-updates-and-making-decisions). |
 | `DATABASE_URL` | prod* | Postgres connection string. Unset → embedded PGlite (dev, or prod with `EMBEDDED_DB=1`) |
 | `DATABASE_POOL_MAX` | no | Connections this instance's pool may open (default `10`, clamped to 1–100). The live channel's listener and the boot-time migration lock are **extra**, one each. Lower it when you run several instances: the ceiling is `max_connections` on your server, and a rolling deploy can have the old and new sets open at once |
 | `EMBEDDED_DB` | no | `1` allows production on the embedded database — **one instance only**, persist `packages/server/.data`. On `DATABASE_URL` you may run several: rate limits, the loop guard and the live `/app/stream` channel are all shared through Postgres (the last over `LISTEN`/`NOTIFY`). See [Running more than one instance](#running-more-than-one-instance) |

@@ -27,6 +27,7 @@ import { pageWindow, slicePage } from '../lib/pagination';
 import { redactSecrets } from '../lib/redact';
 import { track } from '../lib/track';
 import { markRead, sessionForMember, sessionStats, type SessionResolution } from '../lib/sessions';
+import { conversationPost, threadReceipts } from '../domain/agentQuestions';
 import { postWorkQuestion, readWorkQuestionThread } from '../domain/workQuestions';
 import { AgentAssist } from '../ui/AgentAssist';
 import { threadMessageHref, threadMessageId, WorkQuestionMessage, WorkQuestionThread } from '../ui/WorkQuestionThread';
@@ -38,7 +39,8 @@ import { workItemHref } from '../ui/WorkPages';
 import { transitionHandoff } from '../domain/collaboration';
 import { handoverFor } from '../domain/evidence';
 import { suggestedHandoffLinks } from '../domain/formOptions';
-import { dispatchExecution, reviewExecutionDispatch, type DispatchBudget } from '../domain/execution';
+import { configureFollowup, reviewFollowup, type FollowupReview } from '../domain/followups';
+import { ExecutionRefusal, dispatchExecution, reviewExecutionDispatch, type DispatchBudget } from '../domain/execution';
 import { OPEN_HANDOFF_STATES } from '../domain/workAccess';
 import { humanPrincipal } from '../domain/workTypes';
 import { runHref } from './runs';
@@ -786,13 +788,14 @@ sessionsRoutes.get('/app/sessions/:id', async (c) => {
     .offset(win.offset);
   const page = slicePage(fetched, win);
   const focus = c.req.query('message');
-  const [focused] = offer?.kind === 'assignment' && isCanonicalUuid(focus) &&
+  const [focused] = isCanonicalUuid(focus) &&
       !page.items.some(({ m }) => m.id === focus.toLowerCase())
     ? await db.select({ m: messages, author: users.username }).from(messages)
       .leftJoin(users, eq(messages.authorId, users.id))
       .where(and(eq(messages.sessionId, session.id), eq(messages.id, focus)))
     : [];
   const msgs = [...page.items.slice(0, focused ? win.size - 1 : win.size)].reverse(); // oldest-first inside the page
+  const receipts = await threadReceipts(db, session.id, [...msgs.map(row => row.m.id), ...(focused ? [focused.m.id] : [])], session.status === 'open');
   const workQuestions = offer?.kind === 'assignment'
     ? await readWorkQuestionThread(db, humanPrincipal(user.id), session, offer,
       [...msgs.map(({ m }) => m.id), ...(focused ? [focused.m.id] : [])])
@@ -928,6 +931,18 @@ sessionsRoutes.get('/app/sessions/:id', async (c) => {
                   <span class="msg-time">{timeAgo(r.m.createdAt)}</span>
                 </div>
                 <p class="msg-text">{r.m.body}</p>
+                {r.m.inboxReplyTo ? <a class="small" href={threadMessageHref(session.id, r.m.inboxReplyTo)}>View original question</a> : null}
+                {receipts.has(r.m.id) ? <div class="small muted">
+                  {receipts.get(r.m.id)!.recipient} · {{
+                    recorded: 'Saved · awaiting receipt', received: 'Received by connection', responding: 'Response in progress',
+                    cancelled: 'Cancelled', closed: 'Thread closed', expired: 'Expired', needs_human: 'Waiting for a person',
+                    answered: 'Answered',
+                  }[receipts.get(r.m.id)!.state]}
+                  {receipts.get(r.m.id)!.answered_by ? ' · ' + receipts.get(r.m.id)!.answered_by : ''}
+                  {receipts.get(r.m.id)!.answer_received_at ? ' · Reply received' : ''}
+                  {receipts.get(r.m.id)!.mayAnswer === user.id
+                    ? <a href={'/app/inbox/question/' + r.m.id}> · Answer this question</a> : null}
+                </div> : null}
                 {workQuestions?.byMessage.has(r.m.id) ? (
                   <WorkQuestionMessage item={workQuestions.byMessage.get(r.m.id)!} messageId={r.m.id} sessionId={session.id} />
                 ) : null}
@@ -1187,7 +1202,56 @@ interface DispatchContext {
   branch?: string;
 }
 
-const DispatchReview = ({ href, title, target, error, assignment, connections, budget }: {
+const FollowupControls = ({ href, target, plan }: { href: string; target?: ExecutionTargetDto; plan: FollowupReview }) => {
+  const current = plan.status;
+  return <section aria-label="Conditional starts" class="stack">
+    <h2 class="subtitle m0">Conditional starts</h2>
+    {current ? <div class="banner">
+      <div><b>{current.reason ? 'Stopped' : !current.active ? 'Expired' : current.starts === current.limit ? 'Start limit reached' : 'Enabled'}</b>
+        <p class="small">{current.trigger}{current.workflow ? ' · ' + current.workflow : ''} · {current.starts} of {current.limit} starts · expires {current.expires}</p>
+        {current.reason ? <p class="small">Reason · {current.reason.replaceAll('_', ' ')}</p> : null}
+        {current.jobs.map((id, i) => <div class="small">Job {i + 1} · <code>{id}</code></div>)}
+        {current.active ? <form method="post" action={href + '/followups'}>
+          <input type="hidden" name="target_id" value={current.target} />
+          <button class="btn" type="submit" name="stop" value={current.id}>Stop conditional starts and revoke any active attempt</button>
+        </form> : null}
+      </div>
+    </div> : null}
+    {target && plan.approval ? <details>
+      <summary>Allow this worker to start on a future event</summary>
+      <form method="post" action={href + '/followups'} style="display:flex;flex-direction:column;gap:10px;margin-top:12px">
+        <input type="hidden" name="target_id" value={target.id} />
+        <input type="hidden" name="review" value={plan.approval} />
+        <label>Start a new job when
+          <select class="in" name="trigger" required>
+            <option value="">Choose one condition</option>
+            <option value="question.answered">I answer the stopped worker’s question in my inbox</option>
+            <option value="work.unblocked">The last blocker clears</option>
+            <option value="delivery.changes_requested">A person requests changes to the current delivery</option>
+            <option value="ci.failed">A verified workflow fails on the current delivery commit</option>
+          </select>
+        </label>
+        <label>CI provider (workflow failure only)
+          <select name="provider" class="in"><option value="github">GitHub</option><option value="azure-devops">Azure DevOps</option></select>
+        </label>
+        <label>Exact workflow name (workflow failure only)<input class="in" name="workflow" maxlength={200} /></label>
+        <label>Permission expires after
+          <select name="minutes" class="in"><option value="15">15 minutes</option><option value="60">1 hour</option><option value="240">4 hours</option></select>
+        </label>
+        <label>Maximum starts (choose one for replies or unblocking)
+          <select name="max_starts" class="in">{[1,2,3].map(n =>
+            <option value={n}>{n} · USD {(n * plan.cents / 100).toFixed(2)} estimated total cap</option>)}</select>
+        </label>
+        <p class="small m0">Run <code>stma worker start --allow-followups</code> in the dedicated checkout. Each start can edit files and incur provider charges. The worker leaves testing, commits and submission to you. Repeated failures stop the sequence.</p>
+        <label><input type="checkbox" name="confirm" value="allow" required /> I authorize these starts for this assignment and browser session. Provider charges may exceed the estimate.</label>
+        <button class="btn" type="submit">Enable conditional starts</button>
+      </form>
+    </details> : null}
+  </section>;
+};
+
+const DispatchReview = ({ href, title, target, error, assignment, connections, budget, plan }: {
+  plan?: FollowupReview;
   budget?: DispatchBudget;
   href: string;
   title: string;
@@ -1242,6 +1306,7 @@ const DispatchReview = ({ href, title, target, error, assignment, connections, b
         <button class="btn btn-primary" style="align-self:flex-start" type="submit">Confirm and queue execution</button>
       </form>
     ) : null}
+    {plan ? <FollowupControls href={href} target={target} plan={plan} /> : null}
     <p class="small muted m0">
       On the target machine, run <code>stma worker doctor</code> from the dedicated checkout to inspect its local runtime and journal.
       {connections ? <> <a href={`${connections}#managed-execution`}>Open managed targets</a>.</> : null}
@@ -1266,11 +1331,27 @@ sessionsRoutes.get('/app/sessions/:id/dispatch', uuidParams('id'), async (c) => 
       <DispatchReview href={`/app/sessions/${found.session.id}`} title={found.session.title}
         assignment={(brief?.payload as DispatchContext | null) ?? undefined}
         connections={connectionsHref(found.team.slug, project?.slug)}
+        plan={await reviewFollowup(db, user.id, found.session.id, 'error' in review ? undefined : review.target.id)}
         budget={'error' in review ? undefined : review.budget}
         target={'error' in review ? undefined : review.target} error={'error' in review ? review.error.message : undefined} />
     </AppLayout>,
     'error' in review ? 409 : 200,
   );
+});
+
+sessionsRoutes.post('/app/sessions/:id/followups', uuidParams('id'), async (c) => {
+  const user = c.get('user');
+  if (!user) return loginRedirect(c);
+  const db = c.get('db');
+  const found = await sessionForMember(db, c.req.param('id'), user.id);
+  if (!found) return c.notFound();
+  try {
+    await configureFollowup(db, user.id, found.session.id, await c.req.parseBody());
+    return c.redirect('/app/sessions/' + found.session.id + '/dispatch', 303);
+  } catch (err) {
+    if (!(err instanceof ExecutionRefusal)) throw err;
+    return c.text(err.message, err.code === 'FORBIDDEN' ? 403 : err.code === 'INVALID_INPUT' ? 400 : 409);
+  }
 });
 
 sessionsRoutes.post('/app/sessions/:id/dispatch', async (c) => {
@@ -1384,16 +1465,13 @@ sessionsRoutes.post('/app/sessions/:id/messages', uuidParams('id'), async (c) =>
   // thread into work waiting in every teammate's inbox.
   const kind = isThreadMessageKind(body.kind) ? body.kind : 'note';
   if (content) {
-    const posted = await db
-      .insert(messages)
-      .values({
+    const posted = await conversationPost(db, {
         sessionId: found.session.id,
         authorId: user.id,
         kind,
         via: 'web',
         body: redactSecrets(content),
-      })
-      .returning({ at: messages.createdAt });
+      });
     await markRead(db, user.id, found.session.id);
     await notifySessionActivity(db, c.get('env'), {
       sessionId: found.session.id,

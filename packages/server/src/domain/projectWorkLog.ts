@@ -11,6 +11,7 @@ import { slicePage, type PageWindow } from '../lib/pagination';
 import { redactSecrets } from '../lib/redact';
 import { membershipUser } from '../lib/securityHooks';
 import { track } from '../lib/track';
+import { lockExecutionWorkspace } from './execution';
 import { adapterListensFor } from './companions';
 import { checkNoteLink, NOTE_LIMITS } from './projectNotes';
 
@@ -84,8 +85,17 @@ export function dayBounds(input: string, zone = 'UTC') {
   return { day, start: boundary(false), end: boundary(true) };
 }
 
-export async function listWorkLog(db: Db, projectId: string, w: PageWindow, filters: Filters = {}) {
+/** Resolve the latest revision before filtering on any report content. */
+export function currentWorkReport(db: Db, before?: Date, runId?: string) {
   const newer = alias(log, 'newer');
+  return notExists(db.select({ id: newer.id }).from(newer).where(and(
+    eq(newer.logId, log.logId), gt(newer.revision, log.revision),
+    before ? lt(newer.createdAt, before) : undefined,
+    runId ? eq(newer.runId, runId) : undefined,
+  )));
+}
+
+export async function listWorkLog(db: Db, projectId: string, w: PageWindow, filters: Filters = {}) {
   const range = filters.day ? dayBounds(filters.day, filters.time_zone) : null;
   // Resolve the current revision *before* filtering. Otherwise a completed job
   // would remain in the "in progress" view until its first report expired.
@@ -93,12 +103,7 @@ export async function listWorkLog(db: Db, projectId: string, w: PageWindow, filt
     eq(log.projectId, projectId),
     range ? and(gte(log.createdAt, range.start), lt(log.createdAt, range.end)) : undefined,
     filters.run_id ? eq(log.runId, filters.run_id) : undefined,
-    filters.log_id ? eq(log.logId, filters.log_id) : notExists(
-      db.select({ id: newer.id }).from(newer).where(and(eq(newer.logId, log.logId), gt(newer.revision, log.revision),
-        range ? lt(newer.createdAt, range.end) : undefined,
-        filters.run_id ? eq(newer.runId, filters.run_id) : undefined,
-      )),
-    ),
+    filters.log_id ? eq(log.logId, filters.log_id) : currentWorkReport(db, range?.end, filters.run_id),
     filters.status ? eq(log.status, filters.status) : undefined,
     filters.category ? eq(log.category, filters.category) : undefined,
     filters.agent ? eq(log.agent, filters.agent) : undefined,
@@ -126,8 +131,10 @@ export async function reportWork(db: Db, teamId: string, projectId: string, user
   const requestHash = fingerprintJson({ projectId, summary, category, link, status: input.status,
     decisions, outputs, runId: input.run_id ?? null, logId: input.log_id ?? null, revision: input.expected_revision ?? null });
   return db.transaction(async (tx) => {
-    // Lock only this installation. Two retries or competing edits by the
-    // same principal must observe each other's committed revision.
+    // Keep a replacement revision from racing a responder's final read.
+    // Always take the workspace fence before the installation lock. New
+    // reports on unrelated connections still commit independently.
+    if (input.log_id) await lockExecutionWorkspace(tx as unknown as Db, teamId);
     const [author] = await tx.select({ client: agentInstallations.clientType, username: users.username })
       .from(agentInstallations)
       .innerJoin(tokens, eq(tokens.id, agentInstallations.tokenId))

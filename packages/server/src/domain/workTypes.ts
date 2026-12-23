@@ -195,6 +195,8 @@ export interface WorkOpContext {
 }
 
 export interface WorkOpResult {
+  /** Blocked before a predecessor's acceptance. Rechecked before notification. */
+  blockedDependents?: string[];
   events: WorkEventDraft[];
   /**
    * The command changed nothing (a patch naming only what the work already

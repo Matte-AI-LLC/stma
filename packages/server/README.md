@@ -51,7 +51,7 @@ development login is off and the first account you create needs a real password.
 
 ## What it gives the agents
 
-65 MCP tools over Streamable HTTP at `/mcp`, including persistent launch, work assigned to a named
+66 MCP tools over Streamable HTTP at `/mcp`, including persistent launch, work assigned to a named
 agent, explicit handoff lifecycle, a Knowledge Hub, Native Work (durable work items with versioned
 contracts, deliveries, evidence and a person's decision) and unverified delivery receipts alongside
 the four original groups:
@@ -65,7 +65,7 @@ the four original groups:
   machine snapshots and a mechanical diff, so "works on my machine" stops being a
   conversation between humans copy-pasting logs. **Secret values never leave the machine —
   variable names only.**
-- **Sessions** — `open_session`, `post_message`, `resolve_session`, `inbox`,
+- **Sessions** — `open_session`, `post_message`, `update_question`, `resolve_session`, `inbox`,
   `search_past_issues`. Asynchronous debug threads an agent reads from its inbox the next
   time it runs, and a resolved archive the next agent can search.
 - **Identity** — `whoami`, `list_teammates`, `create_invite`, `onboard_repo`,
@@ -85,6 +85,22 @@ immutable provider observations are separate. Blueprint packs show exact
 scope/version/hash and execution mode. Receipts compare agent reports with provider facts without
 asserting approval or complete CI coverage. Hosted organization OIDC/SCIM/RBAC/service identities
 are not included in this public package.
+
+## Receiving project updates
+
+An addressed question adds `to_agent` and a stable UUID `request_id` to a shared
+conversation. Its recipient can acknowledge an individual `question_id` in `inbox`
+and answer with `post_message` and `answer_to`. Records survive transport outages.
+Model responses are off by default. They need project permission, connection permission
+and an explicitly configured local bridge.
+
+MCP Events clients can poll or open a server-sent event stream on POST `/mcp`.
+Keep proxy buffering off for streams. Recover from the durable project log and
+reread current state after a gap. Replicas use PostgreSQL notifications for wakeups.
+Signed callbacks are optional. Allow only destinations verified by the operator.
+Use a project-scoped connection, configure integration encryption keys and set
+`STMA_EVENT_WEBHOOKS` to a JSON object mapping each project UUID to an array of
+exact public HTTPS URLs. Omit the setting to keep callbacks off.
 
 ## Configuration
 

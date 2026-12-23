@@ -35,7 +35,7 @@ function revisions(args: string[]) {
 function reader(root: string, head?: string) {
   const deadline = Date.now() + 15_000;
   const env = {
-    ...process.env, LC_ALL: 'C', LANGUAGE: 'C', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
+    ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^STMA_RESPONDER_|^STMA_TOKEN$/i.test(key))), LC_ALL: 'C', LANGUAGE: 'C', GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0',
     GIT_NO_LAZY_FETCH: '1', GIT_ALLOW_PROTOCOL: '', ...(head ? { GIT_ATTR_SOURCE: head } : {}),
   };
   return (args: string[], input?: string): string | undefined => {
@@ -229,4 +229,35 @@ export async function checkTrailer(root: string, repository: string, commit: str
   return { linked: true as const, commit_sha: sha, run_id: run, work_id: work, spec_revision: revision,
     delivery_id: delivery.delivery_id, checkpoint: checkpointRef,
     notice: 'Matched STMA records only. Authorship, passing checks and acceptance are separate.' };
+}
+
+/** No fetching, working tree contents, new paths, external diff tools, or
+ * uncontrolled file selection. A partial/unsupported comparison is refused. */
+export function reviewPatch(root: string, remote: string, packet: {
+  repository_identity: string; commit_sha: string; reported_comparison: { base_sha: string; changed_files: number };
+}, allow: string[]) {
+  const rejected = new VerifyError('The committed comparison requires a human reviewer.');
+  const { commit_sha: head, reported_comparison: comparison } = packet;
+  const base = comparison?.base_sha;
+  if (!SHA.test(head) || !SHA.test(base) || base === head || !allow.length || allow.length > 20 ||
+      !comparison.changed_files || comparison.changed_files > 20 || urlRepositoryIdentity(remote) !== packet.repository_identity)
+    throw rejected;
+  const git = reader(root, head);
+  const clean = () => git(['rev-parse', '--verify', 'HEAD'])?.trim() === head &&
+    git(['status', '--porcelain', '--ignore-submodules=none']) === '';
+  if (!clean() || git(['merge-base', base, head])?.trim() !== base) throw rejected;
+  const artifact = verifyDelivery(root, remote, ['--base', base, '--head', head]);
+  if (artifact.kind !== 'code' || !artifact.integrity) throw rejected;
+  const { total_paths: count, files } = artifact.integrity;
+  if (count !== comparison.changed_files || count !== files.length ||
+      files.some(f => f.scan !== 'text' || !allow.includes(f.path) || !/\.(?:[cm]?[jt]sx?|py)$/i.test(f.path) ||
+        /(?:^|\/)[.]|secrets?|tokens?|credentials?|private[_-]?key|password/i.test(f.path))) throw rejected;
+  const raw = git([...DIFF, '--raw', '--no-abbrev', '-z', base, head, '--']);
+  if (!raw || !raw.split('\0').filter((_, i) => i < count * 2 && i % 2 === 0)
+      .every(line => /^:100(?:644|755) 100(?:644|755) [a-f0-9]+ [a-f0-9]+ M$/.test(line))) throw rejected;
+  const patch = git([...DIFF, '--unified=2', base, head, '--', ...files.map(f => f.path)]);
+  if (!patch || Buffer.byteLength(patch) > 32_768 || /[\0\ufffd]/.test(patch) || credential.test(patch) ||
+      /(?:-----BEGIN .*PRIVATE KEY|(?:secret|password|api[_-]?key|token)\s*[:=]|bearer\s+[a-z0-9._-]{10,})/i.test(patch) ||
+      !clean()) throw rejected;
+  return patch;
 }

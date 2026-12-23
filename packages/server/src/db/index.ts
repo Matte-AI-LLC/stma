@@ -7,6 +7,7 @@ import { migrate as migratePglite } from 'drizzle-orm/pglite/migrator';
 import { drizzle as drizzlePg, type PostgresJsDatabase } from 'drizzle-orm/postgres-js';
 import { migrate as migratePg } from 'drizzle-orm/postgres-js/migrator';
 import postgres from 'postgres';
+import { attachProjectSignals } from '../lib/projectSignals';
 import type { Env } from '../env';
 import { defaultMigrationsDir } from '../paths';
 import { PACKAGE_NAME as SERVER_PACKAGE, VERSION } from '../version';
@@ -61,6 +62,7 @@ export interface Connection {
    * to hand an event back to its own sender.
    */
   notifyBus?: NotifyBus;
+  stopProjectSignals?: () => Promise<void>;
 }
 
 export async function connectDb(env: Env): Promise<Connection> {
@@ -111,7 +113,8 @@ export async function connectDb(env: Env): Promise<Connection> {
         return () => subscription.unlisten();
       },
     };
-    return { db, close: () => client.end(), notifyBus };
+    const stopProjectSignals = await attachProjectSignals(db, notifyBus.listen);
+    return { db, close: () => client.end(), notifyBus, stopProjectSignals };
   }
 
   mkdirSync(env.pgliteDir, { recursive: true }); // PGlite's own mkdir is not recursive
@@ -122,7 +125,9 @@ export async function connectDb(env: Env): Promise<Connection> {
   try {
     const db = drizzlePglite(client, { schema });
     await migratePglite(db, { migrationsFolder });
-    return { db: db as unknown as Db, close: () => client.close() };
+    const handle = db as unknown as Db;
+    const stopProjectSignals = await attachProjectSignals(handle, (channel, onPayload) => client.listen(channel, onPayload));
+    return { db: handle, close: () => client.close(), stopProjectSignals };
   } catch (error) {
     throw await dataDirectoryRefusal(env.pgliteDir, wroteThisDirectory, error);
   }

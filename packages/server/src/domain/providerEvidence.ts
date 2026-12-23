@@ -1,6 +1,7 @@
 import { and, desc, eq } from 'drizzle-orm';
 import { z } from 'zod/v3';
 import type { Db } from '../db';
+import { publishProjectEvent } from './projectEvents';
 import { providerObservations, repositoryBindings, teams } from '../db/schema';
 import { noteProviderObservation } from './workEvidence';
 
@@ -169,6 +170,9 @@ export async function recordProviderObservation(
         attempt: input.attempt,
       });
       if (after) pending.afterCommit = after;
+      if (binding.projectId && input.kind === 'workflow' && ['success', 'failure'].includes(input.state)) {
+        await publishProjectEvent(tx, binding.projectId, input.state === 'failure' ? 'ci.failed' : 'ci.completed', rows[0]!.id);
+      }
     }
     return {
       recorded: rows.length === 1,

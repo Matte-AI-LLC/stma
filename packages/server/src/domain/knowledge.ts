@@ -38,6 +38,7 @@ import {
   type SQL,
 } from 'drizzle-orm';
 import type { Db } from '../db';
+import { publishProjectEvent } from './projectEvents';
 import type { Env } from '../env';
 import {
   knowledgeAudienceProjects,
@@ -1075,6 +1076,12 @@ export async function publishKnowledge(
       action: 'knowledge_published',
       subjectId: published.id,
     });
+    // Even publication timing must stay inside the item's audience. A
+    // project grant never inherits workspace-only Knowledge.
+    if (!item.restrictedAt && draft.audienceType === 'selected_projects') {
+      for (const id of audience.map(a => a.projectId).sort())
+        await publishProjectEvent(tx as unknown as Db, id, 'knowledge.changed', id);
+    }
     return {
       published: {
         itemId: item.id,
@@ -1139,6 +1146,12 @@ export async function setKnowledgeLifecycle(
       action: input.state === 'archived' ? 'knowledge_archived' : 'knowledge_withdrawn',
       subjectId: item.id,
     });
+    if (!item.restrictedAt && item.currentVersionId && item.state === 'active') {
+      const affected = await tx.select({ id: knowledgeAudienceProjects.projectId }).from(knowledgeAudienceProjects)
+        .where(and(eq(knowledgeAudienceProjects.versionId, item.currentVersionId), eq(knowledgeAudienceProjects.teamId, scope.team.id)))
+        .orderBy(knowledgeAudienceProjects.projectId);
+      for (const { id } of affected) await publishProjectEvent(tx as unknown as Db, id, 'knowledge.changed', id);
+    }
     return {
       item: {
         id: item.id,

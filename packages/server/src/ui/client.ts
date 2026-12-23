@@ -388,7 +388,9 @@ ${connectionJs}
         paint();
       });
     });
+    var leavingView = false;
     var refreshable = function () {
+      if (leavingView) return false;
       var ae = document.activeElement;
       var typing = ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.tagName === 'SELECT');
       return !frozen && !document.querySelector('dialog[open]') && !typing;
@@ -409,6 +411,7 @@ ${connectionJs}
         paint();
       });
       es.addEventListener('change', function () {
+        if (leavingView) return;
         lastEventAt = Date.now();
         // One reload per burst: several agents finishing at once is one page.
         if (pending) return;
@@ -428,15 +431,23 @@ ${connectionJs}
         live = false;
         paint();
       });
-      window.addEventListener('beforeunload', function () { es.close(); });
     }
 
-    setInterval(function () {
+    var refreshTimer = setInterval(function () {
       // With the stream connected and recently heard from, the timer has nothing
       // to add — reloading anyway is the behaviour this replaced.
       if (live && Date.now() - lastEventAt < 120000) return;
       if (refreshable()) window.location.reload();
     }, 30000);
+
+    // A navigation can take longer than the change debounce. Stop both
+    // timers before a reload of this document can cancel the incoming page.
+    window.addEventListener('beforeunload', function () {
+      leavingView = true;
+      if (pending) clearTimeout(pending);
+      clearInterval(refreshTimer);
+      if (es) es.close();
+    });
   }
 
   document.querySelectorAll('form[data-confirm]').forEach(function (f) {

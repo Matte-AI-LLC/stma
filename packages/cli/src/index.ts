@@ -71,6 +71,7 @@ import {
   rememberAnnounced,
   renderNews,
   unseenNotes,
+  unseenQuestions, questionKey, questionLine,
   unseenReleases,
   releaseLine,
   unseen,
@@ -95,6 +96,10 @@ import { disconnectOwnedProfile, repairedNativeArtifacts, type NativeArtifacts }
 import { windowsClaudeShim, windowsToolPath, nativeChildEnvironment } from './windowsCommands.js';
 import { workerCommand } from './worker.js';
 import { localServiceNotice } from './localServices.js';
+import { runBridge, type BridgeOptions } from './bridge.js';
+import { runChannel } from './mcpChannel.js';
+import type { LocalResponder } from './responder.js';
+import { spoolNotices } from './eventSpool.js';
 import { trustedCommand, trustedExecutable } from './trustedCommand.js';
 import { HookDeadlineExceeded, memoizeHookCredential, remainingHookMs, remainingHookTimeMs, withHookRuntime, withHookTimeReserve, withRequestBudget } from './hookRuntime.js';
 
@@ -1570,6 +1575,15 @@ function readHookPayload(): Record<string, unknown> {
 }
 
 const HOOK_REQUEST_TIMEOUT_MS = 1_200;
+// Leave time for the finish request, session-state fsync and outbox receipt.
+const FINISH_RESERVE_MS = HOOK_REQUEST_TIMEOUT_MS + 200;
+
+// A session end may be the last hook for this checkout. A slow outbox write
+// can leave less than the request cap. The request is already bounded by the
+// remaining invocation time, and an uncertain finish retains its original ID.
+export function canStartHookDelivery(event: QueuedHookEvent['event']): boolean {
+  return remainingHookMs() > (event === 'finish' ? 0 : HOOK_REQUEST_TIMEOUT_MS);
+}
 
 function hookSessionKey(adapter: ProfileAdapterConfig, payload: Record<string, unknown>): string {
   try {
@@ -2432,10 +2446,10 @@ async function processHookEvent(
         await withRequestBudget(HOOK_REQUEST_TIMEOUT_MS, undefined, async () => connection(local));
         let checkpoint: ReturnType<typeof gitCheckpoint>;
         try {
-          await withHookTimeReserve(HOOK_REQUEST_TIMEOUT_MS, () => reportContentThatLanded(profile, local, id, event.id, sessionKey));
+          await withHookTimeReserve(FINISH_RESERVE_MS, () => reportContentThatLanded(profile, local, id, event.id, sessionKey));
         } catch { /* A scan can be absent; it must not prevent the finish. */ }
         try {
-          checkpoint = await withHookTimeReserve(HOOK_REQUEST_TIMEOUT_MS, () => gitCheckpoint(event.id, 'delivery', gitContext()));
+          checkpoint = await withHookTimeReserve(FINISH_RESERVE_MS, () => gitCheckpoint(event.id, 'delivery', gitContext()));
         } catch { /* No fresh observation is safer than a fabricated checkpoint. */ }
         return apiRequest(local, `/api/agent/runs/${id}/finish`, {
           method: 'POST',
@@ -2618,7 +2632,7 @@ async function adapterFileGuard(flags: Flags, preread?: Record<string, unknown>,
       reason = 'policy_content_denied';
       deniedRule = hits[0]!.rule;
     } else {
-      const known = ['checkout_mismatch', 'project_repository_unbound', 'policy_unavailable', 'scope_capacity', 'owner_approval_required', 'change_budget_exceeded', 'work_conflict', 'stale_ground'];
+      const known = ['checkout_mismatch', 'project_repository_unbound', 'policy_unavailable', 'scope_capacity', 'owner_approval_required', 'change_budget_exceeded', 'work_conflict', 'stale_ground', 'contract_changed'];
       reason = known.includes(reply?.reason) ? reply.reason : 'unverified_guard_response';
       if (Array.isArray(reply?.conflictAgents)) {
         // Server-built from an agent name, a username, a run state and a lease,
@@ -2642,6 +2656,8 @@ async function adapterFileGuard(flags: Flags, preread?: Record<string, unknown>,
         ? 'This STMA project needs a Git origin. Ask its owner to open the existing project in Projects and choose Set Git origin with the actual checkout remote. Then reconnect this checkout to that project.'
         : reason === 'checkout_mismatch'
           ? 'This checkout does not match the repository or worktree recorded for this run. Ask your human to select the correct checkout and repository-bound STMA project, then reconnect as needed. Do not invent an origin or bypass the guard.'
+    : reason === 'contract_changed'
+      ? 'The linked Work contract changed. Read the current revision with get_work and ask the owner to confirm and relink before editing.'
     : reason === 'stale_ground'
       ? 'Another run finished on this ground after yours started, so what you read may be gone. Tell your human; fetch or pull only as they direct; then re-declare your scope with update_run (STMA reports what moved) and retry the edit. Do not bypass it through a shell or another tool.'
       : reason === 'work_conflict'
@@ -2887,7 +2903,7 @@ async function adapterHook(flags: Flags, portableInput?: Record<string, unknown>
   try {
     const pending = readQueuedHookEvents(cwd, profile.id);
     for (const stored of pending.events) {
-      if (remainingHookMs() <= HOOK_REQUEST_TIMEOUT_MS) break;
+      if (!canStartHookDelivery(stored.event.event)) break;
       try {
         const result = await processHookEvent(profile, stored);
         if (result) {
@@ -2938,8 +2954,12 @@ async function adapterHook(flags: Flags, portableInput?: Record<string, unknown>
     };
     const emitted: string[] = [];
     let newsText: string | undefined;
+    const consumed: Array<() => void> = [];
     if (contextCapable) {
       include(identity);
+      for (const notice of spoolNotices({ root: cwd, profile: profile.id, installation: local.installationId })) {
+        if (include(notice.text)) consumed.push(notice.acknowledge);
+      }
       newsText = news?.render(runId, contextLimit, fits);
       include(newsText);
       for (const entry of pendingContext) if (include(entry.notice)) emitted.push(entry.id);
@@ -2949,6 +2969,7 @@ async function adapterHook(flags: Flags, portableInput?: Record<string, unknown>
     }
     const output = parts.join('\n\n') || undefined;
     if (hookOutput(profile.config.target, output, eventName)) {
+      for (const acknowledge of consumed) acknowledge();
       updateProfileConfig(profile.id, (latest) => {
         const ids = new Set(emitted);
         const pending = latest.pendingHookNotices ?? {};
@@ -2969,7 +2990,7 @@ async function adapterHook(flags: Flags, portableInput?: Record<string, unknown>
     // A foreign session's notices were retained for that session, never printed
     // as ownership of the client which happened to drain the shared outbox.
     for (const item of delivered) {
-      markHookEventDelivered(cwd, profile.id, item.file, item.id);
+      if (!markHookEventDelivered(cwd, profile.id, item.file, item.id)) break;
     }
   } finally {
     release();
@@ -3027,6 +3048,8 @@ async function newsNotice(profile: LoadedAdapterProfile, sessionKey?: string, pr
     };
     const fresh = unseen(news, state);
     const freshNotes = unseenNotes(news, state);
+    const questions = unseenQuestions(news, state);
+    let shownQuestions: typeof questions = [];
     const released = unseenReleases(news, state);
     let shownReleases: typeof released = [];
     let shown: typeof fresh = [];
@@ -3040,6 +3063,7 @@ async function newsNotice(profile: LoadedAdapterProfile, sessionKey?: string, pr
         newsAnnounced: [...new Set([
           ...rememberAnnounced({ announced: latest.newsAnnounced }, shown, { prefix: scope, limit: 100 }),
           ...shownNotes.map((note) => scope + noteKey(note)),
+          ...shownQuestions.map(item => scope + questionKey(item)),
           ...shownReleases.map((item) => scope + 'released:' + item.id),
         ])].slice(-100),
       };
@@ -3047,7 +3071,7 @@ async function newsNotice(profile: LoadedAdapterProfile, sessionKey?: string, pr
     // A work assignment is accepted with the session's run, which the caller
     // reads once the queue this check overlapped is done.
     // Rendering outside this function's catch must cost nothing either.
-    return { hasFresh: fresh.length > 0 || freshNotes.length > 0 || released.length > 0, commit, render: (runId, maxBytes = 8 * 1024, fits) => {
+    return { hasFresh: fresh.length > 0 || freshNotes.length > 0 || released.length > 0 || questions.length > 0, commit, render: (runId, maxBytes = 8 * 1024, fits) => {
       try {
         for (let count = Math.min(fresh.length, NEWS_CONTEXT_HANDOFF_LIMIT); count >= 0; count--) {
           const items = fresh.slice(0, count);
@@ -3057,12 +3081,16 @@ async function newsNotice(profile: LoadedAdapterProfile, sessionKey?: string, pr
               runId, notes, notesTotal: notes.length ? news.unreadProjectNotes ?? notes.length : 0,
             });
             for (const signals of released.length ? [released, []] : [[]]) {
-              const text = [...signals.map(releaseLine), summary].filter(Boolean).join('\n');
-              if (!text || Buffer.byteLength(text) > maxBytes || (fits && !fits(text))) continue;
-              shown = items;
-              shownNotes = notes;
-              shownReleases = signals;
-              return text;
+              for (let n = questions.length; n >= 0; n--) {
+                const addressed = questions.slice(0, n);
+                const text = [...signals.map(releaseLine), ...addressed.map(questionLine), summary].filter(Boolean).join('\n');
+                if (!text || Buffer.byteLength(text) > maxBytes || (fits && !fits(text))) continue;
+                shown = items;
+                shownNotes = notes;
+                shownReleases = signals;
+                shownQuestions = addressed;
+                return text;
+              }
             }
           }
         }
@@ -3083,6 +3111,68 @@ async function newsNotice(profile: LoadedAdapterProfile, sessionKey?: string, pr
  * see it. It deliberately cannot make the agent act — nothing outside the
  * agent's own loop can — so it notifies and stops there.
  */
+async function bridgeCommand(args: string[], channel = false) {
+  const { flags, passthrough } = parseFlags(args);
+  const manifestFields = ['fixture','schema','seed','lockfile','env-name','sdk','runtime'];
+  const allowed = channel ? ['profile','enable','max-per-hour'] :
+    ['profile','once','poll','desktop','preflight','share-runtime','respond','questions','question-context','review-path',
+      'runtime-executable','model', ...manifestFields];
+  for (const [key, values] of flags) {
+    if (!allowed.includes(key) || (values.length !== 1 && key !== 'review-path' && !manifestFields.includes(key)))
+      fail('Unknown or repeated bridge option. See stma --help.');
+  }
+  if (passthrough.length) fail('No commands can be passed to this bridge.');
+  const on = (key: string) => one(flags, key) === 'true';
+  const profile = flags.has('profile') ? selectedAdapterProfile(flags, false) : undefined;
+  const config = profile ? loadProfileConfig(profile.id) : loadConfig();
+  const runtime = one(flags, 'respond');
+  const reviewPaths = all(flags, 'review-path');
+  let responder: LocalResponder | undefined;
+  if (on('question-context') && !on('questions')) fail('--question-context requires --questions.');
+  if (runtime || on('questions') || reviewPaths.length) {
+    if (runtime !== 'claude-code' && runtime !== 'codex') fail('Choose --respond claude-code or --respond codex.');
+    if (!on('questions') && !reviewPaths.length) fail('Select --questions or repeat --review-path for each approved file.');
+    const key = process.env[runtime === 'codex' ? 'STMA_RESPONDER_CODEX_API_KEY' : 'STMA_RESPONDER_CLAUDE_API_KEY'];
+    if (!key) fail('Set a dedicated STMA_RESPONDER_CODEX_API_KEY or STMA_RESPONDER_CLAUDE_API_KEY outside the checkout.');
+    responder = { runtime, key, executable: required(flags, 'runtime-executable'), model: required(flags, 'model') };
+    if (!path.isAbsolute(responder.executable) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{1,79}$/.test(responder.model))
+      fail('Use an absolute native executable and an explicit model ID.');
+  }
+  if ((responder || channel || on('share-runtime')) && (!config.connection && !process.env.STMA_URL || repositoryCarriesStmaState()))
+    fail('Automatic actions require a trusted local connection or an explicit STMA_URL in a checkout without tracked .stma state.');
+  if (channel && !on('enable')) fail('Channel delivery can start host model turns. Explicitly enable it with --enable.');
+  const hourly = Number(one(flags, 'max-per-hour') ?? 6);
+  if (!Number.isSafeInteger(hourly) || hourly < 1 || hourly > 60) fail('Choose a channel limit of 1 to 60 per hour.');
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  const base: BridgeOptions = {
+    root: cwd, git: gitContext, connect: () => connection(config), installation: config.installationId,
+    signal: controller.signal, once: on('once'), pollOnly: on('poll'), responder, reviewPaths,
+    questions: on('questions'), questionContext: on('question-context'), shareRuntime: on('share-runtime'),
+    manifest: on('preflight') ? manifestFields.flatMap(key => all(flags, key).flatMap(v => ['--' + key, v])) : undefined,
+    ...(profile && config.installationId && !channel ? {
+      spool: { root: cwd, profile: profile.id, installation: config.installationId },
+      refreshPolicy: async () => {
+        const query = new URLSearchParams({ team: profile.config.team,
+          ...(profile.config.project ? { project: profile.config.project } : {}) });
+        const value = await apiRequest<any>(config, '/api/agent/policies/effective?' + query);
+        if (value?.document && value.hash === readPolicyHash(value.document) &&
+            loadProfileConfig(profile.id).installationId === config.installationId)
+          rememberCommandRules(profile.id, value.document.permissions?.deny);
+      },
+    } : {}),
+    emit: (_, text) => { console.log(text); if (on('desktop')) notifyDesktop('STMA', text); },
+    status: text => console.error('stma: ' + text),
+  };
+  try {
+    if (channel) await runChannel(controller.signal, (emit, signal) => runBridge({ ...base, emit, signal }), hourly);
+    else await runBridge(base);
+  } catch { if (!controller.signal.aborted) fail('Bridge stopped. Check the active project connection and response settings.'); }
+  finally { process.off('SIGINT', stop); process.off('SIGTERM', stop); }
+}
+
 async function watch(flags: Flags): Promise<void> {
   const seconds = Number(one(flags, 'interval') ?? 30);
   if (!Number.isFinite(seconds) || seconds < 10 || seconds > 3600) {
@@ -3104,9 +3194,15 @@ async function watch(flags: Flags): Promise<void> {
         const news = (await response.json()) as News;
         const fresh = unseen(news, { announced });
         const freshNotes = unseenNotes(news, { announced });
+        const questions = unseenQuestions(news, { announced });
         const released = unseenReleases(news, { announced });
         announced = [...rememberAnnounced({ announced }, fresh, { limit: Infinity }), ...freshNotes.map(noteKey),
-          ...released.map((item) => 'released:' + item.id)];
+          ...questions.map(questionKey), ...released.map((item) => 'released:' + item.id)];
+        for (const question of questions) {
+          const line = questionLine(question);
+          console.log(line);
+          if (!firstPass) notifyDesktop('STMA', line);
+        }
         for (const item of released) {
           const line = releaseLine(item);
           console.log(line);
@@ -3464,7 +3560,14 @@ Environment:
 Commands:
   stma serve [--port 3000] [--host 127.0.0.1] [--data DIR]
              Run a private instance on this machine — embedded database, no setup.
-  stma watch [--interval 30]
+  stma bridge [--profile ID] [--once] [--poll] [--desktop] [--preflight] [--share-runtime]
+             Listen to project events. Notifications only by default. Preflight uses local handoff-manifest flags.
+             With project and device consent: --respond codex|claude-code --runtime-executable PATH
+             --model MODEL [--questions [--question-context]] [--review-path FILE] (repeat for each authorized source file).
+             --question-context allows approved Work and Knowledge excerpts to reach the model provider.
+  stma mcp-channel --enable [--profile ID] [--max-per-hour 6]
+             Optional stdio references for Claude Code. Host channel approval and model costs apply.
+  stma watch [--interval 30] [--live]
              Say when work is handed to you, while you are not at the keyboard.
   stma branch guard install [--branch BRANCH] [--apply] | uninstall [--apply] | status
              Opt-in git pre-commit hook: refuse a commit on any branch but this checkout's.
@@ -3538,7 +3641,7 @@ Managed local worker (built CLI, from a canonical dedicated Git checkout):
                         --api-key-env ENV_NAME --dedicated
                         [--runtime claude-print-v1|codex-read-only-v1]
                         [--model MODEL_ID] (required for Codex; stored per checkout)
-                        [--max-runtime-seconds N] [--max-turns N] [--profile ID]
+                        [--max-runtime-seconds N] [--max-turns N] [--max-usd N] [--profile ID]
              Registers a disabled target. Experimental Codex read-only requires Windows,
              the complete native CLI 0.166.0 package and separate elevated sandbox setup; it has not completed
              end-to-end acceptance. One outer turn is not a tool-call or token limit.
@@ -3547,6 +3650,7 @@ Managed local worker (built CLI, from a canonical dedicated Git checkout):
              the selected STMA CLI profile supplies separate worker authentication.
              The installation owner must review and enable the target in Agent connections.
   stma worker <start|status|doctor|pause|resume|stop|disable>
+  stma worker start --allow-followups   opt into separately approved conditional starts (Claude with --max-usd)
              The worker runs in this foreground process. It accepts API-key auth only;
              subscription login is not used.
   stma worker service-install --apply   install a per-user login service (opt in)
@@ -3828,6 +3932,8 @@ export async function main(): Promise<void> {
   if (group === 'version' || group === '--version' || group === '-v') {
     return version(parseFlags(argv.slice(1)).flags);
   }
+  if (group === 'bridge' || group === 'mcp-channel') return bridgeCommand(argv.slice(1), group === 'mcp-channel');
+  if (group === 'watch' && argv.includes('--live')) return bridgeCommand(['--desktop', ...argv.slice(1).filter(v => v !== '--live')]);
   if (group === 'watch') return watch(parseFlags(argv.slice(1)).flags);
   if (group === 'refresh') {
     const checkout = terminalGitContext();

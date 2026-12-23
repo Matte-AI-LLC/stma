@@ -75,7 +75,8 @@ export function workerSettings(command: string): Record<string, unknown> {
 /** Dispatch admits assignments only. Its session is not the provider's session id. */
 export function workerAssignmentPrompt(job: Pick<ExecutionJobDto, 'session_id' | 'work_id' | 'spec_revision' | 'assignment'>): string {
   const call = (action: string) => ({ tool: 'update_handoff', arguments: { session_id: job.session_id, action } });
-  const lifecycle = { inspect: { tool: 'get_session', arguments: { session_id: job.session_id } }, accept: call('accept'), resume: call('resume'), complete: call('complete') };
+  const condition = job.assignment.followup;
+  const lifecycle = { inspect: { tool: 'get_session', arguments: { session_id: job.session_id } }, accept: call('accept'), resume: call('resume'), ...(condition ? {} : { complete: call('complete') }) };
   return [
     'Complete this assigned task within the restricted file-tool profile. Use only MCP server stma_worker for its coordination.',
     `Assignment session_id: ${job.session_id}. Use this exact id for assignment calls, not the provider session id.`,
@@ -85,7 +86,14 @@ export function workerAssignmentPrompt(job: Pick<ExecutionJobDto, 'session_id' |
     'For offered, call accept then resume. For accepted, call resume without another accept. For needs_attention, resolve the stated blocker within this profile or explain the needed human step; resume only when it is resolved. For in_progress, continue the assigned work without another accept or resume. For any other or missing state, stop and ask your human.',
     'Use the minimal arguments above and check each required result. If a required call is refused, stop before writing and explain the needed human step; do not guess extra arguments or claim completion.',
     'The hooks own the managed run. Reuse the hook-provided run_id whenever a tool needs it; do not start another run. The attempt binds omitted run_id in update_handoff. Leave finish_run to the session-end hook after coordination is done.',
-    ...(job.work_id ? [
+    ...(condition ? [
+      `Conditional job ${condition.sequence} of ${condition.limit} for Native Work ${job.work_id} revision ${job.spec_revision}. Trigger ${condition.trigger}, source ${condition.source_id}.`,
+      condition.head ? `Inspect the current delivery at commit ${condition.head} with get_work. Stop if it has moved.` :
+        condition.trigger === 'question.answered' ? 'Find the human answer linked to the exact question above with get_session before continuing. Stop if missing or ambiguous.' :
+          'Read get_work and verify the current contract and absence of blockers.',
+      'Use scoped file tools only. Leave one post_message of kind note with what changed and what the human must check. Do not submit a delivery, change blockers, complete the assignment or ask follow-up questions.',
+    ] : job.work_id ? [
+      'To wait for a human decision, post_message with kind question to this exact session and end your turn immediately. Do not submit or complete while waiting.',
       `This assignment is pinned to Native Work ${job.work_id} at specification revision ${job.spec_revision}. Read get_work and follow its delivery requirements.`,
       'When the work is actually done, submit_work with honest required artifacts and evidence before calling complete. If commands, tests, commits or unavailable evidence are required, explain the needed human step instead; file edits alone do not satisfy those requirements.',
     ] : ['When the assigned work is actually done, call complete using the minimal arguments above before your final response. Completion is your report, not verified delivery or human acceptance.']),
@@ -95,6 +103,7 @@ export function workerAssignmentPrompt(job: Pick<ExecutionJobDto, 'session_id' |
   ].join('\n');
 }
 export interface WorkerDependencies {
+  allowFollowups?: boolean;
   request: WorkerRequest; apiKey: string;
   launch?: (launch: RuntimeLaunch, observe: (event: RuntimeObservation) => void) => WorkerRuntimeHandle;
   now?: () => number; wait?: (ms: number) => Promise<void>;
@@ -140,7 +149,8 @@ export async function superviseWorker(config: WorkerConfig, directory: string, d
       journal('claiming');
       let claimed: ExecutionClaimDto | { job: null };
       try { claimed = await dependencies.request('/api/agent/worker/claim', { target_id: config.targetId, worker_id: owner,
-        ...(config.maxUsd !== undefined ? { supports_usd_limit: true } : {}) }); }
+        ...(config.maxUsd !== undefined ? { supports_usd_limit: true,
+          ...(dependencies.allowFollowups && config.runtime === 'claude-print-v1' ? { supports_followups: true } : {}) } : {}) }); }
       catch (error) {
         // A failed claim started nothing here: no attempt identity or credential arrived, so no
         // process can exist and the checkout stays usable. A lease the server granted while its
@@ -176,7 +186,15 @@ export async function superviseWorker(config: WorkerConfig, directory: string, d
       const attemptDir = path.join(directory, claim.attempt.id);
       if (!/^[a-f0-9-]{36}$/i.test(claim.attempt.id) || !/^[a-f0-9-]{36}$/i.test(claim.attempt.provider_session_id) || claim.job.target_id !== config.targetId || !claim.attempt_token) { keepLock = true; journal('quarantined', { ...identity, reason: 'invalid_claim' }); return; }
       ensureWorkerPrivateDirectory(attemptDir);
-      const context: WorkerHookContext = { schema: 1, checkout: config.checkout, server: config.server, token: claim.attempt_token, sessionId: claim.attempt.provider_session_id, installationId: config.installationId, attemptId: claim.attempt.id, startCall: claim.job.assignment.start_call, repositoryIdentity: claim.job.assignment.repository_identity, branch: claim.job.assignment.branch };
+      const condition = claim.job.assignment.followup;
+      if (condition && (!dependencies.allowFollowups || config.runtime !== 'claude-print-v1' || !config.maxUsd || !claim.job.max_usd ||
+          !claim.job.work_id || !claim.job.spec_revision || !['ci.failed', 'delivery.changes_requested', 'work.unblocked', 'question.answered'].includes(condition.trigger) ||
+          (['ci.failed', 'delivery.changes_requested'].includes(condition.trigger) && !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(condition.head ?? '')))) {
+        await event('needs_input', 'permission_required', true);
+        journal('terminal', { ...identity, reason: 'conditional_start_refused' });
+        return;
+      }
+      const context: WorkerHookContext = { schema: 1, ...(condition?.head ? { expectedHead: condition.head } : {}), checkout: config.checkout, server: config.server, token: claim.attempt_token, sessionId: claim.attempt.provider_session_id, installationId: config.installationId, attemptId: claim.attempt.id, startCall: claim.job.assignment.start_call, repositoryIdentity: claim.job.assignment.repository_identity, branch: claim.job.assignment.branch };
       if (config.runtime === 'codex-read-only-v1') {
         if (claim.job.max_usd !== undefined || config.maxUsd !== undefined) {
           await event('needs_input', 'permission_required', true);
@@ -413,5 +431,8 @@ export async function workerCommand(action: string | undefined, flags: WorkerFla
   }
   if ((existing.runtime === 'codex-read-only-v1' ? inspectCodexWorker(existing.executable) : inspectWorkerRuntime(existing.executable)) !== existing.runtimeVersion) throw new Error('Runtime changed since configuration; use a newly configured target after compatibility review.');
   verifyWorkerHookRuntime(existing.hookRuntime);
-  await superviseWorker(existing, directory, { request, apiKey: process.env[existing.apiKeyEnv] ?? '' });
+  const allowFollowups = option(flags, 'allow-followups') === 'true';
+  if (allowFollowups && (!existing.maxUsd || existing.runtime !== 'claude-print-v1'))
+    throw new Error('--allow-followups requires a dedicated Claude worker configured with --max-usd.');
+  await superviseWorker(existing, directory, { request, allowFollowups, apiKey: process.env[existing.apiKeyEnv] ?? '' });
 }

@@ -2,6 +2,7 @@ import { serve } from '@hono/node-server';
 import { createApp } from './app';
 import { connectDb, type Db } from './db';
 import type { Env } from './env';
+import { startWebhooks } from './domain/eventWebhooks';
 import { startCleanup } from './lib/cleanup';
 import { installProcessErrorCapture } from './lib/errors';
 import { metrics } from './lib/metrics';
@@ -28,7 +29,7 @@ export interface ServerComposition {
 }
 
 export async function startServer(env: Env, composition: ServerComposition = {}): Promise<StartedServer> {
-  const { db, close: closeDb, notifyBus } = await connectDb(env);
+  const { db, close: closeDb, notifyBus, stopProjectSignals } = await connectDb(env);
   try {
     await composition.prepareDb?.(db, env);
     const required = await db.select().from(appExtensionRequirements);
@@ -36,9 +37,11 @@ export async function startServer(env: Env, composition: ServerComposition = {})
       throw new Error('This database requires a security extension missing from the running composition. Start the matching distribution; never remove the requirement to bypass this gate.');
     }
   } catch (error) {
+    await stopProjectSignals?.();
     await closeDb();
     throw error;
   }
+  const stopCallbacks = withSecurityHooks(composition.lifecycle ?? {}, () => startWebhooks(db, env));
   const stopCleanup = withSecurityHooks(composition.lifecycle ?? {}, () => startCleanup(db, env));
   // The live channel's other half. Best effort by construction: without it this
   // replica simply keeps its events to itself, which is what every embedded
@@ -60,6 +63,8 @@ export async function startServer(env: Env, composition: ServerComposition = {})
     stopErrorCapture();
     await stopTransport();
     await stopServices?.();
+    await stopCallbacks?.();
+    await stopProjectSignals?.();
     await closeDb();
     throw error;
   }
@@ -81,6 +86,8 @@ export async function startServer(env: Env, composition: ServerComposition = {})
           stopCleanup();
           stopSampler();
           stopErrorCapture();
+          await stopCallbacks?.();
+          await stopProjectSignals?.();
           await stopTransport();
           await stopServices?.();
           await new Promise<void>((res, rej) => server.close((err) => (err ? rej(err) : res())));

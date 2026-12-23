@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, expect, it } from 'vitest';
 import {
-  adapterDeliveryStatus, adapterProfilePaths, enqueueHookEvent, expectedAdapterHookCount, installAdapter, installedHookCount,
+  acquireFileLock, adapterDeliveryStatus, adapterProfilePaths, enqueueHookEvent, expectedAdapterHookCount, installAdapter, installedHookCount,
   mergeAdapterHooks, readQueuedHookEvents, removeAdapterHooks,
 } from '../../cli/src/adapters';
 import { prepareNativeRuntime } from '../../cli/src/nativeInstall';
@@ -18,7 +18,7 @@ import { connectorAsset } from '../src/lib/connectorAsset';
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
 
-async function fixture(pinned = false) {
+async function fixture(pinned = false, onFinish?: (root: string, eventId: string) => void) {
   const temp = mkdtempSync(path.join(tmpdir(), 'stma-native-delivery-'));
   // Simulate the checkout paths Git and the pinned hook command give the client.
   const root = pinned ? realpathSync.native(temp) : temp;
@@ -75,7 +75,10 @@ async function fixture(pinned = false) {
     if (match) {
       const run = runs.get(match[1]!);
       if (!run || run.status === 'completed') return reply({ error: 'unknown_or_inactive_run' }, 404);
-      if (match[2] === 'finish') run.status = 'completed';
+      if (match[2] === 'finish') {
+        run.status = 'completed';
+        onFinish?.(root, String(req.headers['x-stma-event-id']));
+      }
       return reply({ ok: true, conflicts: [] });
     }
     return reply({ ok: true });
@@ -141,6 +144,35 @@ it('keeps the pinned run after Claude changes directory, including a guarded edi
   expect(f.runs.get(id)?.status).toBe('completed');
   expect(f.starts.size).toBe(1);
   expect(existsSync(path.join(dir, '.stma'))).toBe(false);
+});
+
+it('replays a deferred local finish receipt without closing the next session or repeating the server finish', async () => {
+  let unlock: (() => void) | undefined;
+  let received = '';
+  const f = await fixture(true, (root, eventId) => {
+    // The server has finished the run. A concurrent hook owns only the
+    // outbox lock while this native process records its local receipt.
+    received = eventId;
+    unlock = acquireFileLock(adapterProfilePaths(root, 'native').outboxLockPath, 0);
+  });
+  await f.hook('start', 'UserPromptSubmit');
+  const previous = f.state().adapterRuns[f.key()];
+  try {
+    const ended = await f.hook('finish', 'SessionEnd');
+    expect(ended.code, ended.stderr).toBe(0);
+    expect(unlock).toBeTypeOf('function');
+    expect(ended.stderr).toContain('1 lifecycle event(s) pending');
+    expect(f.runs.get(previous)?.status).toBe('completed');
+    expect(f.state().adapterRuns?.[f.key()]).toBeUndefined();
+    expect(readQueuedHookEvents(f.root, 'native').events.map(({ event }) => event.id)).toEqual([received]);
+  } finally { unlock?.(); }
+  const resumed = await f.hook('start', 'UserPromptSubmit');
+  expect(resumed.code, resumed.stderr).toBe(0);
+  const next = f.state().adapterRuns[f.key()];
+  expect(next).not.toBe(previous);
+  expect(f.runs.get(next)?.status).toBe('active');
+  expect(f.requests.filter(r => r.endsWith('/finish'))).toEqual(['/api/agent/runs/' + previous + '/finish']);
+  expect(readQueuedHookEvents(f.root, 'native').events).toEqual([]);
 });
 
 it('refuses a different Git checkout before reading profiles, sending heartbeats or closing the parent run', async () => {

@@ -46,7 +46,9 @@ function ChangeSummary({ report, url }: { report?: ChangeReport; url: string }) 
 
 export function InboxList({ list, tab }: { list: List; tab?: InboxKind }) {
   const entries = kinds.flatMap(kind => list[kind].slice(0, INBOX_LIMIT).map(item => ({ item, kind })))
-    .filter(row => !tab || row.kind === tab).sort((a, b) => +b.item.at - +a.item.at);
+    .filter(row => !tab || row.kind === tab).sort((a, b) =>
+      Number('escalated' in b.item && !!b.item.escalated) - Number('escalated' in a.item && !!a.item.escalated) ||
+      +b.item.at - +a.item.at);
   return <>
     <div class="ib-top"><h1>Approval inbox</h1><a href="/app/inbox" class="btn">Refresh</a></div>
     <p class="muted">Your delivery reviews, available dispatches and open questions in shared threads.</p>
@@ -59,7 +61,8 @@ export function InboxList({ list, tab }: { list: List; tab?: InboxKind }) {
     <section class="ib-list" aria-label="Pending decisions">
       {entries.length ? entries.map(({ item, kind }) => (
         <a class="ib-item" href={'/app/inbox/' + kind + '/' + item.ref}>
-          <div><div class="ib-label"><span>{kind === 'delivery' ? 'Delivery' : kind === 'dispatch' ? 'Dispatch' : 'Question'}</span>
+          <div><div class="ib-label"><span>{kind === 'delivery' ? 'Delivery' : kind === 'dispatch' ? 'Dispatch' :
+            'escalated' in item && item.escalated ? 'Human help requested' : 'Question'}</span>
             <time datetime={item.at.toISOString()}>{timeAgo(item.at)}</time></div>
             <h2>{item.title}</h2>
             <div class="ib-meta">{item.team} {item.project && ' / ' + item.project}
@@ -71,7 +74,7 @@ export function InboxList({ list, tab }: { list: List; tab?: InboxKind }) {
       )) : <div class="ib-empty"><h2>No pending items in this view</h2>
         <p>Refresh to check for new decisions or <a href="/app">return to the console</a>.</p></div>}
     </section>
-    <p class="ib-meta">Up to {INBOX_LIMIT} recent candidates per category. Open questions are visible to workspace members. This inbox requires a connection.</p>
+    <p class="ib-meta">Up to {INBOX_LIMIT} recent candidates per category. Threads are shared. Only the recipient can answer an addressed question here.</p>
   </>;
 }
 

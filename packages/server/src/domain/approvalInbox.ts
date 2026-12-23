@@ -1,7 +1,8 @@
 import { WORK_LIMITS, type WorkArtifact, type WorkScope } from '@bridge/shared';
 import { and, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import type { Db } from '../db';
-import { debugSessions, executionJobs, executionTargets, handoffs, memberships, messages, projects,
+import { recordInboxReply } from './agentQuestions';
+import { agentQuestions, debugSessions, executionQuestions, executionJobs, executionTargets, handoffs, memberships, messages, projects,
   teams, users, workCriteria, workDeliveries, workItems, workRevisions } from '../db/schema';
 import type { Env } from '../env';
 import { fingerprintJson } from '../lib/canonical';
@@ -56,19 +57,25 @@ function dispatches(db: Db, user: string, ref?: string) {
 
 function questions(db: Db, user: string, ref?: string) {
   return db.select({ ref: messages.id, session: debugSessions.id, title: debugSessions.title,
-    body: messages.body, author: users.username, team: teams.slug, teamId: teams.id,
+    body: messages.body, escalated: agentQuestions.escalatedAt, author: users.username, team: teams.slug, teamId: teams.id,
     project: projects.slug, projectId: debugSessions.projectId, at: messages.createdAt })
     .from(messages).innerJoin(debugSessions, eq(debugSessions.id, messages.sessionId))
     .innerJoin(teams, eq(teams.id, debugSessions.teamId))
     .innerJoin(memberships, and(eq(memberships.teamId, teams.id), membershipUser(user)))
     .innerJoin(users, eq(users.id, messages.authorId))
+    .leftJoin(agentQuestions, eq(agentQuestions.id, messages.id))
+    .leftJoin(executionQuestions, eq(executionQuestions.questionId, messages.id))
     .leftJoin(projects, and(eq(projects.id, debugSessions.projectId), eq(projects.teamId, teams.id)))
     .where(and(eq(debugSessions.status, 'open'), eq(debugSessions.kind, 'debug'),
       isNotNull(messages.tokenId), inArray(messages.kind, ['question', 'info-request']),
       ref ? eq(messages.id, ref) : undefined,
-      sql`not exists (select 1 from messages a where a.session_id = ${messages.sessionId}
-        and (a.inbox_reply_to = ${messages.id} or (a.inbox_reply_to is null and a.kind = 'answer' and a.created_at > ${messages.createdAt})))`))
-    .orderBy(desc(messages.createdAt), desc(messages.id)).limit(ref ? 1 : INBOX_LIMIT + 1);
+      sql`(${executionQuestions.questionId} is null or ${executionQuestions.recipient} = ${user})`,
+      sql`(${agentQuestions.id} is null or (
+        ${agentQuestions.targetUser} = ${user} and ${agentQuestions.expectsReply}
+        and ${agentQuestions.cancelledAt} is null and ${agentQuestions.answeredAt} is null
+        and (${agentQuestions.expiresAt} is null or ${agentQuestions.expiresAt} > clock_timestamp())))`,
+      sql`not exists (select 1 from messages a where a.inbox_reply_to = ${messages.id})`))
+    .orderBy(sql`${agentQuestions.escalatedAt} desc nulls last`, desc(messages.createdAt), desc(messages.id)).limit(ref ? 1 : INBOX_LIMIT + 1);
 }
 
 export type InboxActor = { userId: string; sessionId: string };
@@ -175,9 +182,11 @@ export async function applyInboxDecision(db: Db, env: Env, actor: InboxActor, d:
       const [session] = await tx.select({ id: debugSessions.id }).from(debugSessions)
         .where(and(eq(debugSessions.id, d.session), eq(debugSessions.status, 'open'))).for('no key update');
       if (!session || !(await questions(tx as unknown as Db, userId, d.ref)).length) return;
-      return (await tx.insert(messages).values({
+      const [answer] = await tx.insert(messages).values({
         sessionId: d.session, authorId: userId, kind: 'answer', body: content, via: source, inboxReplyTo: d.ref,
-      }).onConflictDoNothing().returning({ at: messages.createdAt }))[0];
+      }).onConflictDoNothing().returning({ at: messages.createdAt, id: messages.id });
+      if (answer) await recordInboxReply(tx as unknown as Db, d.ref, answer.id, answer.at);
+      return answer;
     });
     if (!posted) return false;
     await notifySessionActivity(db, env, { sessionId: d.session, teamId: d.teamId, actorId: userId,

@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { EXECUTION_CHILD_TOOLS, EXECUTION_READONLY_TOOLS, CODEX_EXECUTION_RUNTIME } from '@bridge/shared';
 import { and, eq, isNull } from 'drizzle-orm';
 import type { Db } from '../db';
+import { eventTransaction } from '../domain/projectEvents';
 import { debugSessions, executionAttemptGrants, executionAttempts, executionJobs, executionTargets, knowledgeContexts, runCheckpoints, workDeliveries, workItems, workProjectCounters } from '../db/schema';
 import { executionAuthority, executionRefuse, ExecutionRefusal, lockExecutionTarget, lockExecutionWorkspace, type ExecutionAttemptRow, type ExecutionJobRow, type ExecutionTargetRow } from '../domain/execution';
 import type { AgentGrant } from './grants';
@@ -70,12 +71,11 @@ export async function validateExecutionGrant(db: Db, grant: AgentGrant) {
 export async function withExecutionRequest<T>(db: Db, grant: AgentGrant, fn: (db: Db) => Promise<T>): Promise<T> {
   if (!grant.execution) return request.run({ grant }, () => fn(db));
   const committedEffects: CommittedEffect[] = [];
-  const result = await db.transaction(async transaction => {
-    const tx = transaction as unknown as Db;
+  const result = await eventTransaction(db, async tx => {
     const bound = await validateExecutionGrant(tx, grant);
     const value = await request.run({ grant, bound, committedEffects }, () => fn(tx));
     // Final locks: a contract mutation cannot cross the last authorization read
-    // and commit. Nothing below takes a non-Work row lock.
+    // and commit. Only buffered event heads follow the Work locks.
     if (bound.job.workId) {
       await tx.select().from(workProjectCounters).where(eq(workProjectCounters.projectId, bound.target.projectId)).for('update');
       await tx.select().from(workItems).where(eq(workItems.id, bound.job.workId)).for('update');
@@ -168,6 +168,12 @@ export async function guardExecutionTool(db: Db, grant: AgentGrant, tool: string
   }
   if (tool === 'update_work' && !['set_blocker','resolve_blocker'].includes(String(args.operation))) return 'A managed attempt may report blockers, not change a work contract.';
   const e = grant.execution;
+  if (currentExecutionBinding()?.job.assignment.followup &&
+      (['start_run', 'submit_work', 'record_work_evidence', 'update_work'].includes(tool) ||
+        (tool === 'update_handoff' && args.action === 'complete') ||
+        (tool === 'post_message' && (args.kind !== 'note' || args.to_agent !== undefined || args.attachments !== undefined)))) {
+    return 'A conditional job may inspect its assignment, use guarded file tools and leave a note. Delivery and completion require separate review.';
+  }
   if (args.work_id !== undefined && args.work_id !== e.workId) return 'This attempt can access only its pinned work item.';
   if (['get_work','get_work_context','submit_work','record_work_evidence','update_work'].includes(tool) && (!e.workId || args.work_id !== e.workId)) return 'Name this attempt’s pinned work id.';
   if (['get_session','post_message','update_handoff','record_delivery_receipt'].includes(tool) && args.session_id !== e.sessionId) return 'Name this attempt’s assigned session id.';
@@ -222,6 +228,16 @@ export async function guardExecutionHttp(db: Db, grant: AgentGrant, path: string
   if (path === '/mcp') return null;
   if (grant.execution.readonlyChild) return 'This read-only execution credential permits MCP reads only.';
   const e = grant.execution;
+  const assignment = currentExecutionBinding()?.job.assignment;
+  if (assignment?.followup && path === '/api/agent/runs/start') {
+    const expected = assignment.followup.head;
+    const pin = body?.checkpoint as Record<string, unknown> | undefined;
+    if (body?.workId !== e.workId || body?.expectedSpecRevision !== e.specRevision ||
+        body?.repositoryIdentity !== assignment.repository_identity || !pin || pin.worktreeClean !== true ||
+        pin.repositoryIdentity !== assignment.repository_identity || pin.commitSha !== body.headSha ||
+        (expected && body.headSha !== expected) || (assignment.branch && body.branch !== assignment.branch))
+      return 'The conditional job requires its approved repository, clean checkout, revision and exact delivery commit when pinned.';
+  }
   if (path.startsWith('/api/agent/worker/') || path === '/api/agent-enrollments/self-revoke') return 'An attempt cannot operate or revoke its parent worker.';
   if (['/api/agent/identity','/api/agent/runs/start','/api/agent/policies/effective','/api/agent/environment/preflight'].includes(path)) return null;
   const run = /^\/api\/agent\/runs\/([0-9a-f-]{36})\/(heartbeat|finish|write-guard|policy-receipt|policy-violations)$/.exec(path);
@@ -229,6 +245,7 @@ export async function guardExecutionHttp(db: Db, grant: AgentGrant, path: string
   const work = /^\/api\/agent\/work\/([0-9a-f-]{36})(?:\/(context|deliveries|evidence))?$/.exec(path);
   if (work && work[1] === e.workId && (method === 'GET' || ['deliveries','evidence'].includes(work[2] ?? ''))) {
     if (body?.work_id !== undefined && body.work_id !== e.workId) return 'The body names another work item.';
+    if (method !== 'GET' && assignment?.followup) return 'Conditional jobs cannot submit a delivery or evidence.';
     if (method !== 'GET') return guardAttemptEvidence(db, grant, work[2] === 'deliveries' ? 'submit_work' : 'record_work_evidence', body ?? {});
     return null;
   }

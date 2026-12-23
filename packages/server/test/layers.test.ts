@@ -421,6 +421,7 @@ describe('the API surface is additive', () => {
     'post_message',
     'resolve_session',
     'inbox',
+    'update_question',
     'search_past_issues',
     'announce',
     // knowledge hub

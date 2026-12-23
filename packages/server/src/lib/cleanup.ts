@@ -1,10 +1,11 @@
 import { and, count, desc, eq, inArray, isNull, lt, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import { escalateQuietQuestions } from '../domain/agentQuestions';
 import { rowsAffected, type Db } from '../db';
 import {
   activity,
   agentEnrollments,
   agentEvents,
-  projectEvents,
+  eventWebhooks, projectEvents, responseAttempts,
   runTelemetry,
   inboxCallbacks, inboxIntents, inboxPairings,
   agentRuns,
@@ -319,6 +320,11 @@ export async function runCleanupOnce(db: Db, env: Env): Promise<void> {
   for (const table of [inboxCallbacks, inboxIntents, inboxPairings])
     await db.delete(table).where(lt(table.expiresAt, new Date()));
   await db.delete(runTelemetry).where(lt(runTelemetry.recordedAt, new Date(Date.now() - 7 * 86_400_000)));
+  await db.delete(eventWebhooks).where(lt(eventWebhooks.expiresAt, now));
+  // An expired attempt remains a tombstone until its source can no longer
+  // be eligible. It must not silently turn into another model call.
+  await db.update(responseAttempts).set({ state: 'expired', finishedAt: now })
+    .where(and(eq(responseAttempts.state, 'reserved'), lt(responseAttempts.expiresAt, now)));
   await db.delete(projectEvents).where(lt(projectEvents.at, new Date(Date.now() - 7 * 86_400_000)));
   // Closed rate-limit and quota windows carry no information. Missing a sweep
   // costs disk, never correctness: an expired key is simply never read again.
@@ -356,6 +362,7 @@ export function startCleanup(db: Db, env: Env): () => void {
     env.nodeEnv === 'test'
       ? undefined
       : setInterval(() => {
+          escalateQuietQuestions(db).catch(() => console.error('[stma] question sweep failed'));
           flushNotificationsOnce(db, env).catch((err) =>
             console.error('[stma] notification sweep failed:', err),
           );
