@@ -2,7 +2,9 @@ import { answerReferences, type AnswerReference } from '@bridge/shared';
 import { and, desc, eq, gt, inArray, isNotNull, isNull, ne, or, sql, type SQLWrapper } from 'drizzle-orm';
 import type { Db } from '../db';
 import { knowledgeItems as items, knowledgeVersions as versions, projectWorkLog as log,
-  workItems as cards, workRevisions as specs } from '../db/schema';
+  sourceReviews, workItems as cards, workRevisions as specs } from '../db/schema';
+import { fingerprintJson } from '../lib/canonical';
+import { divergent, sourceClaims } from './sourceClaims';
 import { redactSecrets } from '../lib/redact';
 import { authorizeSecurity } from '../lib/securityHooks';
 import type { Agent } from './agentQuestions';
@@ -11,15 +13,17 @@ import { currentKnowledgeFor } from './knowledgeAccess';
 import { currentWorkReport } from './projectWorkLog';
 import { workAccess } from './workAccess';
 
-type Scope = { teamId: string; projectId: string; work: boolean; knowledge: boolean };
-type Match = AnswerReference & { revision: string; rank: number };
+type Scope = { teamId: string; projectId: string; work: boolean; knowledge: boolean;
+  project: { revision: string }; device: { revision: string } };
+type Match = AnswerReference & { revision: string; rank: number; generation?: number };
+type Pair = { work: Match; knowledge: Match; sourceHash: string };
 
 // A bounded lexical lookup, never model-supplied search arguments. Match longer
 // word stems so e.g. tasarım, tasarımının and tasarımlar share a term.
 const common = new Set(('what where when which whose about from with does have should could would please tell ' +
   'current latest application project status this that into there source ' +
   'hangi nasil nerede neden nedir kimdir kimin nereye zaman icin için guncel güncel proje uygulama durumu').split(' '));
-function words(text: string) {
+function words(text: string): string[] {
   return text.replace(/[İı]/g, 'i').toLowerCase().match(/work-[0-9]+|[\p{L}\p{N}]+/gu) ?? [];
 }
 function termsFor(question: string) {
@@ -31,7 +35,13 @@ function termsFor(question: string) {
     .filter(w => (w.length >= 4 || /^(?:api|mcp|ui|ux|qa|ci)$/.test(w)) &&
       w.length <= 64 && !common.has(w) && !w.startsWith('uygulama'))
     .map(w => w.length >= 7 && !/\p{N}/u.test(w) ? w.slice(0, 6) : w);
-  return [...new Set(terms)].slice(0, 8);
+  // A title can say "design source" while the other source uses
+  // "UI SSOT" or "tasarımın ana kaynağı". Expand only explicit design
+  // questions. Never broaden a Work key or a generic application query.
+  const design = !keys.length && (wordsInQuestion.includes('ssot') ||
+    (wordsInQuestion.some(t => /^tasarim|^(?:ui|ux|designs?)$/.test(t)) &&
+      wordsInQuestion.some(t => t === 'source' || t.startsWith('kayna'))));
+  return [...new Set(design ? ['ssot', 'tasari', 'design', ...terms] : terms)].slice(0, 8);
 }
 
 function matching(terms: string[], ...columns: SQLWrapper[]) {
@@ -52,29 +62,53 @@ function safe(text: string) {
     redactSecrets(text) === text;
 }
 
-// A model can pick one of two different numbers in otherwise identical
-// statements. Don't ask it to resolve this detectable cross-source conflict.
-// This deliberately makes no claim about paraphrases or semantic agreement.
-function conflictingValues(matches: Match[]) {
-  const work = new Map<string, Set<string>>();
-  for (const { kind, text } of matches) {
-    if (kind !== 'work_log') continue;
-    for (const line of statements(text)) {
-      const key = line.replace(/\p{N}+/gu, '#');
-      const values = work.get(key) ?? new Set<string>();
-      values.add(line);
-      work.set(key, values);
+// Compare before truncating to three excerpts. A less verbose fact can
+// out-rank a more specific one only after the two have been reconciled.
+async function reconcile(db: Db, scope: Scope, actor: Agent, question: string, candidates: Match[]) {
+  const pairs: Pair[] = [];
+  const facts = new Map(candidates.map(m => [m, sourceClaims(m.text)]));
+  for (const work of candidates.filter(m => m.kind === 'work_log')) {
+    for (const knowledge of candidates.filter(m => m.kind === 'knowledge')) {
+      if (!divergent(facts.get(work)!, facts.get(knowledge)!)) continue;
+      const sourceHash = fingerprintJson([scope.projectId, scope.project.revision, scope.device.revision, question.trim(),
+        actor.tokenId, work.revision, work.text, knowledge.revision, knowledge.generation, knowledge.text]);
+      pairs.push({ work, knowledge, sourceHash });
     }
   }
-  return matches.some(m => m.kind === 'knowledge' && statements(m.text).some(line => {
-    const values = work.get(line.replace(/\p{N}+/gu, '#'));
-    return values && (values.size > 1 || !values.has(line));
-  }));
+  const preferred = new Set<Match>();
+  const excluded = new Set<Match>();
+  const unresolved: Pair[] = [];
+  const decisions: string[] = [];
+  if (pairs.length) {
+    const rows = await db.select({ key: sourceReviews.sourceHash, choice: sourceReviews.choice, id: sourceReviews.id })
+      .from(sourceReviews).where(and(eq(sourceReviews.teamId, scope.teamId), eq(sourceReviews.projectId, scope.projectId),
+        inArray(sourceReviews.sourceHash, pairs.map(p => p.sourceHash)), isNotNull(sourceReviews.decidedAt)));
+    const byKey = new Map(rows.map(r => [r.key, r]));
+    for (const pair of pairs) {
+      const row = byKey.get(pair.sourceHash);
+      if (row?.choice === 'work_log' || row?.choice === 'knowledge') {
+        preferred.add(row.choice === 'work_log' ? pair.work : pair.knowledge);
+        excluded.add(row.choice === 'work_log' ? pair.knowledge : pair.work);
+        decisions.push(row.id);
+      } else unresolved.push(pair);
+    }
+  }
+  const accepted = [...preferred].filter(m => !excluded.has(m));
+  // Multiple decisions cannot jointly support a contradictory result.
+  const ambiguous = accepted.some(a => accepted.some(b => a !== b && divergent(facts.get(a)!, facts.get(b)!)));
+  return { pairs, unresolved, decisions, accepted, conflict: unresolved.length > 0 || ambiguous || (!!pairs.length && !accepted.length) };
 }
 
-function statements(text: string) {
-  return text.toLowerCase().split(/\s*·\s*|[.!?。](?:\s+|$)/u)
-    .filter(s => /\p{N}/u.test(s) && /\p{L}/u.test(s));
+export type AnswerSources = NonNullable<Awaited<ReturnType<typeof answerContext>>>;
+export async function queueSourceReviews(tx: Db, q: { teamId: string; projectId: string; id: string }, pairs: Pair[]) {
+  if (!pairs.length) return;
+  // A second question reuses a live review. Refresh the pointer so a
+  // closed or expired original question cannot strand an unresolved pair.
+  await tx.insert(sourceReviews).values(pairs.slice(0, 12).map(pair => ({
+    projectId: q.projectId, teamId: q.teamId, questionId: q.id, sourceHash: pair.sourceHash,
+    workRevisionId: pair.work.revision, knowledgeVersionId: pair.knowledge.revision,
+  }))).onConflictDoUpdate({ target: [sourceReviews.projectId, sourceReviews.sourceHash], set: { questionId: q.id },
+    setWhere: isNull(sourceReviews.decidedAt) });
 }
 
 /** The answer travels in a shared project thread. Use the intersection of
@@ -88,7 +122,7 @@ export async function answerContext(db: Db, actor: Agent, scope: Scope, question
   if (!terms.length) return;
   const allowed = async (tool: string) => !await authorizeSecurity(db, 'tool', { tool, team_id: teamId, project_id: projectId });
   const matches: Match[] = [];
-  function consider(kind: AnswerReference['kind'], revision: string, lines: string[], title?: string) {
+  function consider(kind: AnswerReference['kind'], revision: string, lines: string[], title?: string, generation?: number) {
     const ranked = lines.map(s => s.trim()).filter(safe).map((text, index) => ({ text, index, rank: score(text, terms) }))
       .sort((a, b) => b.rank - a.rank);
     const best = ranked[0];
@@ -103,7 +137,7 @@ export async function answerContext(db: Db, actor: Agent, scope: Scope, question
       size += 1 + line.text.length;
     }
     const text = heading + selected.sort((a, b) => a.index - b.index).map(s => s.text).join(' ');
-    if (safe(text)) matches.push({ kind, revision, rank: score(text, terms), text });
+    if (safe(text)) matches.push({ kind, revision, generation, rank: score(text, terms), text });
   }
 
   if (work && await workAccess(db, actor, teamId, projectId)) {
@@ -127,7 +161,7 @@ export async function answerContext(db: Db, actor: Agent, scope: Scope, question
   if (knowledge && await allowed('get_knowledge_context') && await currentKnowledgeCredential(db, actor.userId, actor.grant)) {
     // Null reader intentionally excludes restricted items even for an owner
     // or a direct grantee. A workspace audience never grants project access.
-    const rows = await db.select({ id: versions.id, title: versions.title, body: versions.body })
+    const rows = await db.select({ id: versions.id, title: versions.title, body: versions.body, generation: items.generation })
       .from(items).innerJoin(versions, and(eq(versions.id, items.currentVersionId), eq(versions.itemId, items.id),
         eq(versions.teamId, teamId)))
       .where(and(...currentKnowledgeFor(teamId, projectId, true, null),
@@ -137,13 +171,16 @@ export async function answerContext(db: Db, actor: Agent, scope: Scope, question
       .orderBy(desc(versions.publishedAt), desc(versions.id)).limit(12).for('share', { of: items });
     for (const r of rows) {
       const lines = r.body.split(/\r?\n/).flatMap(s => s.length > 480 ? s.split(/(?<=[.!?。])\s+/u) : [s]);
-      consider('knowledge', r.id, lines, r.title);
+      consider('knowledge', r.id, lines, r.title, r.generation);
     }
   }
   if (!matches.length) return;
   const best = matches.sort((a, b) => b.rank - a.rank)[0]!;
   const relevant = matches.filter(m => m.rank * 2 >= best.rank);
-  const chosen = relevant.slice(0, 3);
-  return { conflict: conflictingValues(relevant), revisions: chosen.map(m => m.revision),
+  const result = await reconcile(db, scope, actor, question, matches);
+  // Only replay the strongest approved excerpt, even when equivalent
+  // reports were independently reviewed. Never let a model choose again.
+  const chosen = result.accepted.length ? result.accepted.slice(0, 1) : relevant.slice(0, 3);
+  return { ...result, revisions: chosen.map(m => [m.revision, m.generation ?? null]),
     context: answerReferences.parse(chosen.map(({ kind, text }) => ({ kind, text }))) };
 }

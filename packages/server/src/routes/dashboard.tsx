@@ -1,4 +1,7 @@
 import { uuidParams } from '../lib/uuidParams';
+import { parseCountry } from '../lib/countries';
+import { CountryField } from '../ui/CountryField';
+import { accountCountry, setAccountCountry } from '../lib/accountCountry';
 import { randomUUID } from 'node:crypto';
 import { accountDeleted, beforeAccountDeletion, membershipUser } from '../lib/securityHooks';
 import { ACTIVE_AGENT_RUN_STATUSES } from '@bridge/shared';
@@ -11,6 +14,9 @@ import type { Context } from 'hono';
 import type { Db } from '../db';
 import {
   activity,
+  userCountries,
+  inboxPushDevices,
+  accountTestLabels,
   authCodes,
   agentEvents,
   agentInstallations,
@@ -3860,6 +3866,7 @@ const PlanCard = ({ user, plans, beta }: { user: User; plans: WorkspacePlans; be
 
 const AccountPage = (props: {
   user: User;
+  country: string | null;
   confirmByEmail: boolean;
   support: string;
   sessions: BrowserSession[];
@@ -4094,6 +4101,13 @@ const AccountPage = (props: {
 
       {security ? <AuthenticatorCard {...security} /> : null}
 
+      {!user.isTest ? (
+        <form method="post" action="/app/account/country" class="card card-pad">
+          <CountryField code={props.country} />
+          <button class="btn" type="submit">Save country or region</button>
+        </form>
+      ) : null}
+
       {/*
        * "Signed out everywhere" was a claim with no screen behind it. Somebody
        * who suspects their account has been taken over needs to see where it is
@@ -4216,6 +4230,7 @@ dashboardRoutes.get('/app/account', async (c) => {
   return c.html(
     <AccountPage
       user={user}
+      country={user.isTest ? null : await accountCountry(c.get('db'), user.id)}
       confirmByEmail={c.get('env').twoFactor}
       support={c.get('env').supportEmail}
       sessions={await sessionsFor(c.get('db'), user.id, currentSessionId(c))}
@@ -4241,6 +4256,16 @@ dashboardRoutes.get('/app/account', async (c) => {
 });
 
 // ---------------------------------------------------------------- account
+
+dashboardRoutes.post('/app/account/country', async (c) => {
+  const user = c.get('user');
+  if (!user) return loginRedirect(c);
+  if (user.isTest) return c.notFound();
+  const code = parseCountry((await c.req.parseBody({ all: true })).country);
+  if (code === undefined) return accountBack(c, 'Choose a country or region from the list.');
+  if (!await setAccountCountry(c.get('db'), user.id, code)) return c.notFound();
+  return accountBack(c, code ? 'Country or region saved.' : 'Country or region cleared.', true);
+});
 
 /**
  * Where the address forms answer: Account, or the invitation they were sent
@@ -4861,6 +4886,10 @@ dashboardRoutes.post('/app/account/delete', async (c) => {
     await tx.delete(policyReceipts).where(inArray(policyReceipts.runId, myRunIds));
     await tx.delete(agentRuns).where(inArray(agentRuns.installationId, myInstallIds));
     await tx.delete(agentInstallations).where(eq(agentInstallations.userId, user.id));
+    await tx.delete(userCountries).where(eq(userCountries.userId, user.id));
+    await tx.delete(inboxPushDevices).where(eq(inboxPushDevices.userId, user.id));
+    await tx.delete(accountTestLabels).where(eq(accountTestLabels.userId, user.id));
+    await tx.update(accountTestLabels).set({ actorId: null }).where(eq(accountTestLabels.actorId, user.id));
     await tx
       .update(users)
       .set({

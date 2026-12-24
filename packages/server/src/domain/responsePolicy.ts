@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { and, eq, gt, gte, inArray, isNull, or, sql } from 'drizzle-orm';
 import type { Db } from '../db';
-import { agentInstallations, executionTargets, memberships, responseAttempts as attempts, responsePolicies as policies,
+import { agentInstallations, checkpointShares, executionTargets, memberships, responseAttempts as attempts, responsePolicies as policies,
   teams, tokens } from '../db/schema';
 import { effectiveLimits } from '../lib/entitlements';
 import { isCanonicalUuid } from '../lib/ids';
-import { authorizeSecurity, criticalAudit, membershipUser } from '../lib/securityHooks';
+import { authorizeSecurity, criticalAudit, membershipUser, withSecurityPrincipal } from '../lib/securityHooks';
 import { activeConnection, escalateQuestion, mayParticipate, type Agent } from './agentQuestions';
+import { agentPrincipal } from './workTypes';
 import { takesWork } from './companions';
 import { lockExecutionWorkspace } from './execution';
 
@@ -55,7 +56,7 @@ export async function setResponsePolicy(db: Db, project: Scope, userId: string, 
       !(await responseDevices(tx, project, userId)).some(device => device.id === subject) ||
       !await activeConnection(tx, { teamId: project.teamId, projectId: project.id }, userId, subject)) return false;
     const settings = { questions: form.questions === 'yes', reviews: form.reviews === 'yes', environment: form.environment === 'yes',
-      workContext: form.workContext === 'yes', knowledgeContext: form.knowledgeContext === 'yes' };
+      checkpointContext: form.checkpointContext === 'yes', workContext: form.workContext === 'yes', knowledgeContext: form.knowledgeContext === 'yes' };
     const parse = (field: unknown, max: number) => typeof field === 'string' && /^[1-9]\d{0,5}$/.test(field) &&
       Number(field) <= max ? Number(field) : 0;
     const perHour = parse(form.perHour, 100);
@@ -66,7 +67,7 @@ export async function setResponsePolicy(db: Db, project: Scope, userId: string, 
       const limits = await effectiveLimits(tx, account.team);
       if (form.confirm !== 'yes' || limits.readOnly || !limits.governance || limits.fleet !== 'full' ||
           !(settings.questions || settings.reviews || settings.environment) ||
-          (!settings.questions && (settings.workContext || settings.knowledgeContext)) ||
+          (!settings.questions && (settings.workContext || settings.knowledgeContext || settings.checkpointContext)) ||
           !perHour || !perDay || (form.mode !== 'calls' && (form.mode !== 'cost' || !attemptCents ||
           !dailyCents || attemptCents > dailyCents))) return false;
     }
@@ -78,6 +79,12 @@ export async function setResponsePolicy(db: Db, project: Scope, userId: string, 
       await tx.insert(policies).values({ projectId: project.id, subject, ...values })
         .onConflictDoUpdate({ target: [policies.projectId, policies.subject], set: values });
     }
+    // The grant also pins both policy revisions. Retire invalid grants
+    // so editing a policy cannot leave a misleading live share in the UI.
+    if (old) await tx.update(checkpointShares).set({ revokedAt: change.updatedAt }).where(and(
+      eq(checkpointShares.projectId, project.id), isNull(checkpointShares.revokedAt),
+      gt(checkpointShares.expiresAt, change.updatedAt),
+      subject === 'project' ? undefined : eq(checkpointShares.target, subject)));
     const cancelled = await tx.update(attempts).set({ state: 'cancelled', finishedAt: change.updatedAt })
       .where(and(eq(attempts.projectId, project.id), eq(attempts.state, 'reserved'),
         subject === 'project' ? undefined : eq(attempts.installationId, subject)))
@@ -111,9 +118,30 @@ export async function responseAuthority(db: Db, actor: Agent, mode: ResponseMode
   if (runtime === 'codex' && caps.length) return;
   const reservation = runtime === 'local' ? 0 : caps.length ? Math.min(...caps) : null;
   return { project, device, projectId, installationId, teamId, reservation,
+    checkpoint: mode === 'questions' && project.checkpointContext && device.checkpointContext,
     work: mode === 'questions' && project.workContext && device.workContext,
     knowledge: mode === 'questions' && project.knowledgeContext && device.knowledgeContext,
     since: new Date(Math.max(project.updatedAt.getTime(), device.updatedAt.getTime())) };
+}
+
+/** Replay only the read-side authorization of a connected responder.
+ * A browser approval still runs under the original human principal. */
+export async function inspectResponder<T>(db: Db, scope: { teamId: string; projectId: string }, userId: string,
+  installationId: string, inspect: (actor: Agent, auth: NonNullable<Awaited<ReturnType<typeof responseAuthority>>>) => Promise<T>) {
+  const target = await activeConnection(db, scope, userId, installationId);
+  if (!target || target.token.scope !== 'project') return;
+  const runtime = target.installation.clientType;
+  if (runtime !== 'codex' && runtime !== 'claude-code') return;
+  const { teamId, projectId } = scope;
+  const actor = agentPrincipal(userId, { scope: 'project', teamId, projectId, accessMode: 'standard',
+    tokenId: target.token.id, installationId, clientType: runtime,
+    installationName: target.installation.name, teamName: null, teamSlug: null, projectName: null, projectSlug: null,
+    companionInstallationId: null, deviceLabel: null });
+  return withSecurityPrincipal({ userId, tokenId: target.token.id, teamId, projectId,
+    path: '/api/agent/responses', method: 'POST' }, async () => {
+    const auth = await responseAuthority(db, actor, 'questions', runtime);
+    if (auth) return inspect(actor, auth);
+  });
 }
 
 export async function responseUsage(db: Db, projectId: string, installationId?: string, now = new Date()) {

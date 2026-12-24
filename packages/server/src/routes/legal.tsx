@@ -36,8 +36,8 @@ export const legalRoutes = new Hono<AppEnv>();
  * that promised less is not a material change either.
  */
 const TERMS_EFFECTIVE = '6 November 2026';
-// Optional project Azure keys and the separate estimated-cost ledger.
-const PRIVACY_EFFECTIVE = '6 November 2026';
+// Voluntary country, internal test labels and opt-in Inbox notifications.
+const PRIVACY_EFFECTIVE = '24 December 2026';
 const SUPPORT = 'support@stma.ai';
 const PRIVACY = 'gdpr@matteai.com';
 /**
@@ -937,7 +937,10 @@ const privacySections = (): Section[] => [
             username taken from your email address, which the members of your workspaces see; a
             display name and avatar if you sign in with GitHub; when you confirmed your email address;
             which beta wave you signed up through where a code was used, never the access code
-            itself; and when the account was created.
+            itself, and when the account was created. If you choose a country or region, service
+            operators can see it for regional reporting. You can change it or remove it on the
+            Account page. We do not infer this field from your IP address. Operators may also label
+            internal test accounts for reporting. Label changes retain the operator and time.
           </li>
           <li>
             <b>Sign-in with GitHub</b>, only where it is offered: your GitHub user ID, login, name,
@@ -1008,6 +1011,10 @@ const privacySections = (): Section[] => [
           <li>
             <b>Notification data:</b> your email notification settings, a personal Slack or Discord
             webhook address if you add one, and a record of each notification's delivery.
+            If you enable Inbox alerts, we store your browser's push subscription encrypted,
+            a fingerprint of the endpoint and a link to your signed-in session. Your browser's
+            push service receives the destination and an encrypted reference to a pending
+            decision. The alert displays generic text. Open Inbox to view the current item.
           </li>
           <li>
             <b>Billing data</b>, for paid plans: Stripe customer and subscription identifiers, the
@@ -1123,7 +1130,7 @@ const privacySections = (): Section[] => [
               'Contract or legitimate interests, Art. 5(2)(c) and (f)',
             ],
             [
-              'Operating and improving the Service: error records, load and usage statistics, records of plan and membership changes',
+              'Operating and improving the Service, including error records, load and usage statistics, optional regional reporting, internal test classification and records of plan and membership changes',
               'Legitimate interests, Art. 6(1)(f)',
               'Legitimate interests, Art. 5(2)(f)',
             ],
@@ -1269,11 +1276,15 @@ const privacySections = (): Section[] => [
           rows={[
             [
               'Account data',
-              'Until you delete your account. Your email address, password hash, username, name, avatar and GitHub link are then erased; the rest of the record is kept so that what you contributed stays attributed to a deleted account',
+              'Until you delete your account. Your email address, password hash, username, name, avatar, country or region and GitHub link are then erased. You can clear the country or region earlier. We retain the latest 30 internal test label changes until the labelled account is deleted. If an operator deletes their account, we remove their identity from these records. We retain a record of the deleted account for attribution of contributions.',
             ],
             [
               'Browser sessions, with the browser description and IP address stored with them',
               'Until you sign out or end them, and at most 30 days after sign-in',
+            ],
+            [
+              'Optional Inbox alerts',
+              'Turn alerts off in Inbox to remove the subscription. Delivery stops when your session ends or the subscription expires, within 30 days of enrollment. Routine cleanup removes inactive subscriptions and delivery references older than two days. Deleting your account removes its subscriptions.',
             ],
             ['One-time sign-in and reset codes', 'Valid for 10 minutes; deleted an hour after they expire'],
             [
@@ -1494,6 +1505,8 @@ const privacySections = (): Section[] => [
           ]}
         />
         <P>
+          If you enable Inbox alerts, your browser registers a service worker for Inbox.
+          It opens the signed-in decision page and does not cache the decision.
           Your browser's session storage also keeps one setting, <code>stma-frozen</code>, which
           remembers whether you paused a live page from refreshing; it never leaves your browser.
           Cloudflare, which sits in front of stma.ai, may set a strictly necessary cookie of its own

@@ -400,6 +400,44 @@ can incur charges. A file-editing follow-up needs separate, time-limited worker 
 See [setup and limits](packages/cli/README.md#listening-for-project-events) and
 [delivery and recovery](PRODUCT_FLOWS.md#receiving-updates-and-making-decisions).
 
+### When the sources disagree
+
+Suppose published Knowledge says the design source is Figma and a later Work
+report says the team moved it to Canva. With both sources enabled, STMA can
+recognize that direct conflict and hold the reply before a model call. In
+**Inbox**, a workspace owner can compare the reports, choose one, distinguish
+their scopes or leave the question open. A separate confirmation can publish
+an eligible single fact as the next Knowledge version. Work history stays intact.
+Use a clear statement such as “Design source of truth is Canva.” A Turkish
+report that the team recorded the UI source of truth in Canva also qualifies.
+Recognition covers specific English and Turkish forms. Review ambiguous
+cases yourself.
+
+To relay only owner decisions and explicitly shared checkpoints without a model
+key, run this on a matching Codex connection. Use `claude-code` for Claude Code.
+
+```sh
+stma bridge --profile PROFILE_ID --respond codex --reviewed-only --questions --question-context --checkpoint-context
+```
+
+A repeated question can receive the exact approved excerpt while the sources
+and access remain current. To share a test summary, enable checkpoint sharing
+in both permissions, pick a requesting agent and a live run, then choose up to
+30 minutes. The requester sends `@checkpoint RUN_UUID` in an addressed question.
+Everyone in the thread can read the reply. A newer checkpoint ends the grant.
+
+### What a connection has done
+
+In **People**, open a member to compare granted access with retained STMA
+activity and optional client-reported tool results. Workspace owners can
+inspect members, and others can inspect their own access. A missing signal
+stays unknown. Use `stma env skills` for a local review of skill files and
+`stma worktree review --base FULL_START_COMMIT` to inspect changes before cleanup.
+
+In **Inbox**, opt in to decision alerts on a supported browser. Notifications
+use generic text. Open the signed-in page to see the current action. See the
+[server settings](packages/server/README.md#decision-alerts) for HTTPS and key requirements.
+
 ## What's here today
 
 Public beta. This section documents the current source contract; a capability is not available on
@@ -1377,6 +1415,17 @@ last successful browser sign-in, memberships and workspace plan. Usage windows c
 7, 30 or 90 days of retained event counts; they do not measure hours worked or model spend.
 Existing accounts without a recorded new sign-in show “Not recorded”. Agent activity does
 not update the browser sign-in timestamp.
+
+Users can optionally select a country or region during browser signup or on Account and
+clear it later. The directory shows self-reported countries, with missing values grouped
+as Unknown. Select **Hide tests** or **Tests only**, then combine country, signup date,
+agent installation, activity and membership filters. Expand the country list to see
+the remaining regions. Counts cover every page and reflect the other active filters.
+
+**Mark test** labels an existing internal account as QA, demo or automation. The label is
+reversible and changes reporting only. Signing in, workspace roles, quotas and billing stay
+the same. Isolated test identities always count as tests. Use **Hide test activity** on
+`/admin/usage` to exclude attributed test events from the eight activity totals.
 
 Plans belong to workspaces. Operators can change the base plan, manage complimentary
 grants and adjust each person's workspace role, with existing access and ceiling history.

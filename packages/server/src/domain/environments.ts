@@ -37,6 +37,9 @@ export async function setEnvironmentBaseline(
   if ('error' in projectResult) return { error: projectResult.error } as const;
   const snapshot = snapshotSchema.parse(input.snapshot);
   if (snapshot.agentSurface?.coverage === 'partial') return { error: 'Record a complete agent surface before promoting it.' } as const;
+  if (snapshot.agentSurface?.items.some(i => i.skill && (i.skill.issues.length > 0 ||
+      !['not_provided', 'verified_clear'].includes(i.skill.scan))))
+    return { error: 'Review skill findings and any supplied scan before setting a baseline.' } as const;
   await db
     .update(environmentBaselines)
     .set({ active: false })
@@ -145,12 +148,14 @@ export async function environmentPreflight(
     .filter((section) => section.section === 'lockfiles')
     .some((section) => section.entries.some((entry) => entry.kind !== 'only_b'));
   const toolDrift = differences?.sections.some((section) => section.section === 'TOOL_DEF_DRIFT');
-  const critical = violatesPolicy || lockfileBreak || toolDrift;
+  const skills = (snapshot.agentSurface?.items ?? []).filter(i => i.kind === 'skill');
+  const skillFindings = skills.flatMap(i => [...i.skill!.issues, ...(
+    ['verified_flagged', 'expired', 'unverified'].includes(i.skill!.scan) ? [i.skill!.scan] : [])]);
+  const flagged = skillFindings.includes('verified_flagged');
+  const critical = violatesPolicy || lockfileBreak || toolDrift || flagged;
   const status: EnvironmentCheckStatus = !differences
-    ? violatesPolicy
-      ? 'critical'
-      : 'no_baseline'
-    : differences.identical && !violatesPolicy
+    ? critical ? 'critical' : skillFindings.length ? 'warning' : 'no_baseline'
+    : differences.identical && !critical && !skillFindings.length
       ? 'ok'
       : critical
         ? 'critical'
@@ -163,6 +168,7 @@ export async function environmentPreflight(
     ...(snapshot.agentSurface ? { surface: {
       fingerprint: fingerprintJson(snapshot.agentSurface),
       coverage: snapshot.agentSurface.coverage,
+      ...(snapshot.agentSurface.skillInventory && { skills: { count: skills.length, findings: [...new Set(skillFindings)] } }),
       drift: (differences?.sections ?? []).map((section) => section.section).filter((key) => /^[A-Z]/.test(key)),
     } } : {}),
     policyViolations,
@@ -206,6 +212,7 @@ export function preflightSummary(result: PreflightResult): string {
     // should not imply it was.
     parts.push('env var names not reported');
   }
+  if (result.surface?.skills?.findings.length) parts.push('skill review · ' + result.surface.skills.findings.join(', '));
   const sections = (result.differences?.sections ?? []).filter(
     (section) => section.entries.length > 0,
   ).sort((a, b) => Number(/^[A-Z]/.test(b.section)) - Number(/^[A-Z]/.test(a.section)));

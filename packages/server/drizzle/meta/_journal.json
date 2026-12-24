@@ -512,6 +512,20 @@
       "when": 1797981978617,
       "tag": "0073_scoped_answer_context",
       "breakpoints": true
+    },
+    {
+      "idx": 74,
+      "version": "7",
+      "when": 1798023717131,
+      "tag": "0074_admin_account_directory",
+      "breakpoints": true
+    },
+    {
+      "idx": 75,
+      "version": "7",
+      "when": 1798064484096,
+      "tag": "0075_review_sources_and_share_checkpoints",
+      "breakpoints": true
     }
   ]
 }

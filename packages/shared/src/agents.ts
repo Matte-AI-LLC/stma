@@ -9,7 +9,7 @@ export function hasResponseContent(text: string) {
 
 /** Only these short excerpts may cross the one-turn provider boundary. */
 export const answerReferences = z.array(z.strictObject({
-  kind: z.enum(['work_log', 'work', 'knowledge']),
+  kind: z.enum(['work_log', 'work', 'knowledge', 'checkpoint']),
   text: z.string().min(1).max(480).refine(hasResponseContent),
 })).min(1).max(3);
 

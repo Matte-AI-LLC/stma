@@ -3,7 +3,9 @@ import { and, eq, isNotNull } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
-import { users } from '../db/schema';
+import { userCountries, users } from '../db/schema';
+import { parseCountry } from '../lib/countries';
+import { CountryField } from '../ui/CountryField';
 import type { Db } from '../db';
 import {
   exchangeGithubCode,
@@ -355,6 +357,7 @@ authRoutes.get('/signup', async (c) => {
                 />
                 <span class="help">At least 8 characters.</span>
               </div>
+              <CountryField />
               <button class="btn btn-primary" style="width:100%;height:44px" type="submit">
                 Create account
               </button>
@@ -387,7 +390,7 @@ authRoutes.get('/signup', async (c) => {
 authRoutes.post('/auth/local/signup', async (c) => {
   const env = c.get('env');
   if (!env.localAuth) return c.notFound();
-  const body = await c.req.parseBody();
+  const body = await c.req.parseBody({ all: true });
   const email = normalizeEmail(body.email);
   const password = typeof body.password === 'string' ? body.password : '';
   const next = sanitizeNext(typeof body.next === 'string' ? body.next : undefined);
@@ -426,6 +429,8 @@ authRoutes.post('/auth/local/signup', async (c) => {
     return back('Password must be 8-128 characters.');
   }
   const db = c.get('db');
+  const country = parseCountry(body.country ?? '');
+  if (country === undefined) return back('Choose a country or region from the list.');
   const taken = 'An account with that email already exists — sign in instead.';
   if (!(await emailIsFree(db, email))) {
     logLine({ evt: 'auth', a: 'signup_fail', em: maskEmail(email), why: 'taken' });
@@ -433,12 +438,11 @@ authRoutes.post('/auth/local/signup', async (c) => {
   }
   let user: User;
   try {
-    const inserted = await db
-      .insert(users)
-      .values({
-        username: await usernameFromEmail(db, email, (name) => reservedUsername(env, name)),
-        email,
-        passwordHash: await hashPassword(password),
+    const username = await usernameFromEmail(db, email, (name) => reservedUsername(env, name));
+    const passwordHash = await hashPassword(password);
+    user = await db.transaction(async (tx) => {
+      const [created] = await tx.insert(users).values({
+        username, email, passwordHash,
         // The cohort, on the row, in the same statement that creates the
         // account. It used to reach one log line and nowhere else, and a log
         // with thirty days of retention cannot answer which wave a workspace
@@ -446,9 +450,10 @@ authRoutes.post('/auth/local/signup', async (c) => {
         // code the operator named nothing, a marker that is not a label —
         // never the code, which is the rule this whole file is built around.
         signupCohort: cohortOf(verdict),
-      })
-      .returning();
-    user = inserted[0]!;
+      }).returning();
+      if (country) await tx.insert(userCountries).values({ userId: created!.id, countryCode: country });
+      return created!;
+    });
   } catch {
     // Lost the race on the unique email (or username) index.
     logLine({ evt: 'auth', a: 'signup_fail', em: maskEmail(email), why: 'taken' });

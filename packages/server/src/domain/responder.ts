@@ -9,7 +9,8 @@ import { hitCounter } from '../lib/counters';
 import { redactSecrets } from '../lib/redact';
 import { authorizeSecurity } from '../lib/securityHooks';
 import { activeConnection, completeQuestion, escalateQuestion, questionState, type Agent, type Question } from './agentQuestions';
-import { answerContext } from './answerContext';
+import { answerContext, queueSourceReviews } from './answerContext';
+import { sharedCheckpoint } from './checkpointShares';
 import { lockExecutionWorkspace } from './execution';
 import { changePeerReview, peerQueue, peerReport } from './peerReviews';
 import { publishProjectEvent } from './projectEvents';
@@ -25,7 +26,8 @@ const machine = z.strictObject({
 });
 export const responseCommand = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('reserve'), subject_id: uuid, kind: z.enum(['questions', 'reviews', 'environment']),
-    runtime: z.enum(['claude-code', 'codex', 'local']), question_context: z.literal(true).optional() }),
+    runtime: z.enum(['claude-code', 'codex', 'local']), question_context: z.literal(true).optional(),
+    checkpoint_context: z.literal(true).optional(), reviewed_only: z.literal(true).optional() }),
   z.strictObject({ action: z.literal('check'), ...proof }),
   z.strictObject({ action: z.literal('finish'), ...proof,
     result: z.discriminatedUnion('kind', [
@@ -43,7 +45,7 @@ type Authority = NonNullable<Awaited<ReturnType<typeof responseAuthority>>>;
 
 // The child gets text or one bounded review packet. Only the local controller
 // sees the returned lease. The model has no STMA credential or tool surface.
-async function source(tx: Db, actor: Agent, auth: Authority, kind: ResponseMode, id: string, withContext: boolean, attempt?: string) {
+async function source(tx: Db, actor: Agent, auth: Authority, kind: ResponseMode, id: string, withContext: boolean, checkpoints: boolean, attempt?: string) {
   const { teamId, projectId, installationId, since } = auth;
   if (kind === 'reviews') {
     if (await authorizeSecurity(tx, 'tool', { tool: 'get_peer_review', project_id: projectId })) return;
@@ -73,34 +75,48 @@ async function source(tx: Db, actor: Agent, auth: Authority, kind: ResponseMode,
   // A runtime measurement has no reason to see the user's prose.
   if (kind === 'environment') return { kind, row: row.q, packet: { fields: ['platform', 'arch', 'node'] },
     hash: fingerprintJson(inputs) } as const;
-  if (withContext && await authorizeSecurity(tx, 'tool', { tool: 'post_message', session_id: thread.id })) return;
-  const refs = withContext ? await answerContext(tx, actor, auth, row.text) : undefined;
-  return { kind, row: row.q, conflict: refs?.conflict, packet: { question: row.text, ...(refs && { context: refs.context }) },
-    hash: fingerprintJson(refs ? [...inputs, refs] : inputs) } as const;
+  const requested = /^\s*@checkpoint\b/i.test(row.text);
+  if (requested && !checkpoints) return; // An older listener must not consume the request.
+  if ((withContext || requested) && await authorizeSecurity(tx, 'tool', { tool: 'post_message', session_id: thread.id })) return;
+  const share = requested && auth.checkpoint ? await sharedCheckpoint(tx, row.q, row.text) : undefined;
+  const refs = !requested && withContext ? await answerContext(tx, actor, auth, row.text) : undefined;
+  const context = share ? [{ kind: 'checkpoint' as const, text: share.text }] : refs?.context;
+  return { kind, row: row.q, sources: refs, share, unavailable: requested && !share,
+    packet: { question: row.text, ...(context && { context }) },
+    hash: fingerprintJson(share ? [...inputs, share.id, share.text] : refs ? [...inputs, refs] : inputs) } as const;
 }
 
 async function reserve(tx: Db, actor: Agent, input: Extract<Action, { action: 'reserve' }>) {
   const { kind, subject_id: id, runtime } = input;
   const auth = await responseAuthority(tx, actor, kind, runtime);
   if (!auth) return denied;
-  if (input.question_context && kind !== 'questions') return denied;
-  if (!await withinAllowance(tx, auth, new Date())) return { error: 'Response allowance exhausted.' };
-  const candidate = await source(tx, actor, auth, kind, id, !!input.question_context);
+  if ((input.question_context || input.checkpoint_context || input.reviewed_only) && kind !== 'questions') return denied;
+  if (input.reviewed_only && !input.question_context && !input.checkpoint_context) return denied;
+  const candidate = await source(tx, actor, auth, kind, id, !!input.question_context, !!input.checkpoint_context);
   if (!candidate) return denied;
-  if (candidate.kind === 'questions' && candidate.conflict) {
+  if (candidate.kind === 'questions' && (candidate.unavailable || candidate.sources?.conflict)) {
+    if (candidate.sources?.conflict) await queueSourceReviews(tx, candidate.row, candidate.sources.unresolved);
     await escalateQuestion(tx, candidate.row.id);
     return denied;
   }
   const now = new Date();
+  const share = candidate.kind === 'questions' ? candidate.share : undefined;
+  const reviewed = candidate.kind === 'questions' && candidate.sources?.decisions.length && candidate.packet.context?.length === 1;
+  // A listener without a provider may signal a conflict for review.
+  // Leave any ordinary question available to another listener or a person.
+  if (input.reviewed_only && !share && !reviewed) return denied;
+  const reservation = share || reviewed ? 0 : auth.reservation;
+  if (!await withinAllowance(tx, { ...auth, reservation }, now)) return { error: 'Response allowance exhausted.' };
   const lease = randomHex(32);
-  const expires = new Date(Math.min(now.getTime() + 120_000,
+  const expires = new Date(Math.min(now.getTime() + 120_000, share?.expiresAt.getTime() ?? Infinity,
     candidate.kind === 'reviews' ? Infinity : candidate.row.expiresAt?.getTime() ?? Infinity));
   if (expires.getTime() <= now.getTime()) return denied;
   const [attempt] = await tx.insert(attempts).values({ projectId: auth.projectId, installationId: auth.installationId,
     tokenId: actor.grant.tokenId, kind, subjectId: id, sourceHash: candidate.hash,
+    checkpointShareId: share?.id,
     withContext: candidate.kind === 'questions' && !!candidate.packet.context,
     projectRevision: auth.project.revision, deviceRevision: auth.device.revision, leaseHash: sha256hex(lease),
-    runtime, reservedCents: auth.reservation, startedAt: now, expiresAt: expires,
+    runtime, reservedCents: reservation, startedAt: now, expiresAt: expires,
   }).onConflictDoNothing().returning();
   if (!attempt) return denied;
   if (candidate.kind !== 'reviews') {
@@ -111,15 +127,15 @@ async function reserve(tx: Db, actor: Agent, input: Extract<Action, { action: 'r
       { userId: q.senderUser, installationId: q.sender });
   }
   return { profile, attempt_id: attempt.id, lease, expires_at: expires, kind, runtime, packet: candidate.packet,
-    max_turns: 1, reserved_cents: auth.reservation };
+    ...(reviewed ? { reviewed_excerpt: true } : {}), max_turns: 1, reserved_cents: reservation };
 }
 
 async function finishAnswer(tx: Db, actor: Agent, q: Question,
-  result: Extract<Extract<Action, { action: 'finish' }>['result'], { kind: 'questions' | 'environment' }>, reference?: AnswerReference) {
+  result: Extract<Extract<Action, { action: 'finish' }>['result'], { kind: 'questions' | 'environment' }>, reference?: AnswerReference, approved = false) {
   if (await authorizeSecurity(tx, 'tool', { tool: 'post_message', session_id: q.sessionId }) ||
       (await hitCounter(tx, 'loop', q.sessionId + ':' + actor.userId, 3600_000, 20)).exceeded) return false;
-  const labels = { work_log: 'Work log (agent report)', work: 'Work card', knowledge: 'Knowledge (published)' };
-  const attribution = reference ? '\n\nSource · ' + labels[reference.kind] : '';
+  const labels = { checkpoint: 'Checkpoint (agent report)', work_log: 'Work log (agent report)', work: 'Work card', knowledge: 'Knowledge (published)' };
+  const attribution = reference ? '\n\nSource · ' + labels[reference.kind] + (approved ? ' · owner decision' : '') : '';
   const body = result.kind === 'questions' ? redactSecrets(result.answer) + attribution :
     'Reported runtime · ' + result.machine.platform + ' ' + result.machine.arch + ' · Node ' + result.machine.node;
   const [answer] = await tx.insert(messages).values({ authorId: actor.userId, tokenId: actor.tokenId,
@@ -145,14 +161,16 @@ export async function respond(db: Db, actor: Agent, input: Action) {
     if (a.state !== 'reserved') return digest && a.resultHash === digest ? { ok: true, replayed: true } : denied;
     if (a.expiresAt <= new Date()) {
       await tx.update(attempts).set({ state: 'expired', finishedAt: new Date() }).where(eq(attempts.id, a.id));
+      if (a.checkpointShareId) await escalateQuestion(tx, a.subjectId);
       return denied;
     }
-    const candidate = await source(tx, actor, auth, kind, a.subjectId, a.withContext, a.id);
+    const candidate = await source(tx, actor, auth, kind, a.subjectId, a.withContext, !!a.checkpointShareId, a.id);
     if (!candidate || a.expiresAt <= new Date()) return denied;
     if (candidate.hash !== a.sourceHash) {
       // A new revision or narrower audience invalidates the whole turn.
       if (a.withContext && candidate.kind === 'questions') {
         await tx.update(attempts).set({ state: 'cancelled', finishedAt: new Date() }).where(eq(attempts.id, a.id));
+        if (candidate.sources?.conflict) await queueSourceReviews(tx, candidate.row, candidate.sources.unresolved);
         await escalateQuestion(tx, candidate.row.id);
       }
       return denied;
@@ -176,9 +194,12 @@ export async function respond(db: Db, actor: Agent, input: Action) {
         if (result.reference !== undefined) {
           reference = candidate.packet.context?.[result.reference];
           if (!reference || !supportedAnswerValues(candidate.packet.question, result.answer, reference.text)) return denied;
+          if (reference.kind === 'checkpoint' && reference.text !== result.answer) return denied;
+          if (candidate.sources?.decisions.length && reference.text !== result.answer) return denied;
         } else if (a.withContext) return denied;
       }
-      if (!await finishAnswer(tx, actor, candidate.row, result, reference)) return denied;
+      if (!await finishAnswer(tx, actor, candidate.row, result, reference,
+        candidate.kind === 'questions' && !!candidate.sources?.decisions.length)) return denied;
     } else return denied;
     await tx.update(attempts).set({ resultHash: digest, state: result.kind === 'needs_human' ? 'needs_human' : 'completed',
       finishedAt: new Date(), reportedCents: input.cost_cents, reportedTokens: input.tokens }).where(eq(attempts.id, a.id));

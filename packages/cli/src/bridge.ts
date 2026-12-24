@@ -82,7 +82,8 @@ export async function runBridge(o: BridgeOptions) {
       const scope = page.project_id + '/' + page.installation_id;
       if (identity && identity !== scope) throw new LostAccess();
       identity = scope;
-      if ((o.responder && o.responder.runtime !== page.client) || (page.paired && (o.responder || o.shareRuntime)))
+      if ((o.responder && o.responder.runtime !== page.client) || (o.reviewedOnly && o.reviewedOnly !== page.client) ||
+          (page.paired && (o.responder || o.reviewedOnly || o.shareRuntime)))
         throw new LostAccess();
       for (const row of page.pending) {
         const hint = safeHint(row.kind === 'answer' ? 'question.answered' : row.kind === 'note' ? 'message.posted' :

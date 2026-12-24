@@ -1726,9 +1726,31 @@ restricted, expired and review-due records stay out, even for a recipient with
 personal read access. A question about a specific Work key uses the exact key.
 
 A block of facts after a question mark on a new line keeps the message-only
-path. Different numbers in identically worded statements across Work reports
-and Knowledge trigger human review before a model reservation. Other forms
-of disagreement can still require human judgment.
+path. Before taking the top three excerpts, STMA compares authorized Work log
+and Knowledge matches. It can recognize different numbers in the same frame,
+conflicting scalar settings and direct English or Turkish statements about the
+design source. A completed report such as “Uygulamanın UI SSOT’si Canva’ya
+işlendi” names a source. A plan to record it later or a report about entering
+screens in Canva does not establish the current source. An editable file
+and a canonical design can need different scopes. Historical mentions,
+comparisons and unrelated project scopes alone
+do not count as conflicting facts. This bounded check can miss other phrasings.
+
+When the two sources disagree, the question moves to `needs_human` before
+a response attempt starts. The sender gets the status. The workspace owner
+opens **Inbox** to compare authorized excerpts, the authors, the recorded
+clients where available, dates and revisions. A choice of Work or Knowledge
+applies to a repeat of that exact question on this connection. STMA returns
+the approved text and labels the source. A changed report, publication or
+permission can require a new review. The original question stays with its
+recipient. **Different scopes** closes the review without selecting a fact.
+**Undecided** keeps it open. Neither authorizes an answer.
+
+A separate confirmation can publish a completed Work summary as a new native
+Knowledge version for one project. Only complete, single statements qualify.
+For an import, a draft, a shared document or a partial excerpt, use the
+Knowledge editor. Publication preserves both Work history and the preceding
+Knowledge version. A stale confirmation fails without replacing either source.
 
 Up to three matching excerpts of at most 480 characters each can go to the
 provider with the question. The shared reply names the source. The isolated
@@ -1745,6 +1767,22 @@ placeholder results in `needs_human`, with no model retry. Without matches
 the ordinary question-only rules apply.
 After `question.answered`, the sender can read the answer via `inbox` with
 `question_id` and `question_action: receive`. An alert alone leaves it unacknowledged.
+
+#### A time-limited checkpoint question
+
+Both owners must enable checkpoint sharing. The connection owner picks one
+requester, a current run and a window of 5, 15 or 30 minutes. A grant ends
+at most 30 minutes after the report. Use `@checkpoint RUN_UUID` at the start of
+a new addressed question. The receiving bridge needs `--questions --checkpoint-context`.
+The reply is the approved summary of the reported commit, checkout state,
+time, test counts and linked Work revision where present. It omits filenames,
+test output and private session history. A different sender, superseding report,
+ended run or changed access prevents reuse. A new grant requires explicit consent.
+
+Use `--reviewed-only` with `--respond codex` or `--respond claude-code`,
+`--questions` and one or both context flags to run without a provider.
+Unreviewed ordinary questions remain available to the recipient. These exact
+replies still count toward the configured hourly and daily starts.
 
 Editing has a separate permission. For an enabled, metered Claude worker, the
 owner can approve a time-limited condition on the dispatch page for the pinned
@@ -1766,6 +1804,20 @@ the reference and confirm within five minutes. Expired, replayed, revoked or sta
 cannot be reused. A changed version requires fresh review. A chat reply can supply the answer
 to a staged question. It cannot choose a different target or authorize a different account.
 
+Under **Decision alerts**, a signed-in user can opt in on one browser.
+An escalated question, a worker asking its assigned person, an owner
+source review or a delivery ready for its acceptor can trigger a generic
+notification. The push contains an encrypted kind and reference. Opening it
+checks session, access and the current item again. There is no action on
+the lock screen. Alerts can be delayed or lost. Check Inbox directly if needed.
+
+**People → member → Connection access and use** separates credential scope,
+expiry and revocation from authentication, observed STMA activity and the
+latest optional client tool result received in seven days. Personal credentials
+hide the global last-use time. Only a workspace owner or that member can read
+this view, subject to current access. Filter it by project or credential state.
+A configured tool alone says nothing about use.
+
 ### Checking the client
 
 A portable plugin needs a local CLI, a trusted environment and explicit per-checkout
@@ -1775,6 +1827,14 @@ STMA tool definitions. Include explicit local catalog exports for other servers.
 same inputs with `env baseline` and `env preflight`. Policy preview shows supported, partial
 and unsupported translations for each selected client without writing local configuration
 or providing a receipt.
+
+Run `stma env skills` in the checkout for a local inventory, declared
+versions, Git introduction commits when available and static warnings.
+Surface comparisons share opaque identifiers and digests, version and finding
+metadata. A changed skill needs review. A flagged result from a locally
+verified scanner is reported separately. To check a checkout before manual
+cleanup, run `stma worktree review --base FULL_START_COMMIT`. The report
+uses local Git data. Check the remote yourself if freshness matters.
 
 Opt into native session counters with `STMA_LOCAL_USAGE=1`. Missing usage stays unknown.
 Repeated edits or tests can prompt an intervention. A request to refresh context below 70%
@@ -2928,11 +2988,31 @@ Only a configured, currently authorized instance operator can access `/admin`; o
 receive 404, including direct detail and mutation routes. `/admin/users` and `/admin/teams`
 filter and paginate on the server (25 rows, stable ordering). Account filters cover identity
 search, email verification, account kind, membership, authentication, workspace grant-or-base
-plan and successful sign-in recency. Workspace filters cover name/slug, plan and active grant.
+plan, successful sign-in recency, signup date, country, retained activity, installation with
+unexpired, unrevoked credentials, no pending setup, and test classification. Current accounts are the default.
+Operators can include or isolate deleted accounts. Filters combine before pagination and travel
+to the detail view and back. Country counts show the alternatives under all other filters.
+Expand the country list to see the rest. The active country stays visible with a count of zero
+when no accounts match. Select it again to clear just that filter.
+Workspace filters cover name/slug, plan and active grant.
 Account and membership totals include service identities; they are not billable human-seat counts.
 Seven-, thirty- and ninety-day counters describe retained activity records; account attribution
 includes agent actions, and neither event counts nor unexpired browser sessions prove human
 presence, productivity or provider spend.
+
+**Country and reporting labels.** Browser signup and Account accept an optional ISO 3166-1
+alpha-2 country or region. Unknown stays empty. No geolocation lookup runs. Account can
+clear the value. Only the person and instance operators have a view of that value.
+An operator can mark an existing account as QA, demo or automation and remove the label.
+A stale edit returns 409. History retains the most recent 30 changes, with time and operator.
+Self-deletion clears the subject's rows and removes the actor link from other histories.
+
+An isolated test identity always counts as a test and keeps its original access restrictions.
+A reporting label never sets `isTest`. It changes no authentication, membership, plan or limit.
+First value excludes labelled participants while keeping eligible people in mixed workspaces.
+The Usage switch excludes only events attributed to currently identified tests from its eight
+activity totals. Unattributed events stay in the totals. The remaining reports keep their own
+population rules. A linked installation provides no evidence of a live agent.
 
 `last_signed_in_at` is nullable and durable through logout/session deletion. A completed,
 authorized browser sign-in observes it after required verification and extension proof completion.

@@ -11,6 +11,7 @@ import { executionJobs, handoffs, projects, teams } from '../src/db/schema';
 import { loadEnv } from '../src/env';
 import { startServer, type StartedServer } from '../src/server';
 import { build } from 'tsup';
+import { bundleSkills } from '../../cli/skill-bundle';
 import { superviseWorker, type WorkerRequest } from '../../cli/src/worker';
 import { launchWorkerRuntime } from '../../cli/src/workerRuntime';
 import { canonicalCheckout, checkoutFingerprint, readWorkerJson, signalWorker, type WorkerConfig } from '../../cli/src/workerState';
@@ -234,7 +235,7 @@ it.each(['offered', 'accepted', 'in_progress'] as const)('runs prompt-provided l
     await build({
       entry: [fileURLToPath(new URL('../../cli/src/index.ts', import.meta.url)).replaceAll('\\', '/')], outDir: bundleDirectory,
       format: ['esm'], platform: 'node', target: 'node20', bundle: true, splitting: false,
-      config: false, silent: true, noExternal: [/^@bridge\//, 'zod', 'smol-toml'],
+      config: false, silent: true, esbuildOptions: bundleSkills, noExternal: [/^@bridge\//, 'zod', 'smol-toml', 'yaml'],
       define: { STMA_BUNDLED_VERSION: JSON.stringify('fixture') },
     });
     const runtimeEntry = path.join(bundleDirectory, 'index.js');

@@ -1,6 +1,7 @@
 import { and, asc, count, eq, inArray, isNotNull, min, sql } from 'drizzle-orm';
 import type { Db } from '../db';
 import {
+  accountTestLabels,
   agentEnrollments,
   agentInstallations,
   agentRuns,
@@ -17,6 +18,7 @@ import {
 } from '../db/schema';
 import type { Env } from '../env';
 import { isAdminEmail, isAdminUsername } from '../lib/admin';
+import { activeLabelJoin } from '../lib/accountTestLabels';
 import { humanMembership } from '../lib/seats';
 import { isTestEmail } from '../lib/testAccounts';
 
@@ -225,10 +227,11 @@ export function accountExclusion(
     email?: string | null;
     emailVerifiedAt?: Date | null;
     isTest?: boolean;
+    testLabel?: string | null;
     reviewAccessUntil?: Date | null;
   },
 ): AccountExclusion | null {
-  if (user.isTest || isTestEmail(user.email)) return 'test';
+  if (user.isTest || user.testLabel || isTestEmail(user.email)) return 'test';
   if (user.reviewAccessUntil) return 'reviewer';
   // `isAdminUser` answers no for the first two, so ask the lists directly.
   if (isAdminUsername(env, user.username) || (user.emailVerifiedAt && isAdminEmail(env, user.email))) {
@@ -253,9 +256,11 @@ export async function classifyAccounts(
       email: users.email,
       emailVerifiedAt: users.emailVerifiedAt,
       isTest: users.isTest,
+      testLabel: accountTestLabels.category,
       reviewAccessUntil: users.reviewAccessUntil,
     })
     .from(users)
+    .leftJoin(accountTestLabels, activeLabelJoin)
     .where(inArray(users.id, ids));
   for (const row of rows) {
     const reason = accountExclusion(env, row);
@@ -295,10 +300,12 @@ export async function excludedWorkspaces(
         email: users.email,
         emailVerifiedAt: users.emailVerifiedAt,
         isTest: users.isTest,
+        testLabel: accountTestLabels.category,
         reviewAccessUntil: users.reviewAccessUntil,
       })
       .from(memberships)
       .innerJoin(users, eq(users.id, memberships.userId))
+      .leftJoin(accountTestLabels, activeLabelJoin)
       .where(and(inArray(memberships.teamId, teamIds), humanMembership())),
     db
       .select({ id: teams.id, isTest: users.isTest })

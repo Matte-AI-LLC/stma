@@ -56,7 +56,13 @@ export async function callbackAddress(url: string) {
  * Only the status code is used. Never load or log a response body. */
 export function sendCallback(raw: string, address: string, headers: ReturnType<typeof signedHeaders>, body: string) {
   if (!callbackUrl(raw) || !routableIPv4(address)) throw new Error('Callback refused.');
+  return sendPinned(raw, address, headers, body);
+}
+
+export function sendPinned(raw: string, address: string, headers: Record<string, string | number>, body: string | Buffer) {
   const url = new URL(raw);
+  if (!routableIPv4(address) || url.protocol !== 'https:' || url.port || url.username || url.password)
+    throw new Error('Delivery refused.');
   return new Promise<number>((resolve, reject) => {
     const req = request({ hostname: address, port: 443, method: 'POST', path: url.pathname, agent: false,
       servername: url.hostname, rejectUnauthorized: true, minVersion: 'TLSv1.2', signal: AbortSignal.timeout(5000),

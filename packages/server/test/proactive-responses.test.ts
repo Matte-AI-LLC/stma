@@ -7,7 +7,7 @@ import { and, eq } from 'drizzle-orm';
 import { describe, expect, it, vi } from 'vitest';
 import { supportedAnswerValues, type KnowledgeDraftInput } from '@bridge/shared';
 import { agentQuestions, knowledgeItems, knowledgeReadGrants, knowledgeVersions, messages, responseAttempts,
-  responsePolicies, tokens, workItems } from '../src/db/schema';
+  responsePolicies, sourceReviews, projectWorkLog, checkpointShares, agentRuns, tokens, workItems } from '../src/db/schema';
 import { proposeKnowledge, publishKnowledge } from '../src/domain/knowledge';
 import { respond, responseCommand } from '../src/domain/responder';
 import { agentPrincipal } from '../src/domain/workTypes';
@@ -730,3 +730,245 @@ for (const runtime of ['codex', 'claude-code'] as const) {
     }, 240_000);
   });
 }
+
+const ownerInbox = '/app/inbox';
+async function disputed(work = 'Tasarımın ana kaynağı Canva.', knowledge = 'Tasarımın ana kaynağı Figma.', options: Partial<KnowledgeDraftInput> = {}) {
+  const ctx = await setup();
+  const { f, a, b, ask, activate } = ctx;
+  await activate(scoped);
+  const item = await publication(f, knowledge, options);
+  if (!('stableKey' in item)) throw new Error('Expected published Knowledge');
+  const entry = (await report(b, work)).entry;
+  const id = await ask({ body: subjectQuestion });
+  const refusal = await api(b, contextual(id), 409);
+  expect(JSON.stringify(refusal)).not.toMatch(/source|Figma|Canva|Knowledge/i);
+  const receipt = await t.call(a.pat, 'inbox', { question_id: id });
+  expect(receipt.delivery.state).toBe('needs_human');
+  expect(receipt.answer).toBeFalsy();
+  expect(JSON.stringify(receipt)).not.toMatch(/Figma|Canva/);
+  expect(await t.db.select().from(responseAttempts).where(eq(responseAttempts.subjectId, id))).toHaveLength(0);
+  const [review] = await t.db.select().from(sourceReviews).where(eq(sourceReviews.questionId, id));
+  expect(review?.knowledgeVersionId).toBe(item.versionId);
+  expect(JSON.stringify(review)).not.toMatch(/Tasarım|Canva|Figma/);
+  const url = ownerInbox + '/source/' + review!.id;
+  const decide = (choice: string, sid = f.leadSid, fields = {}) =>
+    t.browser(sid, ownerInbox + '/decide-source', { ref: review!.id, snapshot: review!.sourceHash, choice, ...fields });
+  return { ...ctx, id, item, entry, review: review!, url, decide };
+}
+
+it.each([['work_log', 'Canva'], ['knowledge', 'Figma']])('lets only a current owner settle %s, remembers the exact pair and refuses an invented answer', async (choice, app) => {
+  const { f, a, b, ask, id, url, decide, review } = await disputed();
+  const page = await t.browser(f.leadSid, url);
+  expect(page.status).toBe(200);
+  const html = await page.text();
+  for (const verb of ['Recorded', 'Published']) {
+    const match = html.match(new RegExp(verb + ' <time datetime="([^"]+)">([^<]+)</time>'));
+    expect(match).not.toBeNull();
+    expect(match![2]).toBe(new Date(match![1]!).toISOString().slice(0, 19).replace('T', ' ') + ' UTC');
+  }
+  for (const word of ['Canva', 'Figma', 'claude-code-' + f.receiver.username, f.lead.username, f.receiver.username, 'Different scopes', 'Undecided']) expect(html).toContain(word);
+  expect(await (await t.browser(f.leadSid, ownerInbox)).text()).toContain(url);
+  expect(await (await t.browser(f.memberSid, ownerInbox)).text()).not.toContain(url);
+  expect((await t.browser(f.memberSid, url)).status).toBe(404);
+  expect((await decide(choice, f.memberSid)).status).toBe(409);
+  expect((await decide(choice, undefined, { snapshot: 'stale' })).status).toBe(409);
+  expect((await decide(choice)).status).toBe(303);
+  expect((await decide(choice)).status).toBe(409);
+  expect((await t.call(a.pat, 'inbox', { question_id: id })).delivery.state).toBe('needs_human');
+  const next = await ask({ body: subjectQuestion });
+  const ticket = await api(b, contextual(next));
+  const text = 'Tasarımın ana kaynağı ' + app + '.';
+  expect(ticket.packet.context).toEqual([{ kind: choice, text }]);
+  const answer = (answer: string) => ({ ...finish(ticket), result: { kind: 'questions', answer, reference: 0 } });
+  await api(b, answer(app === 'Figma' ? 'Canva' : 'Figma'), 409);
+  await api(b, answer(text));
+  const received = await t.call(a.pat, 'inbox', { question_id: next });
+  expect(JSON.stringify(received.answer)).toContain(text);
+  expect(JSON.stringify(received.answer)).toContain('owner decision');
+  const [row] = await t.db.select().from(sourceReviews).where(eq(sourceReviews.id, review.id));
+  expect(row).toMatchObject({ reviewer: f.lead.id, choice });
+});
+
+it.each(["Uygulamanın UI SSOT'si Canva'ya taşındı.", "uygulamanın UI SSOT'si canva'ya işlendi"])(
+  'finds the two sources across common design labels and never transfers approval to another question (%s)', async report => {
+    const { f, b, ask, decide } = await disputed(report,
+      'Tasarımın ana kaynağı Figma.', { title: 'Design' });
+    expect((await decide('work_log')).status).toBe(303);
+    const repeated = await api(b, contextual(await ask({ body: subjectQuestion })));
+    expect(repeated).toMatchObject({ reviewed_excerpt: true, reserved_cents: 0,
+      packet: { context: [{ kind: 'work_log', text: report }] } });
+    for (const body of ['UI SSOT nerede?', 'What is the design source of truth?']) {
+      const question = await ask({ body });
+      await api(b, contextual(question), 409);
+      expect(await t.db.select().from(responseAttempts).where(eq(responseAttempts.subjectId, question))).toHaveLength(0);
+    }
+    expect(await t.db.select().from(sourceReviews).where(eq(sourceReviews.projectId, f.project.id))).toHaveLength(3);
+  },
+);
+
+it('can publish a complete fact when the heading also matches the question', async () => {
+  const { decide } = await disputed(undefined, undefined, { title: 'Tasarım' });
+  expect((await decide('publish', undefined, { confirm: 'yes' })).status).toBe(303);
+});
+
+it('publishes only the reviewed one-project native fact as a linked Knowledge revision and leaves Work intact', async () => {
+  const { f, b, ask, review, item, decide } = await disputed();
+  expect((await decide('publish')).status).toBe(409);
+  expect((await decide('publish', undefined, { confirm: 'yes' })).status).toBe(303);
+  const [link] = await t.db.select().from(sourceReviews).where(eq(sourceReviews.id, review.id));
+  const [published] = await t.db.select().from(knowledgeVersions).where(eq(knowledgeVersions.id, link!.publishedVersionId!));
+  expect(published).toMatchObject({ supersedesVersionId: item.versionId, publication: 2, publisherId: f.lead.id, body: 'Tasarımın ana kaynağı Canva.' });
+  const [before] = await t.db.select().from(knowledgeVersions).where(eq(knowledgeVersions.id, item.versionId));
+  expect(before!.body).toContain('Figma');
+  expect(await t.db.select().from(projectWorkLog).where(eq(projectWorkLog.projectId, f.project.id))).toHaveLength(1);
+  const next = await api(b, contextual(await ask({ body: subjectQuestion })));
+  expect(JSON.stringify(next.packet.context)).not.toContain('Figma');
+  expect(next.packet.context).toContainEqual({ kind: 'knowledge', text: published!.body });
+});
+
+it.each(['separate', 'undecided'])('records %s without giving the model an ambiguous pair', async choice => {
+  const { decide, b, ask, f } = await disputed(design, design.replace('Canva', 'Figma'));
+  expect((await decide(choice)).status).toBe(303);
+  await api(b, contextual(await ask({ body: subjectQuestion })), 409);
+  expect(await t.db.select().from(sourceReviews).where(eq(sourceReviews.projectId, f.project.id))).toHaveLength(1);
+});
+
+it.each(['publication', 'work', 'permission', 'restriction', 'token'])('rejects an open source decision after a change to %s', async change => {
+  const { f, b, entry, item, decide, url, save } = await disputed();
+  if (change === 'publication') await publication(f, design, { stableKey: item.stableKey });
+  if (change === 'work') await report(b, design, { log_id: entry.logId, expected_revision: entry.revision });
+  if (change === 'permission') {
+    const [project] = await t.db.select().from(responsePolicies).where(and(eq(responsePolicies.projectId, f.project.id), eq(responsePolicies.subject, 'project')));
+    expect((await save('project', { ...scoped, revision: project!.revision })).status).toBe(303);
+  }
+  if (change === 'restriction') await t.db.update(knowledgeItems).set({ restrictedAt: new Date() }).where(eq(knowledgeItems.id, item.itemId));
+  if (change === 'token') await t.db.update(tokens).set({ revokedAt: new Date() }).where(eq(tokens.id, f.agent.tokenId));
+  expect((await decide('work_log')).status).toBe(409);
+  expect((await t.browser(f.leadSid, url)).status).toBe(404);
+});
+
+it('requires a fresh decision for an amended report and refuses to replace multi-fact Knowledge', async () => {
+  const { decide, b, ask, entry, f } = await disputed(undefined, 'Tasarımın ana kaynağı Figma.\nPreserve this other policy.');
+  expect((await decide('publish', undefined, { confirm: 'yes' })).status).toBe(409);
+  expect((await decide('work_log')).status).toBe(303);
+  const ticket = await api(b, contextual(await ask({ body: subjectQuestion })));
+  await report(b, 'Tasarımın ana kaynağı Penpot.', { log_id: entry.logId, expected_revision: entry.revision });
+  await api(b, { ...proof(ticket), action: 'check' }, 409);
+  await api(b, contextual(await ask({ body: subjectQuestion })), 409);
+  expect(await t.db.select().from(sourceReviews).where(eq(sourceReviews.projectId, f.project.id))).toHaveLength(2);
+});
+
+async function shareFixture() {
+  const ctx = await setup('codex');
+  const { f, b, path, activate, a, ask } = ctx;
+  await activate({ mode: 'calls', checkpointContext: 'yes' });
+  const run = await t.start(f);
+  const checkpoint = async (head = 'b') => t.call(b, 'update_run', { run_id: run.runId, generation: run.generation,
+    checkpoint: { kind: 'tested', request_id: randomUUID(), commit_sha: head.repeat(40), repository_identity: repo,
+      worktree_clean: true, tests: [{ name: 'private scenario', detail: 'raw output must not travel', state: 'passed' }] } });
+  await checkpoint();
+  const body = '@checkpoint ' + run.runId + ' Report the checkpoint';
+  const page = await (await t.browser(f.memberSid, path)).text();
+  expect(page).toContain('Timed checkpoint access');
+  const snapshot = page.split('name="run" value="' + run.runId + '"')[1]?.match(/name="snapshot" value="([a-f0-9]+)"/)?.[1];
+  expect(snapshot).toBeTruthy();
+  const saveShare = (fields = {}, sid = f.memberSid) => t.browser(sid, path + '/responses',
+    { operation: 'share', projectId: f.project.id, confirm: 'yes', run: run.runId, sender: a.installationId,
+      snapshot: snapshot!, minutes: '15', ...fields });
+  const grant = async () => {
+    expect((await saveShare()).status).toBe(303);
+    const [share] = await t.db.select().from(checkpointShares).where(eq(checkpointShares.runId, run.runId));
+    return share!;
+  };
+  const request = async () => ask({ body });
+  const cmd = (id: string) => ({ ...reserve(id, 'codex'), checkpoint_context: true });
+  return { ...ctx, body, run, checkpoint, request, cmd, grant, saveShare };
+}
+
+it('pins a live checkpoint to one project connection and one requester, with a separate local opt-in', async () => {
+  const { f, b, request, a, run, body, saveShare, grant, cmd, path } = await shareFixture();
+  const old = await request();
+  const other = await f.connection('Other');
+  const foreign = await f.connection('Other workspace', { foreign: true });
+  for (const fields of [{ confirm: '' }, { sender: foreign.installationId }, { sender: f.agent.installationId },
+    { snapshot: 'old' }, { minutes: '60' }]) expect((await saveShare(fields)).status).toBe(409);
+  expect((await saveShare({}, f.leadSid)).status).toBe(409);
+  const share = await grant();
+  expect((await saveShare()).status).toBe(409);
+  expect(+share.expiresAt - +share.createdAt).toBe(15 * 60_000);
+  await api(b, cmd(old), 409);
+  const impostor = await t.call(other.pat, 'open_session', { title: 'Same body', to_agent: 'Named fixture', request_id: randomUUID(), body });
+  await api(b, cmd(impostor.message_id), 409);
+  const id = await request();
+  await api(b, { ...reserve(id, 'codex'), question_context: true }, 409);
+  const ticket = await api(b, cmd(id));
+  expect(ticket.reserved_cents).toBe(0);
+  expect(ticket.packet.context).toEqual([{ kind: 'checkpoint', text: expect.stringContaining('1 passed, 0 failed') }]);
+  expect(JSON.stringify(ticket.packet)).not.toMatch(/private scenario|raw output|github.com|src\/|Asker/);
+  expect(ticket.packet.context[0].text).toContain('b'.repeat(40));
+  expect(await (await t.browser(f.memberSid, path)).text()).toContain('@checkpoint ' + run.runId);
+  const message = (answer: string) => ({ action: 'finish', ...proof(ticket), result: { kind: 'questions', reference: 0, answer } });
+  await api(b, message('This commit passed.'), 409);
+  await api(b, message(ticket.packet.context[0].text));
+  const receipt = await t.call(a.pat, 'inbox', { question_id: id });
+  expect(receipt.answer.body).toContain('Checkpoint (agent report)');
+});
+
+it('reserves nothing for an ordinary question in reviewed-only mode and replays an owner decision without credentials', async () => {
+  const { a, b, decide, ask } = await disputed();
+  expect((await decide('work_log')).status).toBe(303);
+  const id = await ask({ body: subjectQuestion });
+  const other = await ask({ body: 'What is the cafeteria menu?' });
+  const runner = vi.spyOn(responder, 'runResponder').mockRejectedValue(new Error('No model allowed'));
+  try {
+    await bridge(b, { questions: true, reviewedOnly: 'claude-code', questionContext: true });
+    expect(runner).not.toHaveBeenCalled();
+    expect((await t.call(a.pat, 'inbox', { question_id: id })).answer.body).toContain('owner decision');
+    expect(await t.db.select().from(responseAttempts).where(eq(responseAttempts.subjectId, other))).toHaveLength(0);
+    expect((await api(b, reserve(other))).packet.question).toContain('cafeteria');
+  } finally { runner.mockRestore(); }
+});
+
+it.each([true, false])('answers a checkpoint via the bridge without a model or raw test text (reviewed-only %s)', async only => {
+  const { b, a, grant, request } = await shareFixture();
+  await grant();
+  const id = await request();
+  const runner = vi.spyOn(responder, 'runResponder').mockRejectedValue(new Error('No model allowed'));
+  try {
+    await bridge(b, { questions: true, checkpointContext: true, ...(only ? { reviewedOnly: 'codex' as const } :
+      { responder: { runtime: 'codex' as const, executable: 'unused', model: 'fixture', key: 'unused' } }) });
+    expect(runner).not.toHaveBeenCalled();
+    const receipt = await t.call(a.pat, 'inbox', { question_id: id });
+    expect(receipt.answer.body).toContain('1 passed, 0 failed');
+    expect(receipt.answer.body).not.toContain('raw output');
+  } finally { runner.mockRestore(); }
+});
+
+it.each(['report', 'ended', 'revoked', 'expired', 'sender', 'policy'])('stops an in-flight checkpoint response on %s', async reason => {
+  const { b, a, f, run, grant, saveShare, request, checkpoint, cmd, save } = await shareFixture();
+  const share = await grant();
+  const id = await request();
+  const ticket = await api(b, cmd(id));
+  const check = { ...proof(ticket), action: 'check' };
+  await api(b, check);
+  if (reason === 'report') await checkpoint('c');
+  if (reason === 'ended') await t.db.update(agentRuns).set({ status: 'completed', endedAt: new Date() }).where(eq(agentRuns.id, run.runId));
+  if (reason === 'revoked') {
+    const fields = { operation: 'revoke-share', share: share.id };
+    expect((await saveShare(fields, f.leadSid)).status).toBe(409);
+    expect((await saveShare(fields)).status).toBe(303);
+  }
+  if (reason === 'expired') await t.db.update(checkpointShares).set({ createdAt: new Date(Date.now() - 60_000),
+    expiresAt: new Date(Date.now() - 100) }).where(eq(checkpointShares.id, share.id));
+  if (reason === 'sender') await t.db.update(tokens).set({ revokedAt: new Date() }).where(eq(tokens.id, a.tokenId));
+  if (reason === 'policy') {
+    const [row] = await t.db.select().from(responsePolicies).where(and(eq(responsePolicies.projectId, f.project.id),
+      eq(responsePolicies.subject, f.agent.installationId)));
+    expect((await save(f.agent.installationId, { mode: 'calls', revision: row!.revision })).status).toBe(303);
+    const [retired] = await t.db.select().from(checkpointShares).where(eq(checkpointShares.id, share.id));
+    expect(retired!.revokedAt).toBeInstanceOf(Date);
+  }
+  await api(b, check, 409);
+  await api(b, { ...proof(ticket), action: 'finish', result: { kind: 'questions', reference: 0, answer: ticket.packet.context[0].text } }, 409);
+  expect(await t.db.select().from(messages).where(eq(messages.inboxReplyTo, id))).toHaveLength(0);
+});

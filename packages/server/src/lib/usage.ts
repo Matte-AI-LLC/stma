@@ -1,4 +1,5 @@
 import { humanMembership } from './seats';
+import { activeLabelJoin, testInReports } from './accountTestLabels';
 import {
   and,
   count,
@@ -9,10 +10,13 @@ import {
   gte,
   inArray,
   max,
+  notExists,
   sql,
 } from 'drizzle-orm';
 import type { Db } from '../db';
 import {
+  accountTestLabels,
+  users,
   activity,
   agentEvents,
   agentRuns,
@@ -47,7 +51,10 @@ export interface ActiveCounts {
   events: number;
 }
 
-async function activeSince(db: Db, since: Date): Promise<ActiveCounts> {
+async function activeSince(db: Db, since: Date, excludeTests: boolean): Promise<ActiveCounts> {
+  const keep = excludeTests ? notExists(db.select({ id: users.id }).from(users)
+    .leftJoin(accountTestLabels, activeLabelJoin)
+    .where(and(eq(users.id, activity.userId), testInReports))) : undefined;
   const rows = await db
     .select({
       humans: countDistinct(activity.userId),
@@ -56,7 +63,7 @@ async function activeSince(db: Db, since: Date): Promise<ActiveCounts> {
       events: count(),
     })
     .from(activity)
-    .where(gt(activity.createdAt, since));
+    .where(and(gt(activity.createdAt, since), keep));
   return rows[0] ?? { humans: 0, agents: 0, teams: 0, events: 0 };
 }
 
@@ -68,11 +75,11 @@ export interface UsageWindows {
   stickiness: number | null;
 }
 
-export async function usageWindows(db: Db): Promise<UsageWindows> {
+export async function usageWindows(db: Db, excludeTests = false): Promise<UsageWindows> {
   const now = Date.now();
-  const monthly = await activeSince(db, new Date(now - 30 * DAY));
-  const weekly = await activeSince(db, new Date(now - 7 * DAY));
-  const daily = await activeSince(db, new Date(now - DAY));
+  const monthly = await activeSince(db, new Date(now - 30 * DAY), excludeTests);
+  const weekly = await activeSince(db, new Date(now - 7 * DAY), excludeTests);
+  const daily = await activeSince(db, new Date(now - DAY), excludeTests);
   return {
     monthly,
     weekly,

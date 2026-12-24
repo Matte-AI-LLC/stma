@@ -1,4 +1,5 @@
 import { and, count, desc, eq, inArray, isNull, lt, notInArray, or, sql, type SQL } from 'drizzle-orm';
+import { flushAlerts, trimAlertDevices } from '../domain/inboxPush';
 import { escalateQuietQuestions } from '../domain/agentQuestions';
 import { rowsAffected, type Db } from '../db';
 import {
@@ -7,7 +8,7 @@ import {
   agentEvents,
   eventWebhooks, projectEvents, responseAttempts,
   runTelemetry,
-  inboxCallbacks, inboxIntents, inboxPairings,
+  inboxCallbacks, inboxIntents, inboxPairings, inboxPushReceipts, checkpointShares,
   agentRuns,
   authCodes,
   debugSessions,
@@ -317,6 +318,9 @@ export async function runCleanupOnce(db: Db, env: Env): Promise<void> {
   }
   counts.activityCapped = await trimActivity(db);
   counts.agentEventsCapped = await trimAgentEvents(db);
+  await db.delete(checkpointShares).where(lt(checkpointShares.expiresAt, new Date(Date.now() - 7 * 86_400_000)));
+  await db.delete(inboxPushReceipts).where(lt(inboxPushReceipts.sentAt, new Date(Date.now() - 2 * 86_400_000)));
+  await trimAlertDevices(db, now);
   for (const table of [inboxCallbacks, inboxIntents, inboxPairings])
     await db.delete(table).where(lt(table.expiresAt, new Date()));
   await db.delete(runTelemetry).where(lt(runTelemetry.recordedAt, new Date(Date.now() - 7 * 86_400_000)));
@@ -362,7 +366,7 @@ export function startCleanup(db: Db, env: Env): () => void {
     env.nodeEnv === 'test'
       ? undefined
       : setInterval(() => {
-          escalateQuietQuestions(db).catch(() => console.error('[stma] question sweep failed'));
+          escalateQuietQuestions(db).then(() => flushAlerts(db, env)).catch(() => console.error('[stma] decision sweep failed'));
           flushNotificationsOnce(db, env).catch((err) =>
             console.error('[stma] notification sweep failed:', err),
           );

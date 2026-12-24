@@ -1,6 +1,7 @@
 import { Hono } from 'hono';
 import { loginRedirect } from '../auth/session';
 import { memberByUsername, projectForTeam, teamForUser } from '../domain/access';
+import { connectionEvidence, filters as evidenceFilters } from '../domain/connectionEvidence';
 import { getAccess } from '../domain/accessManagement';
 import {
   agentRoster,
@@ -434,6 +435,9 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
         )
       : null;
 
+  const evidence = accessGraph && accessGraph.status !== 'error' ? await connectionEvidence(db, team.id, user.id, person.id, {
+    project: c.req.query('connectionProject'), status: c.req.query('connectionState'), page: c.req.query('connectionPage'),
+  }) : undefined;
   return c.html(
     <AppLayout
       user={user}
@@ -494,6 +498,7 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
 
       {entries.length > 0 ? <UsageCard agents={entries.map((entry) => entry.agent)} usage={usage} showOwner={false} /> : null}
 
+      {evidence && <ConnectionEvidence data={evidence} home={home} username={person.username}/>}
       {accessGraph ? <PersonAccess graph={accessGraph} person={person.username} team={team.name} owner={access.role === 'owner'} /> : null}
       <div class="card scroll-x" style="margin:16px">
         <div class="card-head">
@@ -790,4 +795,53 @@ function PersonAccess(props: { graph: Awaited<ReturnType<typeof getAccess>>; per
       </div>
     </div>
   );
+}
+
+function ConnectionEvidence({ data, home, username }: {
+  data: NonNullable<Awaited<ReturnType<typeof connectionEvidence>>>; home: string; username: string;
+}) {
+  const date = (value: Date | null) => value ? <time datetime={value.toISOString()} title={value.toISOString()}>{timeAgo(value)}</time> : 'Unknown';
+  const link = (page: number) => home + '?' + new URLSearchParams({
+    connectionState: data.status, connectionProject: data.project?.slug ?? '', connectionPage: String(page),
+  }) + '#connection-evidence';
+  return <details id="connection-evidence" class="card fold-card" style="margin:16px"
+    open={!!data.project || data.status !== 'all' || data.page > 1}>
+    <summary class="card-head"><div><div class="card-title">Connection access and use</div>
+      <div class="card-note">@{username} · Grants, authenticated activity and client reports</div></div></summary>
+    <div class="card-pad">
+      <form method="get" action={home + '#connection-evidence'} class="row" style="flex-wrap:wrap;align-items:end">
+        <label class="field">Project<select name="connectionProject"><option value="">All projects</option>
+          {data.list.map(p => <option value={p.slug} selected={p.id === data.project?.id}>{p.name}</option>)}</select></label>
+        <label class="field">Connection status<select name="connectionState">
+          {evidenceFilters.map(f => <option value={f} selected={f === data.status}>{f[0]!.toUpperCase() + f.slice(1)}</option>)}
+        </select></label>
+        <button class="btn" type="submit">Filter</button>
+        <a class="btn" href={home + '#connection-evidence'}>Clear</a>
+      </form>
+      <p class="small muted">Grants describe the connection's scope. Project and role checks still apply.
+        Last authentication covers the whole credential and stays private for personal connections.
+        Actions reflect retained STMA records. Tool results are optional client reports from the past seven days.
+        Unknown means there is no matching observation.</p>
+      {data.rows.length ? <div class="scroll-x"><table class="tbl">
+        <thead><tr><th>Agent and device</th><th>Grant</th><th>STMA activity</th><th>Reported tool result</th></tr></thead>
+        <tbody>{data.rows.map(row => <tr>
+          <td><b>{row.name}</b> · <code>{row.ref}</code><br/>{row.client}<br/>
+            <span class="muted">{row.device ?? 'Device unknown'}</span></td>
+          <td><b>{row.state}</b> · {row.mode}<br/>{row.grant}
+            {row.access && <><br/>Access management consent</>}
+            {row.execution && <><br/>Execution · {row.execution}</>}
+            <div class="muted small">Issued {fmtDate(row.created)}<br/>{row.revoked ? <>Revoked {date(row.revoked)}</> :
+              row.expires ? <>Expires {row.expires.toISOString()}</> : 'No scheduled expiry'}</div></td>
+          <td>Last authentication · {date(row.authenticated)}<br/>
+            {row.observed ? <><b>{row.observed.action}</b> · {row.observed.project}<br/>{date(row.observed.date)}</> :
+              <span class="muted">Last action · Unknown</span>}</td>
+          <td>{row.result ? <><b>{row.result.tool ?? 'Unknown'} · {row.result.outcome ?? 'Unknown'}</b><br/>{row.result.label}
+            <div class="muted small">Reported {date(row.result.reported)}<br/>Received {date(row.result.received)}</div></> :
+            <span class="muted">Unknown</span>}</td>
+        </tr>)}</tbody>
+      </table></div> : <p class="muted">No matching agent connections.</p>}
+      <div class="row">{data.page > 1 && <a href={link(data.page - 1)}>Previous connections</a>}
+        {data.more && <a href={link(data.page + 1)}>More connections</a>}</div>
+    </div>
+  </details>;
 }

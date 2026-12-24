@@ -271,3 +271,34 @@ it('matches local Git trailers to the submitted revision and exact first-parent 
   git('commit', '--allow-empty', '-m', 'Duplicates', '-m', trailer.stdout + 'STMA-Run: ' + randomUUID());
   expect((await run(['trailer', '--check', git('rev-parse', 'HEAD')])).stderr).toContain('Expected one STMA-Work');
 });
+
+it('tracks skill drift through the packaged CLI and refuses to promote broken references', async () => {
+  const { f, root, run } = await runtime();
+  const { memberships } = await import('../src/db/schema');
+  await t.db.update(memberships).set({ role: 'owner' }).where(eq(memberships.userId, f.receiver.id));
+  const args = ['--team', f.team.slug, '--project', f.project.slug, '--surface'];
+  const folder = path.join(root, '.claude/skills/sample');
+  mkdirSync(path.join(folder, 'references'), { recursive: true });
+  const manifest = path.join(folder, 'SKILL.md');
+  const header = '---\nname: sample\ndescription: private implementation\nversion: 2.3\n---\n';
+  writeFileSync(manifest, header + '[policy](references/a.md)');
+  const ref = path.join(folder, 'references/a.md');
+  writeFileSync(ref, 'original');
+  const inventory = await run(['env', 'skills']);
+  expect(inventory.code, inventory.stderr).toBe(0);
+  expect(JSON.parse(inventory.stdout).skills[0]).toMatchObject({ directory: '.claude/skills/sample', version: '2.3' });
+  const surface = await run(['env', 'surface']);
+  expect(surface.stdout).not.toMatch(/sample|private implementation|a\.md/);
+  expect(JSON.parse(surface.stdout).skillInventory).toBe(1);
+  const baseline = await run(['env', 'baseline', ...args]);
+  expect(baseline.code, baseline.stderr).toBe(0);
+  writeFileSync(ref, 'changed');
+  const check = JSON.parse((await run(['env', 'preflight', ...args])).stdout);
+  expect(check.status).toBe('warning');
+  expect(check.surface.drift).toContain('SKILL_CHANGED');
+  writeFileSync(manifest, header + '[missing](references/missing.md)');
+  expect((await run(['env', 'skills'])).code).toBe(2);
+  const broken = JSON.parse((await run(['env', 'preflight', ...args])).stdout);
+  expect(broken.surface.skills.findings).toContain('broken_reference');
+  expect((await run(['env', 'baseline', ...args])).code).not.toBe(0);
+});

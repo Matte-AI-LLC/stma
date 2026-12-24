@@ -1997,6 +1997,10 @@ docsRoutes.get('/docs', (c) => {
                     For tool definitions and configuration, inspect <code>stma env surface</code>.
                     Use <code>--surface</code> on both baseline and preflight, with the same optional
                     local catalog exports. Check <code>TOOL_DEF_DRIFT</code> before continuing.
+                    Check <code>stma env skills</code> locally for declared versions, Git history and broken references.
+                    Changed skill files need review. Scan results are client reports.
+                    Use <code>stma worktree review --base FULL_START_COMMIT</code> to compare files and check for local changes
+                    and commits ahead of the cached remote branch before cleanup.
                     Policy preview shows which settings a client can represent. Verify application
                     separately. Preflight this machine against the project baseline before spending an hour on
                     an environment bug. Answers ok, warning, critical or no_baseline.
@@ -2263,6 +2267,25 @@ docsRoutes.get('/docs', (c) => {
                     you ask for it and the excerpt labels one code. When the sender gets an alert, it can read the answer with{' '}
                     <code>inbox</code> using the original <code>question_id</code> and <code>question_action: receive</code>.
                     An idle chat may need another turn.</li>
+                  <li>When Work says Canva and a current Knowledge publication says Figma, a direct conflict can
+                    hold the answer before a model call. Name the design source explicitly in a completed report.
+                    A workspace owner opens <a href="/app/inbox">Inbox</a>
+                    {' '}to review the excerpts, authors and dates. Choose the current source, mark different scopes
+                    or leave the review open. Publishing a replacement requires separate confirmation.
+                    The original question remains with the recipient.</li>
+                  <li>To relay approved excerpts without a model, run{' '}
+                    <code>stma bridge --respond codex --questions --reviewed-only --question-context</code>.
+                    For Claude Code, use <code>--respond claude-code</code>. A repeated question can receive the
+                    exact approved text while both sources and permissions remain current.</li>
+                  <li>For a checkpoint, enable sharing in both permissions. Select one requester, a live run and a
+                    5, 15 or 30 minute window. Add <code>--checkpoint-context</code> to the bridge and ask
+                    {' '}<code>@checkpoint RUN_UUID</code> in a new addressed question. The thread can see the
+                    commit, checkout state and test counts. A newer report ends access.</li>
+                  <li>In People, open a member's <b>Connection access and use</b> to filter grants by project and state.
+                    Check the last recorded activity separately from client-reported tool results. Only the member
+                    and authorized owners see this detail.</li>
+                  <li>For mobile alerts, open Inbox and turn on <b>Decision alerts</b> in a supported browser.
+                    Tap a notification to check the current decision. You still have to open it and act yourself.</li>
                   <li>A conditional edit requires separate permission on an assignment’s dispatch page, a metered Claude
                     worker and <code>stma worker start --allow-followups</code>. Limit the trigger, time and starts.
                     Confirm the resulting work yourself.</li>
@@ -2992,7 +3015,17 @@ docsRoutes.get('/docs', (c) => {
                 not users. Open <a href="/admin/teams">Workspaces</a> to filter by active grant or
                 plan, compare usage counts and manage base or complimentary plans. Open{' '}
                 <a href="/admin/users">Users</a> to search by account or workspace, filter by
-                membership, account type, email verification, authentication, plan or last sign-in.
+                membership, account type, email verification, authentication, plan, signup date,
+                country, agent installation, recent activity or last sign-in. Users can choose
+                their country or region at signup or in Account and can clear it there.
+                Missing countries appear as Unknown. Region counts use all other filters.
+                Expand the remaining countries or select the highlighted one to clear it.
+                Choose <b>Hide tests</b> or <b>Tests only</b> to separate internal work.
+                <b> Mark test</b> adds a reversible QA, demo or automation label to an existing
+                account. The account keeps its sign-in rules, roles and plan. Isolated tests
+                always count as tests. First value excludes labelled participants. On Usage,
+                <b> Hide test activity</b> removes events attributed to currently marked tests
+                from the eight activity totals. Unattributed events remain visible.
                 Lists have server-side pagination, sorting and 7/30/90-day usage windows.
                 Last sign-in records completed browser authentication; agent requests and session
                 refreshes do not update it. “Not recorded” includes older accounts without a new

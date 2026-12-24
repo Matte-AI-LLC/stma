@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { Db } from '../packages/server/src/db';
 import {
   activity, agentInstallations, debugSessions, memberships, planGrants, projects, teams, tokens, users,
-  webSessions,
+  webSessions, accountTestLabels, userCountries,
 } from '../packages/server/src/db/schema';
 import { loadEnv } from '../packages/server/src/env';
 import { startServer } from '../packages/server/src/server';
@@ -31,7 +31,7 @@ const hidden = {
 };
 const DAY_MS = 86_400_000;
 const FILTERED_USERS = {
-  q: 'mara', plan: 'team', verified: 'yes', signin: 'recent', window: '7', sort: 'activity',
+  q: 'mara', country: 'TR', plan: 'team', verified: 'yes', signin: 'recent', window: '7', sort: 'activity',
 };
 
 async function seed(db: Db) {
@@ -63,7 +63,12 @@ async function seed(db: Db) {
     { name: 'Atlas Workshop', slug: 'atlas-workshop', plan: 'free', createdAt: daysAgo(9),
       webhookUrl: `https://example.invalid/${hidden.webhook}`, inboundToken: hidden.inbound },
   ]).returning({ id: teams.id });
-  assert(mara && reviewer && demo && free && team && granted);
+  assert(mara && reviewer && demo && free && team && granted && cohort[0]);
+  await db.insert(userCountries).values([
+    { userId: mara.id, countryCode: 'TR' }, { userId: reviewer.id, countryCode: 'DE' },
+    ...cohort.slice(1).map(({ id }, i) => ({ userId: id, countryCode: ['TR', 'GB', 'JP', 'CA'][i % 4]! })),
+  ]);
+  await db.insert(accountTestLabels).values({ userId: cohort[0].id, category: 'qa' });
   await db.insert(memberships).values([
     { teamId: free.id, userId: reviewer.id, role: 'owner' },
     { teamId: team.id, userId: mara.id, role: 'member' },
@@ -112,6 +117,7 @@ function routeKey(url: URL) {
   for (const [key, value] of url.searchParams) if (value === '') query.delete(key);
   if (query.get('page') === '1') query.delete('page');
   if (query.get('window') === '30') query.delete('window');
+  if (query.get('state') === 'current') query.delete('state');
   const defaultSort = url.pathname === '/admin/users' ? 'joined' : 'created';
   if (query.get('sort') === defaultSort) query.delete('sort');
   query.sort();
@@ -192,6 +198,13 @@ async function captureScreenshots(
         assert.equal(await rows.count(), 25, `${size} initial page row count`);
         await screenshot('users');
 
+        // A single fifth country must remain visible alongside the four leaders.
+        const regions = page.locator('nav.directory-regions');
+        await regions.getByRole('link', { name: 'Germany 1', exact: true }).click();
+        assert.equal(await rows.count(), 1, `${size} smaller country row count`);
+        await regions.locator('a[aria-current="true"]').click();
+        assert.equal(await rows.count(), 25, `${size} country reset`);
+
         await Promise.all([
           page.waitForURL((url: URL) => url.pathname === '/admin/users' && url.searchParams.get('page') === '2'),
           page.locator('a[rel="next"]').click(),
@@ -203,7 +216,15 @@ async function captureScreenshots(
           page.locator('a[rel="prev"]').click(),
         ]);
 
+        await page.getByRole('link', { name: 'Tests only', exact: true }).click();
+        assert.equal(await rows.count(), 2, 'Isolated and operator-labelled accounts');
+        await screenshot('users-tests');
+        await page.getByRole('link', { name: 'Hide tests', exact: true }).click();
+        assert.equal(await page.locator('[data-user-row="demo-fixture"],[data-user-row="fixture-member-01"]').count(), 0);
+        await navigate('/admin/users');
         const filters = page.locator('form[method="get"][action="/admin/users"]');
+        if (size === 'mobile') await filters.getByRole('checkbox', { name: 'Show search and filters' }).check();
+        await filters.locator('details summary').click();
         await filters.locator('input[name="q"]').fill(FILTERED_USERS.q);
         for (const [name, value] of Object.entries(FILTERED_USERS)) {
           if (name !== 'q') await filters.locator(`select[name="${name}"]`).selectOption(value);
@@ -211,13 +232,13 @@ async function captureScreenshots(
         await Promise.all([
           page.waitForURL((url: URL) => url.pathname === '/admin/users'
             && Object.entries(FILTERED_USERS).every(([name, value]) => url.searchParams.get(name) === value)),
-          filters.getByRole('button', { name: 'Filter', exact: true }).click(),
+          filters.getByRole('button', { name: 'Apply filters', exact: true }).click(),
         ]);
         assert.equal(await rows.count(), 1, `${size} filtered row count`);
         assert.equal(await rows.first().getAttribute('data-user-row'), 'mara-ng');
         if (size === 'desktop') {
           const action = await rows.first().getByRole('link', { name: 'Manage', exact: true }).boundingBox();
-          const table = await page.locator('.card.scroll-x').first().boundingBox();
+          const table = await page.locator('.directory-results').first().boundingBox();
           assert(action && table && action.x + action.width <= table.x + table.width,
             'Desktop account management action must fit within its table');
         }
@@ -282,6 +303,7 @@ try {
       { route: '/admin/users', file: 'users.html', label: 'Users', markers: ['data-user-row="mara-ng"', 'rel="next"'], userRows: 25 },
       { route: `/admin/users?${new URLSearchParams(FILTERED_USERS)}`,
         file: 'users-filtered.html', label: 'Filtered users', markers: ['data-user-row="mara-ng"'], userRows: 1 },
+      { route: '/admin/users?tests=only', file: 'users-tests.html', label: 'Test accounts', markers: ['QA test', 'Isolated test'], userRows: 2 },
       { route: '/admin/users?page=2', file: 'users-page-2.html', label: 'Users page 2', markers: ['rel="prev"'], userRows: 9 },
       { route: `/admin/users/${userId}`, file: 'user-detail.html', label: 'User detail', markers: ['Mara Ng', 'Last successful sign-in'] },
       { route: '/admin/teams', file: 'workspaces.html', label: 'Workspaces', markers: ['Harbor Lab', 'Cedar Studio', 'Atlas Workshop'] },

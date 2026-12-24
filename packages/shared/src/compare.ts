@@ -78,10 +78,15 @@ function surfaceDiff(a: Snapshot['agentSurface'], b: Snapshot['agentSurface']) {
     const first = left.get(key), second = right.get(key);
     const kind = (first ?? second)!.kind;
     if (!first || !second) {
-      const certain = (first ? b : a).coverage === 'complete';
-      const code = !certain ? 'SURFACE_INCOMPLETE' : first ? 'SURFACE_MISSING'
+      const other = first ? b : a;
+      const certain = other.coverage === 'complete' && (kind !== 'skill' || other.skillInventory === 1);
+      const code = !certain ? 'SURFACE_INCOMPLETE' : kind === 'skill' ? first ? 'SKILL_MISSING' : 'SKILL_ADDED' : first ? 'SURFACE_MISSING'
         : kind === 'hook' ? 'UNREGISTERED_HOOK' : kind === 'mcp' ? 'UNREGISTERED_MCP' : 'SURFACE_ADDED';
       add(code, { key, a: first?.hash, b: second?.hash, kind: first ? 'only_a' : 'only_b' });
+    } else if (kind === 'skill' && first.hash !== second.hash) {
+      add('SKILL_CHANGED', { key, a: first.hash, b: second.hash, kind: 'mismatch' });
+    } else if (kind === 'skill' && (first.version !== second.version || JSON.stringify(first.skill) !== JSON.stringify(second.skill))) {
+      add('SKILL_REVIEW_CHANGED', { key, a: first.skill?.scan, b: second.skill?.scan, kind: 'mismatch' });
     } else if (kind === 'tools' && first.version !== second.version) {
       add('TOOL_VERSION_CHANGED', { key, a: first.version ?? 'unknown', b: second.version ?? 'unknown', kind: 'mismatch' });
     } else if (first.hash !== second.hash) {

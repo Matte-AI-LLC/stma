@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import path from 'node:path';
+import { collectSkills, type ScanOptions } from './skills.js';
 import { parse } from 'smol-toml';
 import { agentSurfaceSchema, fingerprintJson, type AgentSurface } from '@bridge/shared';
 
@@ -65,7 +66,7 @@ async function liveCatalog(query: Query) {
 
 /** No command or server from a repository config is ever invoked. Other
  * catalogs are explicit local exports, scoped to the checkout by the operator. */
-export async function collectAgentSurface(root: string, query?: Query, catalogs: string[] = []): Promise<AgentSurface> {
+export async function collectAgentSurface(root: string, query?: Query, catalogs: string[] = [], scan?: ScanOptions): Promise<AgentSurface> {
   root = realpathSync(root);
   const items: Item[] = [];
   let partial = false;
@@ -109,6 +110,9 @@ export async function collectAgentSurface(root: string, query?: Query, catalogs:
       }
     } catch (error: any) { if (error?.code !== 'ENOENT') partial = true; }
   }
+  const skills = collectSkills(root, scan);
+  for (const { item } of skills.entries) add(item);
+  partial ||= skills.partial;
   items.sort((a, b) => (a.kind + a.key).localeCompare(b.kind + b.key));
-  return agentSurfaceSchema.parse({ schemaVersion: 1, coverage: partial ? 'partial' : 'complete', items });
+  return agentSurfaceSchema.parse({ schemaVersion: 1, skillInventory: 1, coverage: partial ? 'partial' : 'complete', items });
 }

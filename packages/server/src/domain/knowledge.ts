@@ -1,4 +1,5 @@
 import {
+  AGENT_CLIENT_TYPES,
   KNOWLEDGE_CONTEXT_MAX_BYTES,
   KNOWLEDGE_PAGE_MAX,
   knowledgeContextSchema,
@@ -129,6 +130,11 @@ export type KnowledgeAccess = Pick<AgentGrant, 'scope' | 'teamId' | 'projectId' 
 
 /** Recheck the bearer on the transaction, after the workspace membership fence. */
 export async function currentKnowledgeCredential(db: Db, userId: string, grant: KnowledgeAccess) {
+  return !!await knowledgeCredential(db, userId, grant);
+}
+
+async function knowledgeCredential(db: Db, userId: string, grant: KnowledgeAccess) {
+  let authorClient: string | null = null;
   // Plain current reads deliberately take no credential row locks. OAuth refresh
   // locks the account before its token; taking a token lock here, then inserting
   // an author/publisher FK, would reverse that order and can deadlock. Membership
@@ -140,21 +146,22 @@ export async function currentKnowledgeCredential(db: Db, userId: string, grant: 
       eq(agentInstallations.tokenId, grant.tokenId),
       isNull(agentInstallations.revokedAt),
     ));
-    if (!installation) return false;
+    if (!installation) return;
+    authorClient = AGENT_CLIENT_TYPES.find(name => name === installation.clientType) ?? 'agent';
   }
   const [token] = await db.select().from(tokens).where(and(
     eq(tokens.id, grant.tokenId), eq(tokens.userId, userId), isNull(tokens.revokedAt),
     or(isNull(tokens.expiresAt), gt(tokens.expiresAt, sql`clock_timestamp()`)),
   ));
-  return Boolean(token && token.scope === grant.scope && token.teamId === grant.teamId &&
+  if (token && token.scope === grant.scope && token.teamId === grant.teamId &&
     token.projectId === grant.projectId &&
-    (!token.setupExpiresAt || token.activatedAt) && token.accessMode === 'standard');
+    (!token.setupExpiresAt || token.activatedAt) && token.accessMode === 'standard') return { authorClient };
 }
 
 function reviewedKnowledgeFields(version: typeof knowledgeVersions.$inferSelect) {
   return {
     kind: version.kind, title: version.title, body: version.body, hash: version.bodyHash,
-    authorId: version.authorId, audienceType: version.audienceType,
+    authorId: version.authorId, authorClient: version.authorClient, audienceType: version.audienceType,
     sourceType: version.sourceType, sourceUri: version.sourceUri,
     sourceRepository: version.sourceRepository, sourceCommit: version.sourceCommit,
     sourcePath: version.sourcePath,
@@ -662,7 +669,8 @@ export async function proposeKnowledge(
     await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, scope.team.id)).for('update');
     const currentScope = await resolveKnowledgeScope(tx as unknown as Db, userId, input, grant);
     if ('error' in currentScope) return currentScope;
-    if (grant && !(await currentKnowledgeCredential(tx as unknown as Db, userId, grant))) {
+    const credential = grant ? await knowledgeCredential(tx as unknown as Db, userId, grant) : { authorClient: null };
+    if (!credential) {
       return { error: 'This knowledge credential is no longer current. Nothing was written.' } as const;
     }
     let item = (
@@ -709,6 +717,7 @@ export async function proposeKnowledge(
             .from(knowledgeAudienceProjects).where(eq(knowledgeAudienceProjects.versionId, draft.id));
           const expectedFields = {
             kind: input.kind, title: input.title, body, hash: sha256hex(body), authorId: userId,
+            authorClient: credential.authorClient,
             audienceType: input.audience.type, sourceType: source.sourceType, sourceUri: source.sourceUri,
             sourceRepository: source.sourceRepository, sourceCommit: source.sourceCommit, sourcePath: source.sourcePath,
             validUntil: input.validUntil ? new Date(input.validUntil).toISOString() : null,
@@ -794,6 +803,7 @@ export async function proposeKnowledge(
           body,
           bodyHash: sha256hex(body),
           authorId: userId,
+          authorClient: credential.authorClient,
           audienceType: input.audience.type,
           ...source,
           sourceChangedAt,
@@ -1014,6 +1024,7 @@ export async function publishKnowledge(
           body: draft.body,
           bodyHash: draft.bodyHash,
           authorId: draft.authorId,
+          authorClient: draft.authorClient,
           publisherId: userId,
           audienceType: draft.audienceType,
           sourceType: draft.sourceType,

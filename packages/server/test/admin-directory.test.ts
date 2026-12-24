@@ -1,11 +1,12 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { eq } from 'drizzle-orm';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { connectDb, type Connection } from '../src/db';
 import {
   activity, agentInstallations, debugSessions, memberships, planGrants, projects, teams, tokens,
-  users, webSessions,
+  users, webSessions, accountTestLabels, userCountries,
 } from '../src/db/schema';
 import { loadEnv } from '../src/env';
 import {
@@ -144,6 +145,7 @@ it('distinguishes recorded sign-ins and attributed events without returning unde
     id: alice, username: 'alice', displayName: 'Alice Example 100%', email: 'alice@example.invalid',
     createdAt: at(-60), emailVerifiedAt: at(-59), lastSignedInAt: at(-7), isTest: false, reviewAccessUntil: null,
     kind: 'ordinary', hasPassword: true, hasGithub: false, isAdmin: true,
+    connected: true, label: null, country: null, deleted: false,
     workspaceCount: 6, activeBrowserSessions: 1, eventCount: 2, lastActivityAt: at(-7),
   });
   expect(previews.map(({ teamName }) => teamName)).toEqual([
@@ -193,6 +195,14 @@ it('normalizes query input and caps each directory page with stable ID ordering 
   await db.insert(users).values(fixtures.map(({ id, name, createdAt }) => ({ id, username: name, createdAt })).reverse());
   await db.insert(teams).values(fixtures.map(({ id, name, createdAt }) => ({ id, name, slug: name, createdAt })).reverse());
 
+  await db.insert(userCountries).values(fixtures.map(({ id }, i) => ({ userId: id, countryCode: i < 26 ? 'TR' : 'US' })));
+  await db.insert(accountTestLabels).values({ userId: fixtures[0]!.id, actorId: alice, category: 'demo' });
+  const results = await accounts({ q: 'page-fixture', joined: 'recent', tests: 'exclude', country: 'TR', page: '2' });
+  expect(results).toMatchObject({ matching: 25, page: 1, pageCount: 1,
+    stats: { n: 25, joined: 25, tests: 0 }, geography: [{ code: 'TR', n: 25 }, { code: 'US', n: 1 }] });
+  expect(results.rows.map((r) => r.id)).toEqual(fixtures.slice(1, 26).map(({ id }) => id));
+  expect((await accounts({ q: 'page-fixture', tests: 'only', country: 'TR' })).matching).toBe(1);
+
   for (const read of [accounts, workspaces]) {
     const first = await read({ q: 'page-fixture', page: '1' });
     const last = await read({ q: 'page-fixture', page: '9'.repeat(1000) });
@@ -214,4 +224,28 @@ it('keeps directory filters and summaries on a higher paid plan than its complim
   expect(listed.rows[0]).toMatchObject({ effectivePlan: 'enterprise', basePlan: 'enterprise', hasActiveGrant: false });
   expect((await workspaces({ q: 'higher-paid-plan', plan: 'solo' })).rows).toHaveLength(0);
   expect(await usernames({ q: 'alice', plan: 'enterprise' })).toEqual(['alice']);
+});
+
+it('distinguishes pending setup, expiry and revocation from a linked installation', async () => {
+  const { db } = connection;
+  const [holder] = await db.insert(users).values({ username: 'new-connection' }).returning();
+  const userId = holder!.id;
+  const [token] = await db.insert(tokens).values({
+    userId, name: 'setup', prefix: 'setup', tokenHash: 'setup-only-fixture', setupExpiresAt: at(1),
+  }).returning();
+  const filter = { q: 'new-connection', connection: 'has' };
+  expect((await accounts(filter)).matching).toBe(0);
+  const [install] = await db.insert(agentInstallations).values({
+    userId, tokenId: token!.id, name: 'setup', deviceFingerprint: 'new-connection',
+  }).returning();
+  expect((await accounts(filter)).matching).toBe(0);
+  const where = eq(tokens.id, token!.id);
+  await db.update(tokens).set({ activatedAt: NOW, expiresAt: at(7) }).where(where);
+  expect((await accounts(filter, at(2))).rows[0]?.connected).toBe(true);
+  expect((await accounts(filter, at(7))).matching).toBe(0);
+  await db.update(tokens).set({ revokedAt: NOW }).where(where);
+  expect((await accounts(filter)).matching).toBe(0);
+  await db.update(tokens).set({ revokedAt: null }).where(where);
+  await db.update(agentInstallations).set({ revokedAt: NOW }).where(eq(agentInstallations.id, install!.id));
+  expect((await accounts({ ...filter, connection: 'none' })).rows[0]?.connected).toBe(false);
 });

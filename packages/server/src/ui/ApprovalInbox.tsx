@@ -1,3 +1,4 @@
+import type { ownerReviews, sourceDetail } from '../domain/sourceReviews';
 import { randomUUID } from 'node:crypto';
 import type { Child } from 'hono/jsx';
 import { actionable, INBOX_LIMIT, type InboxDetail, type InboxKind, type inboxList } from '../domain/approvalInbox';
@@ -44,7 +45,7 @@ function ChangeSummary({ report, url }: { report?: ChangeReport; url: string }) 
   </div>;
 }
 
-export function InboxList({ list, tab }: { list: List; tab?: InboxKind }) {
+export function InboxList({ list, tab, sources = [] }: { list: List; tab?: InboxKind; sources?: Awaited<ReturnType<typeof ownerReviews>> }) {
   const entries = kinds.flatMap(kind => list[kind].slice(0, INBOX_LIMIT).map(item => ({ item, kind })))
     .filter(row => !tab || row.kind === tab).sort((a, b) =>
       Number('escalated' in b.item && !!b.item.escalated) - Number('escalated' in a.item && !!a.item.escalated) ||
@@ -59,6 +60,11 @@ export function InboxList({ list, tab }: { list: List; tab?: InboxKind }) {
       </a>)}
     </nav>
     <section class="ib-list" aria-label="Pending decisions">
+      {!tab && sources.map(source => <a class="ib-item" href={'/app/inbox/source/' + source.id}>
+        <div><div class="ib-label"><span>Owner review</span><time datetime={source.at.toISOString()}>{timeAgo(source.at)}</time></div>
+          <h2>Work and Knowledge disagree</h2><div class="ib-meta">{source.team} / {source.project}</div>
+        </div><span class="ib-next" aria-hidden="true">›</span>
+      </a>)}
       {entries.length ? entries.map(({ item, kind }) => (
         <a class="ib-item" href={'/app/inbox/' + kind + '/' + item.ref}>
           <div><div class="ib-label"><span>{kind === 'delivery' ? 'Delivery' : kind === 'dispatch' ? 'Dispatch' :
@@ -71,7 +77,7 @@ export function InboxList({ list, tab }: { list: List; tab?: InboxKind }) {
             </div>
           </div><span class="ib-next" aria-hidden="true">›</span>
         </a>
-      )) : <div class="ib-empty"><h2>No pending items in this view</h2>
+      )) : !tab && sources.length ? null : <div class="ib-empty"><h2>No pending items in this view</h2>
         <p>Refresh to check for new decisions or <a href="/app">return to the console</a>.</p></div>}
     </section>
     <p class="ib-meta">Up to {INBOX_LIMIT} recent candidates per category. Threads are shared. Only the recipient can answer an addressed question here.</p>
@@ -160,5 +166,56 @@ export function InboxReview({ item: d, links }: { item: InboxDetail; links: Link
       </button>)}
       {!!links.length && <p class="ib-meta">Chat opens a separate confirmation for five minutes. {d.kind === 'question' ? 'Text typed here stays out of chat. Enter your reply there.' : 'Match the reference before confirming.'}</p>}
     </form> : <a class="btn btn-primary" href={d.url}>Review outstanding checks in Work</a>}
+  </>;
+}
+
+function sourceTime(date: Date) {
+  const iso = date.toISOString();
+  return <time datetime={iso}>{iso.slice(0, 19).replace('T', ' ')} UTC</time>;
+}
+
+export function SourceReview({ item }: { item: NonNullable<Awaited<ReturnType<typeof sourceDetail>>> }) {
+  const { review, question, work, version, pair, author, team, project } = item;
+  const binding = <>
+    <input type="hidden" name="ref" value={review.id} />
+    <input type="hidden" name="snapshot" value={review.sourceHash} />
+  </>;
+  return <>
+    <a href="/app/inbox">← Approval inbox</a>
+    <p class="ib-meta">{team} / {project} · Owner review</p>
+    <h1>Which source is current?</h1>
+    <p class="ib-quote">{question}</p>
+    <p>The automatic answer is on hold. The recipient can still reply in the shared thread.
+      Your choice applies when this connection receives the same question with unchanged sources and permissions.</p>
+    <form method="post" action="/app/inbox/decide-source">
+      <section class="ib-panel">
+        {binding}
+        <h2>Work · Revision {work.revision}</h2>
+        <p class="ib-meta">{work.agent} · @{work.username}<br />Recorded {sourceTime(work.createdAt)}</p>
+        <p class="ib-quote">{pair.work.text}</p>
+        <button class="btn" name="choice" value="work_log">Use Work</button>
+      </section>
+      <section class="ib-panel">
+        <h2>Knowledge · Version {version.publication}</h2>
+        <p class="ib-meta">{version.title} · {author && version.authorClient ? version.authorClient + '-' + author : 'No agent recorded'}
+          {' · '}{author ? '@' + author : 'Author unavailable'}
+          {version.publishedAt && <><br />Published {sourceTime(version.publishedAt)}</>}</p>
+        <p class="ib-quote">{pair.knowledge.text}</p>
+        <button class="btn" name="choice" value="knowledge">Use Knowledge</button>
+      </section>
+      <p>Keep both sources and ask for clarification when the scope is unclear. An undecided review stays open.</p>
+      <button class="btn" name="choice" value="separate">Different scopes</button>{' '}
+      <button class="btn" name="choice" value="undecided">Undecided</button>
+    </form>
+    {item.publishable ? <details class="ib-panel">
+      <summary>Update the Knowledge record</summary>
+      <p>Publish this exact Work statement as the next version for {project}. The previous version and Work history stay available.</p>
+      <p class="ib-quote">{work.summary}</p>
+      <form method="post" action="/app/inbox/decide-source">
+        {binding}
+        <label class="checkrow"><input type="checkbox" name="confirm" value="yes" required />I reviewed the replacement and its audience.</label>
+        <button class="btn btn-primary" name="choice" value="publish">Publish next version</button>
+      </form>
+    </details> : <p>To change the publication, review the whole document and audience in <a href={'/app/teams/' + team + '/knowledge'}>Knowledge</a>.</p>}
   </>;
 }

@@ -1,6 +1,6 @@
 {
   "name": "@matteai/stma-server",
-  "version": "0.27.0",
+  "version": "0.28.0",
   "type": "module",
   "scripts": {
     "build:connector": "tsup --config tsup.connector.config.ts",
@@ -20,13 +20,15 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "dotenv": "^18.0.10",
     "drizzle-orm": "^0.45.4",
-    "hono": "^4.13.23",
+    "hono": "^4.13.26",
     "postgres": "^3.4.11",
+    "web-push": "4.0.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@bridge/shared": "*",
     "@types/node": "^22.20.8",
+    "@types/web-push": "3.6.4",
     "drizzle-kit": "^0.31.11",
     "jose": "6.2.8",
     "otpauth": "9.6.0",

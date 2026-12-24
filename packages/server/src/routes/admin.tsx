@@ -33,7 +33,11 @@ import {
   nearestTheLine,
 } from '../domain/betaCohorts';
 import { adminConfigured, isAdminEmail, isAdminUser, isAdminUsername, reservedUsername } from '../lib/admin';
-import { parseAdminUserQuery, parseAdminWorkspaceQuery, readAdminUsers, readAdminUserUsage, readAdminWorkspaces } from '../lib/adminDirectory';
+import { accountCountry } from '../lib/accountCountry';
+import { accountLabelHistory, changeAccountLabel, isAccountLabel } from '../lib/accountTestLabels';
+import { countryName } from '../lib/countries';
+import { AccountClassification } from '../ui/AccountClassification';
+import { userDirectoryParams, parseAdminUserQuery, parseAdminWorkspaceQuery, readAdminUsers, readAdminUserUsage, readAdminWorkspaces } from '../lib/adminDirectory';
 import { AdminPrivacyNote, AdminTimestamp, AdminUsersDirectory, AdminWorkspacesDirectory } from '../ui/AdminDirectory';
 import {
   AUTHENTICATOR_RESET_LABELS,
@@ -167,7 +171,7 @@ const AdminTabs = ({
 }: {
   active: 'overview' | 'usage' | 'beta' | 'ops' | 'teams' | 'users' | 'crm';
 }) => (
-  <div class="tabs">
+  <div class="tabs admin-tabs">
     <a class={`tab${active === 'overview' ? ' active' : ''}`} href="/admin">
       Overview
     </a>
@@ -749,9 +753,16 @@ adminRoutes.get('/admin', async (c) => {
         </div>
       </div>
       <AdminTabs active="overview" />
+      <nav class="account-segment" aria-label="Account shortcuts">
+        <strong>Account checks</strong>
+        <a href="/admin/users?tests=exclude&joined=recent&window=7">New in 7 days</a>
+        <a href="/admin/users?tests=exclude&connection=none">No agent installed</a>
+        <a href="/admin/users?tests=only">Test accounts</a>
+        <a href="/admin/usage?tests=exclude">Activity without tests</a>
+      </nav>
 
       <div style={statGrid}>
-        <Stat label="Users" value={totals.users} />
+        <Stat label="Users" value={totals.users} note="All accounts, including tests" />
         <Stat label="Teams" value={totals.teams} />
         <Stat label="Projects" value={totals.projects} />
         <Stat label="Snapshots" value={totals.snapshots} />
@@ -764,7 +775,7 @@ adminRoutes.get('/admin', async (c) => {
 
       <div>
         <div class="card-title">Last 7 days</div>
-        <div class="card-note">Derived from the cross-team activity feed.</div>
+        <div class="card-note">All events in the cross-team activity feed, including tests.</div>
       </div>
       <div style={statGrid}>
         <Stat label="Activity events (7d)" value={week.events} />
@@ -1023,8 +1034,9 @@ const FirstValueCard = ({ data }: { data: Awaited<ReturnType<typeof activationCo
 adminRoutes.get('/admin/usage', async (c) => {
   const user = c.get('user')!;
   const db = c.get('db');
+  const excludeTests = c.req.query('tests') === 'exclude';
   const [windows, funnel, cohorts, rows, economics, firstValue] = await Promise.all([
-    usageWindows(db),
+    usageWindows(db, excludeTests),
     activationFunnel(db),
     launchCohorts(db),
     teamUsage(db),
@@ -1045,6 +1057,12 @@ adminRoutes.get('/admin/usage', async (c) => {
         </div>
       </div>
       <AdminTabs active="usage" />
+      <div class="account-segment">
+        <strong>Activity totals</strong>
+        <a href="/admin/usage" aria-current={!excludeTests ? 'page' : undefined}>All events</a>
+        <a href="/admin/usage?tests=exclude" aria-current={excludeTests ? 'page' : undefined}>Hide test activity</a>
+      </div>
+      <p class="small muted">{excludeTests ? 'These eight totals exclude events attributed to isolated and currently labelled tests. Unattributed activity remains included.' : 'These eight totals include test accounts.'} Other reports use their own rules.</p>
 
       <div style={statGrid}>
         <Stat label="Monthly active humans" value={nfmt(windows.monthly.humans)} metric="mau" note="30 days" />
@@ -3128,13 +3146,12 @@ adminRoutes.get('/admin/users', async (c) => {
   const directory = await readAdminUsers(c.get('db'), query, c.get('env'));
   return c.html(
     <AppLayout user={c.get('user')!} active="admin" title="Admin — Users">
-      <div class="page-head"><div><h1 class="title">Users</h1><p class="sub">Accounts include service identities. Plans belong to workspaces; each membership has its own role. Open an account to manage access.</p></div><a class="btn" href="/admin/teams">Manage workspace plans</a></div>
+      <div class="page-head directory-head"><div><h1 class="title">Users</h1><p class="sub">Find an account, check onboarding and separate internal tests.</p></div><a class="btn" href="/admin/teams">Manage workspace plans</a></div>
       <AdminTabs active="users" />
       {c.req.query('error') ? <Banner kind="error" text={c.req.query('error')!} /> : null}
       {c.req.query('ok') ? <Banner kind="success" text={c.req.query('ok')!} /> : null}
-      <AdminUsersDirectory query={query} data={directory} />
-      <div style="margin-top:18px">
-      <details class="card card-pad" style="margin-bottom:14px"><summary>Create an isolated test account</summary>
+      <AdminUsersDirectory query={query} data={directory}>
+      <details class="test-create"><summary class="btn btn-sm">+ Create an isolated test account</summary>
         <p class="small muted">No mailbox or emailed codes. Only its own new workspace, no operator access, at most 60 days. Keep synthetic data only; never use a customer identity.</p>
         <form method="post" action="/admin/test-accounts" data-confirm="Create a password-only test identity and its isolated workspace? It has no email recovery and cannot be an operator.">
           <label class="field"><span>Demo name</span><input class="in" name="name" placeholder="showcase" pattern="[a-z][a-z0-9-]{2,23}" required /></label>
@@ -3143,10 +3160,28 @@ adminRoutes.get('/admin/users', async (c) => {
           <button class="btn btn-primary" type="submit">Create test account</button>
         </form>
       </details>
-      </div>
+      </AdminUsersDirectory>
     </AppLayout>,
   );
 });
+
+adminRoutes.post('/admin/users/:id/test-label', async (c) => {
+  const actor = c.get('user')!;
+  const id = c.req.param('id');
+  if (!UUID_RE.test(id)) return c.notFound();
+  const { category, revision } = await c.req.parseBody({ all: true });
+  if (!isAccountLabel(category) || typeof revision !== 'string' || (revision !== 'new' && !UUID_RE.test(revision))) {
+    return c.text('Invalid test label or revision.', 400);
+  }
+  const outcome = await changeAccountLabel(c.get('db'), id, actor.id, category, revision);
+  if (outcome === 'unavailable') return c.notFound();
+  if (outcome === 'stale') return c.text('The test label changed. Reload the account before saving again.', 409);
+  const params = new URLSearchParams(userDirectoryParams(parseAdminUserQuery(c.req.query())));
+  params.set('ok', outcome === 'unchanged' ? 'Test label unchanged.' :
+    category === 'none' ? 'Test label removed.' : 'Test label saved.');
+  return c.redirect(`/admin/users/${id}?${params}`, 303);
+});
+
 adminRoutes.get('/admin/users/:id', async (c) => {
   const actor = c.get('user')!;
   const env = c.get('env');
@@ -3155,7 +3190,10 @@ adminRoutes.get('/admin/users/:id', async (c) => {
   if (!UUID_RE.test(id)) return c.notFound();
   const account = (await db.select().from(users).where(eq(users.id, id)).limit(1))[0];
   if (!account) return c.notFound();
-  const usageWindow = parseAdminUserQuery(c.req.query()).window;
+  const query = parseAdminUserQuery(c.req.query());
+  const params = userDirectoryParams(query);
+  const usageWindow = query.window;
+  const [country, history] = await Promise.all([accountCountry(db, id), accountLabelHistory(db, id)]);
   const accountUsage = await readAdminUserUsage(db, id, usageWindow);
   const workspaceRows = await db
     .select({ team: { id: teams.id, name: teams.name, slug: teams.slug, plan: teams.plan }, role: memberships.role, joinedAt: memberships.createdAt })
@@ -3196,7 +3234,7 @@ adminRoutes.get('/admin/users/:id', async (c) => {
       {c.req.query('ok') ? <Banner kind="success" text={c.req.query('ok')!} /> : null}
       <div class="page-head">
         <div>
-          <div class="overline"><a href="/admin/users">Users</a> / {account.username}</div>
+          <div class="overline"><a href={'/admin/users' + params}>Users</a> / {account.username}</div>
           <h1 class="title">{account.displayName ?? account.username}</h1>
           <p class="sub">One account, with independently managed roles in each workspace.</p>
         </div>
@@ -3209,10 +3247,14 @@ adminRoutes.get('/admin/users/:id', async (c) => {
         <Stat label="Browser sessions" value={accountUsage.activeBrowserSessions} note="Unexpired sessions; not a count of online people" />
       </div>
       <form class="inline" method="get" action={`/admin/users/${id}`} style="margin-bottom:14px">
+        {[...new URLSearchParams(params)].filter(([name]) => name !== 'window')
+          .map(([name, value]) => <input type="hidden" name={name} value={value} />)}
         <label for="account-usage-window" class="small muted">Usage window</label>
         <select class="in" id="account-usage-window" name="window">{[7, 30, 90].map((days) => <option value={days} selected={usageWindow === days}>Last {days} days</option>)}</select>
         <button class="btn btn-sm" type="submit">Update</button>
       </form>
+      {account.username !== `deleted-${id}` ?
+        <AccountClassification id={id} isolated={account.isTest} history={history} params={params} /> : null}
       <AdminPrivacyNote />
 
       <div class="grid2">
@@ -3221,6 +3263,7 @@ adminRoutes.get('/admin/users/:id', async (c) => {
           <dl class="kv">
             <dt>Username</dt><dd>{account.username}</dd>
             <dt>Display name</dt><dd>{account.displayName ?? '—'}</dd>
+            <dt>Country or region</dt><dd>{country ? countryName(country) + ' (self-reported)' : 'Unknown'}</dd>
             <dt>Created</dt><dd>{fmtDate(account.createdAt)}</dd>
             <dt>Last successful sign-in</dt><dd><AdminTimestamp value={account.lastSignedInAt} /></dd>
             <dt>Last retained activity</dt><dd><AdminTimestamp value={accountUsage.lastActivityAt} /></dd>

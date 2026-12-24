@@ -57,7 +57,7 @@ function dispatches(db: Db, user: string, ref?: string) {
 
 function questions(db: Db, user: string, ref?: string) {
   return db.select({ ref: messages.id, session: debugSessions.id, title: debugSessions.title,
-    body: messages.body, escalated: agentQuestions.escalatedAt, author: users.username, team: teams.slug, teamId: teams.id,
+    body: messages.body, directed: sql<boolean>`${executionQuestions.recipient} is not null`, escalated: agentQuestions.escalatedAt, author: users.username, team: teams.slug, teamId: teams.id,
     project: projects.slug, projectId: debugSessions.projectId, at: messages.createdAt })
     .from(messages).innerJoin(debugSessions, eq(debugSessions.id, messages.sessionId))
     .innerJoin(teams, eq(teams.id, debugSessions.teamId))
@@ -76,6 +76,20 @@ function questions(db: Db, user: string, ref?: string) {
         and (${agentQuestions.expiresAt} is null or ${agentQuestions.expiresAt} > clock_timestamp())))`,
       sql`not exists (select 1 from messages a where a.inbox_reply_to = ${messages.id})`))
     .orderBy(sql`${agentQuestions.escalatedAt} desc nulls last`, desc(messages.createdAt), desc(messages.id)).limit(ref ? 1 : INBOX_LIMIT + 1);
+}
+
+// Only explicit human waits qualify. A newly routed agent message, a normal
+// thread and a dispatch someone could optionally start do not.
+export async function decisionCandidates(db: Db, user: string, since: Date) {
+  const [work, waiting] = await Promise.all([deliveries(db, user), questions(db, user)]);
+  return [
+    ...waiting.flatMap(q => {
+      const at = q.escalated ?? (q.directed ? q.at : undefined);
+      return at && at >= since ? [{ kind: 'question' as const, ref: q.ref, at, event: q.ref }] : [];
+    }),
+    ...work.flatMap(w => w.deliveryId && w.at >= since ?
+      [{ kind: 'delivery' as const, ref: w.ref, at: w.at, event: w.deliveryId }] : []),
+  ];
 }
 
 export type InboxActor = { userId: string; sessionId: string };

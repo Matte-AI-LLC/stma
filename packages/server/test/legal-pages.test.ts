@@ -60,7 +60,13 @@ it('serves both documents to a stranger, with the addresses a person writes to',
       // support address moving to support@stma.ai. The Terms again on 26
       // September, for a description that no longer calls a checkpoint verified,
       // and on 6 November for project Azure keys and cost-ledger retention.
-      expect(html).toContain('Effective 6 November 2026');
+      expect(html).toContain(route === '/privacy' ? 'Effective 24 December 2026' : 'Effective 6 November 2026');
+      if (route === '/privacy') {
+        expect(html).toContain('country or region');
+        expect(html).toContain('Optional Inbox alerts');
+        expect(html).toContain('push subscription encrypted');
+        expect(html).toContain('latest 30 internal test label changes');
+      }
       expect(html).not.toContain('verified git checkpoint');
       // Data protection and everything else go to different mailboxes, and both
       // are in both documents: somebody reading one must not have to find the

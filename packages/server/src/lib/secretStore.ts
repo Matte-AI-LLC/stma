@@ -158,3 +158,8 @@ export async function openSealedIntegrationSecret(reference: string, context: st
   if (!store) throw new Error('An integration encryption key is required.');
   return store.open(reference, context);
 }
+
+// Push credentials are isolated from all provider and authentication data.
+export const inboxKeyContext = (origin: string) => 'inbox-vapid:v1:' + origin;
+export const inboxDeviceContext = (id: string, user: string, proof: string) =>
+  'inbox-device:v1:' + id + ':' + user + ':' + proof;

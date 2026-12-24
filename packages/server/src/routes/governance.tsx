@@ -907,7 +907,9 @@ const governancePage = async (c: Context<AppEnv>) => {
           <strong>Agent surface</strong> · Compare the approved tool catalog, project configuration and hooks with
           <code> stma env preflight --team {team.slug} --project PROJECT --surface</code>.
           TOOL_DEF_DRIFT means the same reported version exposed different tools. Check the client and connection scope.
-          A new hook or MCP server needs review. Partial coverage leaves some checks unknown.
+          A new hook or MCP server needs review. SKILL_CHANGED covers the skill and its supporting files.
+          Run <code>stma env skills</code> locally for paths, first recorded commits and client-reported scans.
+          Changes alone do not establish malicious behavior. Partial coverage leaves some checks unknown.
         </div>
         {checks.length === 0 ? (
           <div class="card-pad muted small">

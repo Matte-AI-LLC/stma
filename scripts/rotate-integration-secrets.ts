@@ -1,5 +1,7 @@
 import postgres from 'postgres';
 import {
+  inboxKeyContext,
+  inboxDeviceContext,
   linearHookContext,
   openSealedIntegrationSecret,
   sealIntegrationSecret,
@@ -27,6 +29,8 @@ const client = postgres(databaseUrl, { max: 1, onnotice: () => {} });
 /** A database older than migration 0053 has no authenticator table; that is not an error here. */
 const hasAuthenticators = async (sql: typeof client) =>
   Boolean((await sql`select to_regclass('public.user_authenticators') as t`)[0]?.t);
+const hasInboxAlerts = async (sql: typeof client) =>
+  Boolean((await sql`select to_regclass('public.inbox_push_keys') as t`)[0]?.t);
 const hasLinearHooks = async (sql: typeof client) =>
   Boolean((await sql`select to_regclass('public.linear_hooks') as t`)[0]?.t);
 try {
@@ -47,6 +51,11 @@ try {
           ).map((row) => [row.key_id, row.n]),
         )
       : {};
+    const alerts = (await hasInboxAlerts(client)) ? Object.fromEntries(
+      (await client`select split_part(envelope, ':', 3) as key_id, count(*)::int as n from
+        (select sealed_key as envelope from inbox_push_keys union all select sealed_subscription from inbox_push_devices) assets
+        group by 1 order by 1`).map(row => [row.key_id, row.n]),
+    ) : {};
     const hooks = (await hasLinearHooks(client))
       ? Object.fromEntries(
           (await client`select split_part(secret, ':', 3) as key_id, count(*)::int as n
@@ -58,6 +67,7 @@ try {
       JSON.stringify({
         mode: 'dry-run',
         linearHooksByKey: hooks,
+        inboxAlertsByKey: alerts,
         ...counts[0],
         integrationsByKey: integrations,
         authenticatorsByKey: authenticators,
@@ -69,6 +79,7 @@ try {
     let changed = 0;
     let changedAuthenticators = 0;
     let changedLinearHooks = 0;
+    let changedInboxAlerts = 0;
     await client.begin(async (tx) => {
       const rows =
         await tx`select id, team_id, provider, repo, token from team_integrations for update`;
@@ -96,6 +107,23 @@ try {
           changedLinearHooks++;
         }
       }
+      if (await hasInboxAlerts(tx as unknown as typeof client)) {
+        const reseal = async (old: string, context: string) => {
+          const plain = await openSealedIntegrationSecret(old, context);
+          const sealed = await sealIntegrationSecret(plain, context);
+          if (await openSealedIntegrationSecret(sealed, context) !== plain) throw Error('Alert secret roundtrip failed.');
+          changedInboxAlerts++;
+          return sealed;
+        };
+        for (const row of await tx`select origin, sealed_key from inbox_push_keys for update`) {
+          const sealed = await reseal(row.sealed_key, inboxKeyContext(row.origin));
+          await tx`update inbox_push_keys set sealed_key = ${sealed} where origin = ${row.origin}`;
+        }
+        for (const row of await tx`select id, user_id, session_proof, sealed_subscription from inbox_push_devices for update`) {
+          const sealed = await reseal(row.sealed_subscription, inboxDeviceContext(row.id, row.user_id, row.session_proof));
+          await tx`update inbox_push_devices set sealed_subscription = ${sealed} where id = ${row.id}`;
+        }
+      }
       if (!(await hasAuthenticators(tx as unknown as typeof client))) return;
       const factors = await tx`select user_id, secret_ref from user_authenticators for update`;
       for (const row of factors) {
@@ -112,6 +140,7 @@ try {
         changed,
         changedAuthenticators,
         changedLinearHooks,
+        changedInboxAlerts,
         warning:
           'Keep old keys and encrypted backups until restore and rotation acceptance are complete.',
       }),

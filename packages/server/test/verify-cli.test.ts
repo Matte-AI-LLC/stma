@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { workArtifactSchema } from '@bridge/shared';
 import { afterEach, beforeEach, expect, it } from 'vitest';
-import { verifyDelivery } from '../../cli/src/verify';
+import { reviewWorktree, verifyDelivery } from '../../cli/src/verify';
 
 let root: string;
 const remote = 'https://example.invalid/org/app.git';
@@ -157,3 +157,31 @@ it('refuses a subdirectory, invalid flags and local-only origins without echoing
   expect(local.status).toBe(1);
   expect(local.stdout + local.stderr).not.toContain('omit-');
 }, 20_000);
+
+it('reviews a worktree from its starting commit with local-only upstream warnings and no writes', () => {
+  write('start.txt', 'before');
+  const base = commit();
+  const args = ['--base', base];
+  const unknown = reviewWorktree(root, args);
+  expect(unknown).toMatchObject({ base, head: base, local_paths: 0, commits_ahead: null });
+  expect(unknown.warnings.join(' ')).toContain('unknown');
+  const branch = git('branch', '--show-current');
+  git('update-ref', 'refs/remotes/origin/fixture', base);
+  git('branch', '--set-upstream-to=origin/fixture', branch);
+  expect(reviewWorktree(root, args).warnings).toEqual([]);
+  write('new.txt', 'stays-private');
+  const head = commit();
+  write('start.txt', 'modified');
+  write('.env', 'private');
+  const before = git('status', '--short');
+  const changed = reviewWorktree(root, args);
+  expect(changed).toMatchObject({ base, head, committed_paths: 1, files: [{ path: 'new.txt', change: 'A' }],
+    commits_ahead: 1, cached_upstream: base, conflicts: 0, local_files: [{ path: 'start.txt' }] });
+  expect(changed.warnings).toHaveLength(2);
+  expect(JSON.stringify(changed)).not.toMatch(/omit-|private|\.env/);
+  expect(git('status', '--short')).toBe(before);
+  expect(() => reviewWorktree(root, ['--base', 'HEAD'])).toThrow(/FULL_START_COMMIT/);
+  expect(() => reviewWorktree(root, [...args, '--apply'])).toThrow(/FULL_START_COMMIT/);
+  git('checkout', '-q', '--detach', head);
+  expect(reviewWorktree(root, args).commits_ahead).toBeNull();
+});

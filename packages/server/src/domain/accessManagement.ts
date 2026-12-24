@@ -1056,7 +1056,8 @@ export async function applyAccessChange(
         } else if (mutation.kind === 'restrict') {
           await t
             .update(knowledgeItems)
-            .set(mutation.restricted ? { restrictedAt: now, restrictedBy: actor.userId } : { restrictedAt: null, restrictedBy: null })
+            .set({ ...(mutation.restricted ? { restrictedAt: now, restrictedBy: actor.userId } : { restrictedAt: null, restrictedBy: null }),
+              generation: sql`${knowledgeItems.generation} + 1`, updatedAt: now })
             .where(and(eq(knowledgeItems.id, mutation.itemId), eq(knowledgeItems.teamId, payload.team)));
         } else if (mutation.kind === 'role' || mutation.kind === 'remove') {
           const changed = await mutateWorkspaceMembership(t, {

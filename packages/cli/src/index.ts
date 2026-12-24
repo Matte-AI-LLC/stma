@@ -1,5 +1,6 @@
 import { bindingLocation, portable, readPortableBinding, type PortableBinding } from './portableState.js';
 import { observeHook, type MeterState } from './localUsage.js';
+import { collectSkills, type ScanOptions } from './skills.js';
 import { collectAgentSurface } from './surface.js';
 import { portableEvent } from './portableHook.js';
 import { createHash, randomUUID } from 'node:crypto';
@@ -60,7 +61,7 @@ import { LOCKFILE_NAMES, dotenvNames, scanEcosystems } from './collect.js';
 import { handoffManifest } from './handoffManifest.js';
 import { refreshOptions, refreshSession } from './refresh.js';
 import { checkSemantic } from './semantic.js';
-import { checkTrailer, verifyDelivery, VerifyError } from './verify.js';
+import { checkTrailer, reviewWorktree, verifyDelivery, VerifyError } from './verify.js';
 import {
   NEWS_TIMEOUT_MS,
   NEWS_CONTEXT_HANDOFF_LIMIT,
@@ -937,22 +938,44 @@ async function pullPolicy(flags: Flags): Promise<void> {
   }
 }
 
-async function agentSurface(config: LocalConfig, catalogs: string[] = [], timeoutMs = 10000) {
+function scanOptions(flags: Flags): ScanOptions | undefined {
+  if (!flags.has('scan') && !flags.has('scanner-key')) return;
+  const file = one(flags, 'scan');
+  const scannerKey = one(flags, 'scanner-key');
+  if (!file || file === 'true' || !scannerKey || !/^[A-Za-z0-9_-]{59}$/.test(scannerKey) ||
+      all(flags, 'scan').length !== 1 || all(flags, 'scanner-key').length !== 1)
+    fail('Supply --scan RELATIVE_FILE and --scanner-key PUBLIC_KEY together. Pin the trusted scanner key outside the project.');
+  return { file, scannerKey };
+}
+
+function skillInventory(flags: Flags) {
+  const report = collectSkills(cwd, scanOptions(flags), true);
+  console.log(JSON.stringify({ coverage: report.partial ? 'partial' : 'complete',
+    skills: report.entries.map(({ directory, introducedAt, item }) => ({
+      directory, introducedAt: introducedAt ?? 'unknown', version: item.version ?? 'unknown', key: item.key,
+      hash: item.hash, ...item.skill,
+    })) }, null, 2));
+  if (report.partial || report.entries.some(({ item }) => item.skill!.issues.length ||
+      !['not_provided', 'verified_clear'].includes(item.skill!.scan))) process.exitCode = 2;
+}
+
+async function agentSurface(config: LocalConfig, catalogs: string[] = [], timeoutMs = 10000, scan?: ScanOptions) {
   return collectAgentSurface(cwd, async (method, params) => {
     const response = await apiRequest<{ result?: unknown }>(config, '/mcp', {
       method: 'POST', headers: { accept: 'application/json, text/event-stream' },
       body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }),
     }, timeoutMs);
     return response.result;
-  }, catalogs);
+  }, catalogs, scan);
 }
 
 async function environment(flags: Flags, action: 'baseline' | 'preflight' | 'surface'): Promise<void> {
   const profile = one(flags, 'profile');
   const config = profile ? loadProfileConfig(profile) : loadConfig();
   const catalogs = all(flags, 'catalog');
+  const scan = scanOptions(flags);
   if (action === 'surface') {
-    const surface = await agentSurface(config, catalogs);
+    const surface = await agentSurface(config, catalogs, 10000, scan);
     console.log(JSON.stringify(surface, null, 2));
     if (surface.coverage !== 'complete') process.exitCode = 2;
     return;
@@ -961,8 +984,8 @@ async function environment(flags: Flags, action: 'baseline' | 'preflight' | 'sur
   const team = required(flags, 'team');
   const project = required(flags, 'project');
   const snapshot = collectSnapshot();
-  if (one(flags, 'surface') === 'true' || catalogs.length) {
-    snapshot.agentSurface = await agentSurface(config, catalogs);
+  if (one(flags, 'surface') === 'true' || catalogs.length || scan) {
+    snapshot.agentSurface = await agentSurface(config, catalogs, 10000, scan);
     if (action === 'baseline' && snapshot.agentSurface.coverage !== 'complete') fail('Incomplete surface. Check stma env surface before recording a baseline.');
   }
   const body = (run: string | undefined) => ({ team, project, runId: run, snapshot });
@@ -3115,7 +3138,7 @@ async function bridgeCommand(args: string[], channel = false) {
   const { flags, passthrough } = parseFlags(args);
   const manifestFields = ['fixture','schema','seed','lockfile','env-name','sdk','runtime'];
   const allowed = channel ? ['profile','enable','max-per-hour'] :
-    ['profile','once','poll','desktop','preflight','share-runtime','respond','questions','question-context','review-path',
+    ['profile','once','poll','desktop','preflight','share-runtime','respond','questions','question-context','checkpoint-context','reviewed-only','review-path',
       'runtime-executable','model', ...manifestFields];
   for (const [key, values] of flags) {
     if (!allowed.includes(key) || (values.length !== 1 && key !== 'review-path' && !manifestFields.includes(key)))
@@ -3128,8 +3151,17 @@ async function bridgeCommand(args: string[], channel = false) {
   const runtime = one(flags, 'respond');
   const reviewPaths = all(flags, 'review-path');
   let responder: LocalResponder | undefined;
+  let reviewedOnly: LocalResponder['runtime'] | undefined;
+  if (flags.has('reviewed-only')) {
+    if (!on('reviewed-only') || !on('questions') || !(on('question-context') || on('checkpoint-context')) ||
+        reviewPaths.length || flags.has('runtime-executable') || flags.has('model'))
+      fail('Use --reviewed-only with --questions and a context flag. Omit model, executable and review paths.');
+    if (runtime !== 'claude-code' && runtime !== 'codex') fail('Choose --respond claude-code or --respond codex.');
+    reviewedOnly = runtime;
+  }
+  if (on('checkpoint-context') && !on('questions')) fail('--checkpoint-context requires --questions.');
   if (on('question-context') && !on('questions')) fail('--question-context requires --questions.');
-  if (runtime || on('questions') || reviewPaths.length) {
+  if (!reviewedOnly && (runtime || on('questions') || reviewPaths.length)) {
     if (runtime !== 'claude-code' && runtime !== 'codex') fail('Choose --respond claude-code or --respond codex.');
     if (!on('questions') && !reviewPaths.length) fail('Select --questions or repeat --review-path for each approved file.');
     const key = process.env[runtime === 'codex' ? 'STMA_RESPONDER_CODEX_API_KEY' : 'STMA_RESPONDER_CLAUDE_API_KEY'];
@@ -3138,7 +3170,7 @@ async function bridgeCommand(args: string[], channel = false) {
     if (!path.isAbsolute(responder.executable) || !/^[a-zA-Z0-9][a-zA-Z0-9._-]{1,79}$/.test(responder.model))
       fail('Use an absolute native executable and an explicit model ID.');
   }
-  if ((responder || channel || on('share-runtime')) && (!config.connection && !process.env.STMA_URL || repositoryCarriesStmaState()))
+  if ((responder || reviewedOnly || channel || on('share-runtime')) && (!config.connection && !process.env.STMA_URL || repositoryCarriesStmaState()))
     fail('Automatic actions require a trusted local connection or an explicit STMA_URL in a checkout without tracked .stma state.');
   if (channel && !on('enable')) fail('Channel delivery can start host model turns. Explicitly enable it with --enable.');
   const hourly = Number(one(flags, 'max-per-hour') ?? 6);
@@ -3149,8 +3181,8 @@ async function bridgeCommand(args: string[], channel = false) {
   process.once('SIGTERM', stop);
   const base: BridgeOptions = {
     root: cwd, git: gitContext, connect: () => connection(config), installation: config.installationId,
-    signal: controller.signal, once: on('once'), pollOnly: on('poll'), responder, reviewPaths,
-    questions: on('questions'), questionContext: on('question-context'), shareRuntime: on('share-runtime'),
+    signal: controller.signal, once: on('once'), pollOnly: on('poll'), responder, reviewedOnly, reviewPaths,
+    questions: on('questions'), questionContext: on('question-context'), checkpointContext: on('checkpoint-context'), shareRuntime: on('share-runtime'),
     manifest: on('preflight') ? manifestFields.flatMap(key => all(flags, key).flatMap(v => ['--' + key, v])) : undefined,
     ...(profile && config.installationId && !channel ? {
       spool: { root: cwd, profile: profile.id, installation: config.installationId },
@@ -3563,8 +3595,12 @@ Commands:
   stma bridge [--profile ID] [--once] [--poll] [--desktop] [--preflight] [--share-runtime]
              Listen to project events. Notifications only by default. Preflight uses local handoff-manifest flags.
              With project and device consent: --respond codex|claude-code --runtime-executable PATH
-             --model MODEL [--questions [--question-context]] [--review-path FILE] (repeat for each authorized source file).
+             --model MODEL [--questions [--question-context] [--checkpoint-context]] [--review-path FILE] (repeat for each authorized source file).
+             --checkpoint-context returns only an approved @checkpoint summary, without a model turn.
              --question-context allows approved Work and Knowledge excerpts to reach the model provider.
+  stma bridge --respond claude-code|codex --reviewed-only --questions [--question-context] [--checkpoint-context]
+             Select one or both contexts. Returns only an owner decision or a time-limited checkpoint.
+             No provider credentials, model or executable required.
   stma mcp-channel --enable [--profile ID] [--max-per-hour 6]
              Optional stdio references for Claude Code. Host channel approval and model costs apply.
   stma watch [--interval 30] [--live]
@@ -3592,9 +3628,11 @@ Commands:
   stma policy pull --team TEAM [--project PROJECT] [--apply]
   stma knowledge receipt --context UUID --manifest SHA256
                          explicitly report a context after this client applied it; never compliance
-  stma env surface [--profile ID] [--catalog FILE]
+  stma env skills [--scan FILE --scanner-key PUBLIC_KEY]     local inventory and static checks
+  stma env surface [--profile ID] [--catalog FILE] [--scan FILE --scanner-key PUBLIC_KEY]
   stma env baseline --team TEAM --project PROJECT [--surface] [--catalog FILE]
   stma env preflight --team TEAM --project PROJECT [--surface] [--catalog FILE]
+             Include --scan FILE --scanner-key PUBLIC_KEY with baseline or preflight to check local signed reports.
   stma portable enable --team TEAM --project PROJECT --name AGENT [--client generic] [--apply]
   stma portable status | disable --apply
   stma refresh --run ID --summary TEXT [--context-pct N] [--profile ID] [handoff-manifest options]
@@ -3606,6 +3644,8 @@ Commands:
   stma trailer --work ID --revision N --run ID [--checkpoint ID]
   stma trailer --check FULL_SHA [--profile ID] [--team TEAM --project PROJECT]
              Print identifiers to include in a commit message.
+  stma worktree review --base FULL_START_COMMIT
+             Show changes, local files and commits ahead of the cached upstream. Exit 2 on warnings.
   stma verify --base FULL_SHA [--head FULL_SHA]
   stma verify --run ID --profile ID
              At the Git root, compare two commits (head defaults to HEAD). Print one
@@ -4004,6 +4044,16 @@ export async function main(): Promise<void> {
       ...(checkpoint ? [`STMA-Checkpoint: ${checkpoint}`] : [])].join('\n'));
     return;
   }
+  if (group === 'worktree' && action === 'review') {
+    try {
+      const report = reviewWorktree(cwd, rest);
+      console.log(JSON.stringify(report, null, 2));
+      if (report.warnings.length) process.exitCode = 2;
+      return;
+    } catch (error) {
+      fail(error instanceof VerifyError ? error.message : 'Could not review the local worktree.');
+    }
+  }
   if (group === 'verify') {
     try {
       const checkout = terminalGitContext();
@@ -4069,6 +4119,7 @@ export async function main(): Promise<void> {
   if (group === 'policy' && action === 'publish') return publishPolicy(flags);
   if (group === 'policy' && action === 'pull') return pullPolicy(flags);
   if (group === 'knowledge' && action === 'receipt') return reportKnowledgeReceipt(flags);
+  if (group === 'env' && action === 'skills') return skillInventory(flags);
   if (group === 'env' && action === 'surface') return environment(flags, 'surface');
   if (group === 'env' && action === 'baseline') return environment(flags, 'baseline');
   if (group === 'env' && action === 'preflight') return environment(flags, 'preflight');

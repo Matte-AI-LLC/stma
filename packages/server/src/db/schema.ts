@@ -209,6 +209,31 @@ export const users = pgTable(
   (t) => [uniqueIndex('users_email_unique').on(t.email).where(sql`email is not null`)],
 );
 
+// Separate from the sign-in principal. No joins into session, MCP or member projections.
+export const userCountries = pgTable('user_countries', {
+  userId: uuid('user_id').primaryKey().references(() => users.id, { onDelete: 'cascade' }),
+  countryCode: text('country_code').notNull(),
+}, (t) => [
+  check('user_country_alpha2', sql`${t.countryCode} ~ '^[A-Z]{2}$'`),
+  index('user_country_code').on(t.countryCode),
+]);
+
+// Operator classification has no bearing on users.isTest or any access decision.
+// A removal is a revision too, preventing stale forms from reapplying an old label.
+export const accountTestLabels = pgTable('account_test_labels', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  actorId: uuid('actor_id').references(() => users.id, { onDelete: 'set null' }),
+  category: text('category').$type<'qa' | 'demo' | 'automation' | 'none'>().notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+  supersededAt: timestamp('superseded_at', { withTimezone: true }),
+}, (t) => [
+  check('account_test_category', sql`${t.category} in ('qa', 'demo', 'automation', 'none')`),
+  uniqueIndex('current_account_test_label').on(t.userId).where(sql`${t.supersededAt} is null`),
+  index('account_test_history').on(t.userId, t.createdAt),
+  index('account_test_actor').on(t.actorId),
+]);
+
 /** Persisted security requirements must be present in the running composition. */
 export const appExtensionRequirements = pgTable('app_extension_requirements', {
   name: text('name').primaryKey(),
@@ -1059,6 +1084,8 @@ export const knowledgeVersions = pgTable(
     body: text('body').notNull(),
     bodyHash: text('body_hash').notNull(),
     authorId: uuid('author_id').references(() => users.id, { onDelete: 'set null' }),
+    // From an authenticated installation only. Legacy and browser drafts have no agent attribution.
+    authorClient: text('author_client'),
     publisherId: uuid('publisher_id').references(() => users.id, { onDelete: 'set null' }),
     audienceType: text('audience_type').notNull(),
     sourceType: text('source_type').notNull(),
@@ -1385,6 +1412,37 @@ export const messages = pgTable(
     uniqueIndex('inbox_question_answer').on(t.inboxReplyTo).where(sql`inbox_reply_to is not null`),
   ],
 );
+
+/** One encrypted VAPID key per origin, shared by replicas. */
+export const inboxPushKeys = pgTable('inbox_push_keys', {
+  origin: text('origin').primaryKey(),
+  publicKey: text('public_key').notNull(),
+  sealedKey: text('sealed_key').notNull(),
+});
+
+export const inboxPushDevices = pgTable('inbox_push_devices', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  userId: uuid('user_id').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  sessionProof: text('session_proof').notNull(),
+  endpointHash: text('endpoint_hash').notNull().unique(),
+  sealedSubscription: text('sealed_subscription').notNull(),
+  nextCheckAt: timestamp('next_check_at', { withTimezone: true }).notNull().defaultNow(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+}, t => [
+  index('inbox_push_user').on(t.userId, t.sessionProof),
+  index('inbox_push_due').on(t.nextCheckAt),
+  index('inbox_push_expiry').on(t.expiresAt),
+]);
+
+export const inboxPushReceipts = pgTable('inbox_push_receipts', {
+  deviceId: uuid('device_id').notNull().references(() => inboxPushDevices.id, { onDelete: 'cascade' }),
+  digest: text('digest').notNull(),
+  sentAt: timestamp('sent_at', { withTimezone: true }).notNull(),
+}, t => [
+  primaryKey({ columns: [t.deviceId, t.digest] }),
+  index('inbox_push_sent').on(t.sentAt),
+]);
 
 /** A verified private chat paired to one currently signed-in browser session.
  * Never store its cookie, message contents, pairing code or callback body. */
@@ -2884,6 +2942,7 @@ export const responsePolicies = pgTable('response_policies', {
   questions: boolean('questions').notNull(),
   workContext: boolean('work_context').notNull().default(false),
   knowledgeContext: boolean('knowledge_context').notNull().default(false),
+  checkpointContext: boolean('checkpoint_context').notNull().default(false),
   reviews: boolean('reviews').notNull(),
   environment: boolean('environment').notNull(),
   perHour: integer('per_hour').notNull(),
@@ -2893,10 +2952,55 @@ export const responsePolicies = pgTable('response_policies', {
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 }, t => [
   primaryKey({ columns: [t.projectId, t.subject] }),
+  check('response_checkpoint_questions', sql`${t.questions} or not ${t.checkpointContext}`),
   check('response_context_questions', sql`${t.questions} or not (${t.workContext} or ${t.knowledgeContext})`),
   check('response_policy_bounds', sql`${t.perHour} between 1 and 100 and ${t.perDay} between 1 and 500
     and ((${t.attemptCents} is null and ${t.dailyCents} is null) or
     (${t.attemptCents} is not null and ${t.dailyCents} is not null and ${t.attemptCents} between 1 and ${t.dailyCents} and ${t.dailyCents} <= 100000))`),
+]);
+
+/** Pairs point to immutable revisions. Re-read both sources on every view and
+ * approval. This record never keeps a second copy of a question or excerpt. */
+export const sourceReviews = pgTable('source_reviews', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  teamId: uuid('team_id').notNull().references(() => teams.id, { onDelete: 'cascade' }),
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  questionId: uuid('question_id').references(() => agentQuestions.id, { onDelete: 'set null' }),
+  sourceHash: text('source_hash').notNull(),
+  workRevisionId: uuid('work_revision_id').notNull().references(() => projectWorkLog.id, { onDelete: 'cascade' }),
+  knowledgeVersionId: uuid('knowledge_version_id').notNull().references(() => knowledgeVersions.id, { onDelete: 'cascade' }),
+  publishedVersionId: uuid('published_version_id').references(() => knowledgeVersions.id, { onDelete: 'set null' }),
+  reviewer: uuid('reviewer').references(() => users.id, { onDelete: 'set null' }),
+  choice: text('choice'),
+  decidedAt: timestamp('decided_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+}, t => [
+  uniqueIndex('source_review_pair').on(t.projectId, t.sourceHash),
+  index('source_review_pending').on(t.teamId, t.createdAt).where(sql`${t.decidedAt} is null`),
+  index('source_review_question').on(t.questionId),
+  check('source_review_choice', sql`${t.choice} in ('work_log', 'knowledge', 'separate', 'undecided')`),
+]);
+
+/** A one-run delegation freezes the exact shareable checkpoint and the two
+ * policy revisions. No terminal, transcript, repository or test output. */
+export const checkpointShares = pgTable('checkpoint_shares', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  teamId: uuid('team_id').notNull().references(() => teams.id, { onDelete: 'cascade' }),
+  projectId: uuid('project_id').notNull().references(() => projects.id, { onDelete: 'cascade' }),
+  owner: uuid('owner').notNull().references(() => users.id, { onDelete: 'cascade' }),
+  target: uuid('target').notNull().references(() => agentInstallations.id, { onDelete: 'cascade' }),
+  sender: uuid('sender').notNull().references(() => agentInstallations.id, { onDelete: 'cascade' }),
+  runId: uuid('run_id').notNull().references(() => agentRuns.id, { onDelete: 'cascade' }),
+  checkpointId: uuid('checkpoint_id').notNull().references(() => runCheckpoints.id, { onDelete: 'cascade' }),
+  binding: text('binding').notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).notNull(),
+  expiresAt: timestamp('expires_at', { withTimezone: true }).notNull(),
+  revokedAt: timestamp('revoked_at', { withTimezone: true }),
+}, t => [
+  index('checkpoint_share_project').on(t.projectId, t.target, t.expiresAt),
+  index('checkpoint_share_expiry').on(t.expiresAt),
+  check('checkpoint_share_duration', sql`${t.expiresAt} > ${t.createdAt} and ${t.expiresAt} <= ${t.createdAt} + interval '30 minutes'`),
+  check('checkpoint_share_parties', sql`${t.sender} <> ${t.target}`),
 ]);
 
 /** No prompt, response, API key, or attempt bearer is retained here. A
@@ -2910,6 +3014,7 @@ export const responseAttempts = pgTable('response_attempts', {
   subjectId: uuid('subject_id').notNull().unique(),
   sourceHash: text('source_hash').notNull(),
   withContext: boolean('with_context').notNull().default(false),
+  checkpointShareId: uuid('checkpoint_share_id'),
   projectRevision: uuid('project_revision').notNull(),
   deviceRevision: uuid('device_revision').notNull(),
   leaseHash: text('lease_hash').notNull(),

@@ -128,8 +128,9 @@ and states. Knowledge includes current unrestricted publications shared with
 this project. Restricted records stay private even if the recipient can open
 them. The agent has no general search tools. A question with no match follows
 the usual message-only path. A question with facts on the following line
-also stays message-only. If Work and Knowledge give different numbers in
-the same wording, STMA escalates before launching the model. Other conflicts
+also stays message-only. STMA can escalate before launching a model when
+Work and Knowledge disagree about an explicit design source, a named setting
+or a number in the same wording. Other disagreements
 can be missed. When excerpts are supplied, the model must quote
 one of them exactly. The bridge checks the quote and drops it before posting.
 For example, if the question asks for the app and reference code, the excerpt
@@ -139,6 +140,22 @@ common English or Turkish labels.
 The shared answer names its source. A changed source, missing quote or placeholder
 leaves the question for a person. A quote match cannot prove the model's
 conclusion. Check the answer before relying on it.
+
+To handle only approved facts, omit the provider key, executable and model.
+Choose the enrolled client and at least one source flag.
+
+```sh
+stma bridge --profile PROFILE_ID --respond codex --reviewed-only --questions --question-context --checkpoint-context
+```
+
+With `--question-context`, conflicting Work and Knowledge reports go to
+the workspace owner's Inbox. An identical question on that connection can
+receive the exact selected excerpt as long as the review still applies.
+With `--checkpoint-context`, enable time-limited sharing on the project and
+connection, pick one requesting connection, run and duration, then send
+`@checkpoint RUN_UUID` as a new addressed question. The bridge returns the
+approved checkpoint summary to the shared thread. A changed report or
+revoked permission can end access early. No model runs in this mode.
 
 On the sender, handle `question.answered` by calling `inbox` with the original
 `question_id` and `question_action: receive`. A notification alone leaves the
@@ -225,6 +242,41 @@ stma trailer --check FULL_SHA
   The check reads project history through MCP. It looks for the exact repository,
   revision and run in up to ten matching deliveries. A supplied checkpoint must
   reference the commit or its first parent. Missing history leaves the link unproved.
+
+### Review a worktree before cleanup
+
+Run `stma worktree review --base FULL_START_COMMIT`. Use the full commit
+you started from. The local JSON report shows that commit, HEAD, paths
+changed between them, local changes and the count of commits ahead of the
+cached remote-tracking branch. It does not fetch, alter or remove a worktree.
+Warnings exit 2. A missing upstream or detached HEAD leaves push status
+unknown. Verify the remote and ignored files separately.
+
+### Review project skills
+
+Run `stma env skills` locally. It reads `skills/NAME/SKILL.md` and supporting
+files under `.agents`, `.claude`, `.codex`, `.cursor` and `.github`. It checks
+name, description, declared version when present, local references and a few
+risky instruction patterns without executing them. The introduction is the
+most recent addition of that manifest path in local Git history. Missing
+history stays unknown. Links, sensitive files and scan limits can make the
+inventory partial. Findings or incomplete coverage exit 2.
+
+Use `--scan FILE --scanner-key PUBLIC_KEY` together on `env skills`,
+`env surface`, `env baseline` or `env preflight`. Supply a checkout-relative
+JSON file outside the skill directories. Pin an Ed25519 public key from
+a trusted source, encoded as base64url DER SubjectPublicKeyInfo. Each array
+entry contains `schema` (1), `hash` (the exact local skill tree digest),
+`verdict` (`clear` or `flagged`), `scannedAt` and `expiresAt` (UTC ISO strings)
+and a base64url `signature`. Sign the UTF-8 JSON object without the signature,
+with keys in lexical order and no whitespace. Use one record per digest
+and a validity window of up to 30 days. Verification happens on the client.
+The server treats the result as a client report. Omit both options if no
+scanner is available.
+
+A surface carries digests, declared versions and review metadata. Paths and
+file contents stay local. A change yields `SKILL_CHANGED`. A verified flagged
+report makes preflight critical. Review any finding before promoting a baseline.
 
 ### Compare tools and settings
 

@@ -54,6 +54,54 @@ function reader(root: string, head?: string) {
   };
 }
 
+/** Local review only. The remote-tracking tip is cached. It cannot prove
+ * that the server still has a commit or that a worktree is safe to remove. */
+export function reviewWorktree(root: string, args: string[]) {
+  const usage = new VerifyError('Usage: stma worktree review --base FULL_START_COMMIT');
+  if (args.length !== 2 || args[0] !== '--base') throw usage;
+  const base = args[1]!.toLowerCase();
+  if (!SHA.test(base)) throw usage;
+  const git = reader(root);
+  const head = git(['rev-parse', '--verify', 'HEAD^{commit}'])?.trim();
+  if (!head || !SHA.test(head) || git(['rev-parse', '--verify', base + '^{commit}'])?.trim() !== base)
+    throw new VerifyError('Both commits must be available locally.');
+  if (git(['merge-base', base, head])?.trim() !== base)
+    throw new VerifyError('Cannot establish the starting commit as an ancestor of HEAD. Check the branch and local history.');
+  const diff = git([...DIFF, '--name-status', '-z', base, head, '--']);
+  if (diff === undefined || (diff && !diff.endsWith('\0'))) throw new VerifyError('Cannot list all changes locally.');
+  const changes = diff.split('\0').slice(0, -1);
+  const files = [];
+  const visible = (name: string) => !name.includes('\ufffd') && !credential.test(name) && integrityPathSchema.safeParse(name).success;
+  for (let i = 0; i < changes.length; i += 2) {
+    const name = changes[i + 1];
+    if (!name) throw new VerifyError('Cannot read Git change metadata.');
+    if (files.length < MAX_FILES && visible(name)) files.push({ change: changes[i], path: name });
+  }
+  const status = git(['status', '--porcelain=v1', '-z', '--no-renames', '--untracked-files=all', '--ignore-submodules=none']);
+  const local = status !== undefined && (!status || status.endsWith('\0')) ? status.split('\0').slice(0, -1) : null;
+  const conflicts = local?.filter(line => /^(?:DD|AU|UD|UA|DU|AA|UU) /.test(line));
+  const tracking = git(['rev-parse', '--symbolic-full-name', '@{upstream}'])?.trim();
+  const upstream = tracking?.startsWith('refs/remotes/') ? git(['rev-parse', '--verify', '@{upstream}^{commit}'])?.trim() : undefined;
+  const ahead = upstream && SHA.test(upstream) ? git(['rev-list', '--count', upstream + '..' + head])?.trim() : undefined;
+  const count = ahead && /^\d+$/.test(ahead) ? Number(ahead) : null;
+  if (git(['rev-parse', '--verify', 'HEAD'])?.trim() !== head)
+    throw new VerifyError('HEAD changed during the comparison. Run the review again.');
+  const warnings = [];
+  if (!local) warnings.push('Local changes unknown. Check Git status.');
+  else if (local.length) warnings.push('Uncommitted or untracked files remain. Preserve them before cleanup.');
+  if (conflicts?.length) warnings.push('Unresolved conflicts require a human decision.');
+  if (count === null) warnings.push('No usable remote-tracking tip. Push status unknown.');
+  else if (count) warnings.push('Some commits are missing from the cached upstream. Verify the remote before cleanup.');
+  return {
+    base, head, committed_paths: changes.length / 2, files,
+    local_paths: local?.length ?? null, conflicts: conflicts?.length ?? null,
+    local_files: local?.filter(line => visible(line.slice(3))).slice(0, MAX_FILES)
+      .map(line => ({ change: line.slice(0, 2), path: line.slice(3) })) ?? [],
+    cached_upstream: upstream ?? null, commits_ahead: count, warnings,
+    coverage: 'Local Git data only. Ignored files are excluded. Paths are filtered and limited to 100 per list. No remote contacted.',
+  };
+}
+
 /** Count lines within individual zero-context hunks so that editing an
  * assertion in place need not read as deleting it. These are review hints. */
 function inspect(file: FileReport, patch: string) {

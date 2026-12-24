@@ -1,6 +1,7 @@
 import { connectionCss } from './connectionFlow';
 import { siteCss } from './siteStyles';
 import { workCss } from './workStyles';
+import { adminDirectoryCss } from './adminDirectoryStyles';
 
 /**
  * Design system from the Claude Design project "Agent Bridge.dc.html":
@@ -1787,4 +1788,4 @@ details:not(.fold-card, .rail-ws, .rail-me, .answerfold, .pick) > summary:not(.r
   .wk-facts { grid-template-columns: 84px minmax(0, 1fr); }
   .wk-tabbar { padding: 12px 16px 0; }
 }
-` + siteCss + workCss;
+` + siteCss + workCss + adminDirectoryCss;

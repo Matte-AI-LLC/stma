@@ -45,7 +45,7 @@ function readResult(text: string, question?: string, references?: AnswerReferenc
 
 const reservation = z.object({ profile: z.literal('responder-readonly-v1'), max_turns: z.literal(1),
   kind: z.string(), runtime: z.string(), attempt_id: z.string().uuid(), lease: z.string().regex(/^[0-9a-f]{64}$/),
-  expires_at: z.string().datetime(), packet: z.record(z.unknown()), reserved_cents: z.number().int().positive().max(100000).nullable().or(z.literal(0)) });
+  reviewed_excerpt: z.literal(true).optional(), expires_at: z.string().datetime(), packet: z.record(z.unknown()), reserved_cents: z.number().int().positive().max(100000).nullable().or(z.literal(0)) });
 const review = z.object({ repository_identity: z.string().min(1), commit_sha: z.string().regex(/^[a-f0-9]{40,64}$/),
   reported_comparison: z.object({ base_sha: z.string().regex(/^[a-f0-9]{40,64}$/), changed_files: z.number().int().positive() }),
   goal: z.string().nullable(), non_goals: z.unknown(), scope: z.unknown(),
@@ -58,8 +58,10 @@ export interface ResponseOptions {
   shareRuntime?: boolean;
   questions?: boolean;
   questionContext?: boolean;
+  checkpointContext?: boolean;
   reviewPaths?: string[];
   responder?: LocalResponder;
+  reviewedOnly?: LocalResponder['runtime'];
   complete?: Complete;
 }
 type Post = (body: object, signal: AbortSignal) => Promise<any>;
@@ -68,13 +70,17 @@ type Post = (body: object, signal: AbortSignal) => Promise<any>;
  * No tool dispatch, message loop or acceptance path is available to a model. */
 export async function automaticResponse(task: ResponseTask, options: ResponseOptions, post: Post, signal: AbortSignal) {
   const { kind, subject } = task;
-  const child = options.responder;
-  if (signal.aborted || (kind === 'environment' ? !options.shareRuntime :
-      !child || !child.key || (kind === 'questions' ? !options.questions : !options.reviewPaths?.length))) return 'off';
-  const runtime = kind === 'environment' ? 'local' : child!.runtime;
+  const { responder: child, reviewedOnly } = options;
+  if (signal.aborted || (kind === 'environment' && !options.shareRuntime) ||
+      (kind === 'questions' && (!options.questions || (!reviewedOnly && !child?.key))) ||
+      (kind === 'reviews' && (reviewedOnly || !options.reviewPaths?.length || !child?.key))) return 'off';
+  const runtime = kind === 'environment' ? 'local' : reviewedOnly ?? child!.runtime;
   const withContext = kind === 'questions' && options.questionContext === true;
+  const checkpoints = kind === 'questions' && options.checkpointContext === true;
+  if (kind === 'questions' && reviewedOnly && !withContext && !checkpoints) return 'off';
   const reply = await post({ action: 'reserve', kind, subject_id: subject, runtime,
-    ...(withContext ? { question_context: true } : {}) }, signal);
+    ...(reviewedOnly && kind === 'questions' ? { reviewed_only: true } : {}),
+    ...(withContext ? { question_context: true } : {}), ...(checkpoints ? { checkpoint_context: true } : {}) }, signal);
   if (reply?.error) return 'unavailable';
   const auth = reservation.parse(reply);
   const remaining = Date.parse(auth.expires_at) - Date.now() - 1500;
@@ -94,14 +100,31 @@ export async function automaticResponse(task: ResponseTask, options: ResponseOpt
   let answer: Reply = { kind: 'needs_human' };
   let usage: { cost_cents?: number; tokens?: number } = {};
   try {
-    if (kind === 'environment') {
+    if (auth.reviewed_excerpt) {
+      const packet = z.strictObject({ question: z.string().max(4000), context: answerReferences }).parse(auth.packet);
+      const ref = packet.context[0]!;
+      if (kind !== 'questions' || !withContext || packet.context.length !== 1 ||
+          !['work_log', 'knowledge'].includes(ref.kind) || sensitive.test(ref.text)) throw Error();
+      answer = { kind, answer: ref.text, reference: 0 };
+      usage = { cost_cents: 0, tokens: 0 };
+    } else if (kind === 'questions' && /^\s*@checkpoint\b/i.test(String(auth.packet?.question))) {
+      const packet = z.strictObject({ question: z.string().max(4000), context: answerReferences }).parse(auth.packet);
+      const ref = packet.context[0]!;
+      if (!checkpoints || packet.context.length !== 1 || ref.kind !== 'checkpoint' || sensitive.test(ref.text)) throw Error();
+      // Exact approved report. Neither the marker nor any data goes to a model.
+      answer = { kind, answer: ref.text, reference: 0 };
+      usage = { cost_cents: 0, tokens: 0 };
+    } else if (kind === 'environment') {
       answer = { kind, machine: { platform: process.platform, arch: process.arch, node: process.versions.node } };
     } else {
+      // Reject an unexpected model packet even if the server is older or
+      // a caller accidentally supplied both sets of options.
+      if (reviewedOnly || !child) throw Error();
       let prompt: string, question: string | undefined, references: AnswerReference[] | undefined;
       const packet = auth.packet;
       if (kind === 'questions') {
         const parsed = z.strictObject({ question: z.string().min(1).max(4000), context: answerReferences.optional() }).parse(packet);
-        if (parsed.context && !withContext) throw Error();
+        if (parsed.context && (!withContext || parsed.context.some(r => r.kind === 'checkpoint'))) throw Error();
         question = parsed.question;
         references = parsed.context;
         prompt = references
@@ -128,7 +151,7 @@ export async function automaticResponse(task: ResponseTask, options: ResponseOpt
       timer = setInterval(() => {
         if (!checking) { checking = true; void check().finally(() => { checking = false; }); }
       }, 4000);
-      const model = await runResponder(child!, options.root, prompt, auth.reserved_cents, bounded, check, options.complete);
+      const model = await runResponder(child, options.root, prompt, auth.reserved_cents, bounded, check, options.complete);
       usage = { cost_cents: model.cost_cents, tokens: model.tokens };
       if (!sensitive.test(model.text)) {
         const parsed = readResult(model.text, question, references);

@@ -1,7 +1,9 @@
+import { bundleSkills } from '../cli/skill-bundle';
 import { defineConfig } from 'tsup';
 import { readFileSync } from 'node:fs';
 
 export default defineConfig({
+  esbuildOptions: bundleSkills,
   entry: { index: 'src/index.ts', connector: 'src/connector/installer.ts', 'agent-runtime': '../cli/src/index.ts' },
   format: ['esm'],
   platform: 'node',
@@ -14,5 +16,5 @@ export default defineConfig({
   // otpauth and uqr are devDependencies bundled here, so the published
   // package's dependency list does not change. otpauth's node build uses
   // node:crypto, so nothing of @noble/hashes reaches the bundle.
-  noExternal: [/^@bridge\//, 'smol-toml', 'zod', 'otpauth', 'uqr', 'jose'],
+  noExternal: [/^@bridge\//, 'smol-toml', 'yaml', 'zod', 'otpauth', 'uqr', 'jose'],
 });

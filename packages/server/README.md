@@ -102,6 +102,23 @@ Use a project-scoped connection, configure integration encryption keys and set
 `STMA_EVENT_WEBHOOKS` to a JSON object mapping each project UUID to an array of
 exact public HTTPS URLs. Omit the setting to keep callbacks off.
 
+When a Work report and current project Knowledge disagree on a recognized
+fact, the owner can review both excerpts in Inbox. Time-limited checkpoint
+answers require the project and receiver permissions, a named requester,
+an active run and a current checkpoint. Use `--reviewed-only` on a matching
+local bridge to relay exact approved text without model credentials.
+
+## Decision alerts
+
+Serve Inbox over HTTPS with the integration keyring configured.
+The first enrollment creates a Web Push key pair for that origin. STMA seals
+the private key and subscriptions with the active integration key. Each
+signed-in browser must opt in. Set `STMA_INBOX_PUSH=off` on every replica
+to stop enrollment and delivery. Unsubscribing remains available.
+Allow outbound HTTPS to supported browser push services and DNS resolution.
+The device opens the current decision in the signed-in Inbox. A notification
+does not authorize or perform an action.
+
 ## Configuration
 
 | Variable | Default | What it does |

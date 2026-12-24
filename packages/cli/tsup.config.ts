@@ -1,3 +1,4 @@
+import { bundleSkills } from './skill-bundle';
 import { defineConfig } from 'tsup';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -13,6 +14,7 @@ const assets = new Map(['tree-sitter.js', 'tree-sitter.wasm',
 const hashes = Object.fromEntries([...assets].map(([file, bytes]) => [file, createHash('sha256').update(bytes).digest('hex')]));
 
 export default defineConfig({
+  esbuildOptions: bundleSkills,
   entry: ['src/index.ts'],
   format: ['esm'],
   platform: 'node',
@@ -31,6 +33,6 @@ export default defineConfig({
       'Copyright (c) Microsoft Corporation.\n    Copyright (c) 2018 Max Brunsfeld (Tree-sitter)\n    Copyright (c) 2014 Max Brunsfeld (JavaScript)\n    Copyright (c) 2017 Max Brunsfeld (TypeScript and TSX)\n    Copyright (c) 2016 Max Brunsfeld (Python)'));
   },
   define: { STMA_BUNDLED_VERSION: JSON.stringify(JSON.parse(readFileSync(new URL('package.json', import.meta.url), 'utf8')).version), STMA_PARSER_DIGESTS: JSON.stringify(hashes) },
-  noExternal: [/^@bridge\//, 'zod', 'smol-toml'],
+  noExternal: [/^@bridge\//, 'zod', 'smol-toml', 'yaml'],
   banner: { js: '#!/usr/bin/env node' },
 });

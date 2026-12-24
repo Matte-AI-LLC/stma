@@ -5,10 +5,12 @@ import {
 import type { Db } from '../db';
 import {
   activity, agentInstallations, debugSessions, memberships, planGrants, projects, teams, tokens,
-  users, webSessions,
+  users, webSessions, accountTestLabels, userCountries,
 } from '../db/schema';
 import type { Env } from '../env';
 import { PLAN_IDS } from './entitlements';
+import { activeLabelJoin, testInReports } from './accountTestLabels';
+import { parseCountry } from './countries';
 import { planRankSql } from './planGrants';
 
 const PAGE_SIZE = 25;
@@ -38,6 +40,12 @@ function parseCommonQuery(raw: QueryParams) {
 export function parseAdminUserQuery(raw: QueryParams) {
   return {
     ...parseCommonQuery(raw),
+    country: raw.country === 'unknown' ? 'unknown' : parseCountry(raw.country) ?? '',
+    state: choose(raw.state, ['current', 'deleted', 'all'], 'current'),
+    tests: choose(raw.tests, ['', 'exclude', 'only', 'isolated', 'qa', 'demo', 'automation'], ''),
+    joined: choose(raw.joined, ['', 'recent', 'before'], ''),
+    connection: choose(raw.connection, ['', 'has', 'none'], ''),
+    engagement: choose(raw.engagement, ['', 'active', 'quiet'], ''),
     kind: choose(raw.kind, ['', 'ordinary', 'review', 'test'], ''),
     verified: choose(raw.verified, ['', 'yes', 'no'], ''),
     signin: choose(raw.signin, ['', 'recent', 'never', 'inactive'], ''),
@@ -57,6 +65,18 @@ export function parseAdminWorkspaceQuery(raw: QueryParams) {
 
 export type AdminUserQuery = ReturnType<typeof parseAdminUserQuery>;
 export type AdminWorkspaceQuery = ReturnType<typeof parseAdminWorkspaceQuery>;
+
+// Preserve only normalized directory controls, never a caller-supplied destination.
+export function userDirectoryParams(query: AdminUserQuery, patch: Partial<AdminUserQuery> = {}) {
+  const params = new URLSearchParams();
+  const defaults = parseAdminUserQuery({});
+  const current = { ...query, ...patch };
+  for (const key of Object.keys(defaults) as (keyof AdminUserQuery)[]) {
+    if (current[key] !== defaults[key]) params.set(key, String(current[key]));
+  }
+  const encoded = params.toString();
+  return encoded ? '?' + encoded : '';
+}
 
 const since = (now: Date, days: AdminDirectoryWindow) => new Date(now.getTime() - days * DAY_MS);
 const contains = (column: typeof users.username | typeof users.email | typeof users.displayName | typeof teams.name | typeof teams.slug, q: string) =>
@@ -181,8 +201,26 @@ export async function readAdminUsers(db: Db, query: AdminUserQuery, env: AdminEn
     const plan = query.plan ? exists(read.select({ id: teams.id }).from(memberships)
       .innerJoin(teams, eq(memberships.teamId, teams.id)).leftJoin(planGrants, activeGrantJoin(now))
       .where(and(eq(memberships.userId, users.id), eq(effectivePlan, query.plan)))) : undefined;
-    const matchingFilter = and(
-      search, plan,
+    const joined = and(gte(users.createdAt, since(now, query.window)), lte(users.createdAt, now))!;
+    const connected = exists(read.select({ id: agentInstallations.id }).from(agentInstallations)
+      .innerJoin(tokens, eq(agentInstallations.tokenId, tokens.id))
+      .where(and(eq(agentInstallations.userId, users.id), eq(tokens.userId, users.id),
+        isNull(agentInstallations.revokedAt), isNull(tokens.revokedAt),
+        or(isNull(tokens.setupExpiresAt), isNotNull(tokens.activatedAt)),
+        or(isNull(tokens.expiresAt), gt(tokens.expiresAt, now)))));
+    const engaged = exists(read.select({ id: activity.userId }).from(activity)
+      .where(and(eq(activity.userId, users.id), gte(activity.createdAt, since(now, query.window)), lte(activity.createdAt, now))));
+    const testFilter = query.tests === 'exclude' ? not(testInReports)
+      : query.tests === 'only' ? testInReports : query.tests === 'isolated' ? isTest
+      : query.tests ? eq(accountTestLabels.category, query.tests) : undefined;
+    const deleted = sql<boolean>`${users.username} = 'deleted-' || ${users.id}::text`;
+    const countryJoin = eq(userCountries.userId, users.id);
+    const filters = and(
+      search, plan, testFilter,
+      query.state === 'current' ? not(deleted) : query.state === 'deleted' ? deleted : undefined,
+      query.joined ? (query.joined === 'recent' ? joined : lt(users.createdAt, since(now, query.window))) : undefined,
+      query.connection ? (query.connection === 'has' ? connected : not(connected)) : undefined,
+      query.engagement ? (query.engagement === 'active' ? engaged : not(engaged)) : undefined,
       query.kind ? { ordinary, review, test: isTest }[query.kind] : undefined,
       query.verified ? (query.verified === 'yes' ? isVerified : not(isVerified)) : undefined,
       query.signin ? { recent, never, inactive: lt(users.lastSignedInAt, since(now, query.window)) }[query.signin] : undefined,
@@ -190,21 +228,39 @@ export async function readAdminUsers(db: Db, query: AdminUserQuery, env: AdminEn
       query.auth ? { password: hasPassword, github: hasGithub, admin: isAdmin, test: isTest,
         blocked: and(not(hasPassword), not(hasGithub)) }[query.auth] : undefined,
     );
+    const countryFilter = query.country === 'unknown' ? isNull(userCountries.userId)
+      : query.country ? eq(userCountries.countryCode, query.country) : undefined;
+    const matchingFilter = and(filters, countryFilter);
     const [summary] = await read.select({
-      total: count(), matching: matchingFilter ? countWhere(matchingFilter) : count(),
-      verified: countWhere(isVerified), recent: countWhere(recent), never: countWhere(never),
-      review: countWhere(review), test: countWhere(isTest),
-    }).from(users);
-    const { total, matching, ...overview } = summary!;
+      total: count(), verified: countWhere(isVerified), recent: countWhere(recent), never: countWhere(never),
+      review: countWhere(review), test: countWhere(testInReports),
+    }).from(users).leftJoin(accountTestLabels, activeLabelJoin);
+    const { total, ...overview } = summary!;
+    // One group per country (plus unknown), before pagination. Changing the
+    // country picker should still show the size of the other possible choices.
+    const geography = await read.select({
+      code: userCountries.countryCode, n: count(), joined: countWhere(joined),
+      recent: countWhere(recent), verified: countWhere(isVerified), tests: countWhere(testInReports),
+    }).from(users).leftJoin(accountTestLabels, activeLabelJoin).leftJoin(userCountries, countryJoin)
+      .where(filters).groupBy(userCountries.countryCode).orderBy(desc(count()), asc(userCountries.countryCode));
+    const selected = geography.filter(({ code }) => !query.country || (code ?? 'unknown') === query.country);
+    const stats = selected.reduce((s, row) => ({
+      n: s.n + row.n, joined: s.joined + row.joined, recent: s.recent + row.recent,
+      verified: s.verified + row.verified, tests: s.tests + row.tests,
+    }), { n: 0, joined: 0, recent: 0, verified: 0, tests: 0 });
+    const matching = stats.n;
     const pages = pagination(query.page, matching);
+    const result = { ...pages, total, matching, overview, stats, geography };
 
     const list = read.select({
       id: users.id, username: users.username, displayName: users.displayName,
       email: users.email, emailVerifiedAt: users.emailVerifiedAt, createdAt: users.createdAt,
       lastSignedInAt: users.lastSignedInAt, isTest: users.isTest, reviewAccessUntil: users.reviewAccessUntil,
       kind, hasPassword: sql<boolean>`${hasPassword}`, hasGithub: sql<boolean>`${hasGithub}`,
-      isAdmin: sql<boolean>`${isAdmin}`,
-    }).from(users).where(matchingFilter).$dynamic();
+      isAdmin: sql<boolean>`${isAdmin}`, country: userCountries.countryCode,
+      deleted, label: accountTestLabels.category, connected: sql<boolean>`${connected}`,
+    }).from(users).leftJoin(accountTestLabels, activeLabelJoin).leftJoin(userCountries, countryJoin)
+      .where(matchingFilter).$dynamic();
     let order = desc(users.createdAt);
     if (query.sort === 'signin') order = sql`${users.lastSignedInAt} desc nulls last`;
     if (query.sort === 'workspaces') {
@@ -221,7 +277,7 @@ export async function readAdminUsers(db: Db, query: AdminUserQuery, env: AdminEn
       order = sql`${latest.at} desc nulls last`;
     }
     const accounts = await list.orderBy(order, asc(users.id)).limit(PAGE_SIZE).offset((pages.page - 1) * PAGE_SIZE);
-    if (!accounts.length) return { ...pages, total, matching, overview, rows: [] };
+    if (!accounts.length) return { ...result, rows: [] };
 
     const ids = accounts.map(({ id }) => id);
     const [usage, previews] = await Promise.all([
@@ -230,7 +286,7 @@ export async function readAdminUsers(db: Db, query: AdminUserQuery, env: AdminEn
     const rows = accounts.map((account) => ({
       ...account, ...userUsage(usage, account.id), workspaces: previews.get(account.id) ?? [],
     }));
-    return { ...pages, total, matching, overview, rows };
+    return { ...result, rows };
   }, READ_SNAPSHOT);
 }
 

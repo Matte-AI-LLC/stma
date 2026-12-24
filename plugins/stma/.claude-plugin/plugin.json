@@ -1,7 +1,7 @@
 {
   "name": "stma",
   "displayName": "STMA",
-  "version": "0.27.0",
+  "version": "0.28.0",
   "description": "Mission control for your team's coding agents: see who holds which files, hand work over at an exact Git commit, follow the team's rules and keep evidence of what each run reported.",
   "author": {
     "name": "Matte AI LLC",
