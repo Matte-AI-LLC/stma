@@ -641,6 +641,7 @@ describe('accepted work', () => {
     // Taking it reopens accepted work, so the form asks for the reason before it is sent.
     const detail = await page(`/app/teams/work-external/projects/alpha/work/${row.displayKey}`, leadCookie);
     expect(detail).toMatch(/<input[^>]*id="ext-accept-reason"[^>]*\srequired/);
+    expect(detail).toContain('data-work-action="Take this version"');
     const noReason = refusal(await reconcile(lead, workId, { action: 'accept_remote', ref_id: ref.id, remote_revision: at(42) }));
     expect(noReason).toMatchObject({ code: 'INVALID_INPUT', fields: ['payload.reason'] });
     expect((await latest(workId)).state).toBe('accepted');
@@ -765,6 +766,8 @@ describe('the console', () => {
     const html = await page(location.split('?')[0]!, leadCookie);
     expect(html).toContain('External reference');
     expect(html).toContain('&lt;script&gt;alert(1)&lt;/script&gt; Paper jam');
+    expect(html).toContain('data-work-action="Read GitHub again"');
+    expect(html).toContain('data-work-action="Detach"');
     expect(html).not.toContain('<script>alert(1)</script>');
     const refreshed = await post(`${srv.url}${location.split('?')[0]}/command`, formFields(html, 'ext-refresh'), leadCookie);
     expect(refreshed.status).toBe(303);
@@ -782,6 +785,7 @@ describe('the console', () => {
     );
     const url = `${ALPHA}/${created.key}`;
     const html = await page(url, leadCookie);
+    expect(html).toContain('data-work-action="Link GitHub issue"');
     const tied = await post(
       `${srv.url}${url}/command`,
       withFields(formFields(html, 'ext-attach'), { issue: '#82', mode: 'external_authoritative' }),

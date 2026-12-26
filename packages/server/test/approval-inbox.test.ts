@@ -99,14 +99,16 @@ it('records only one targeted reply and denies a former member', async () => {
 
 const slackId = 'U1234567';
 const slackForm = (id = slackId) => ({ team_id: teamId, channel_id: 'D1234567', user_id: id, command: '/stma', text: 'inbox', trigger_id: randomUUID() });
-const slack = (fields: Record<string, string>, seconds = 0, secret = signingSecret) => {
+// Replaying a callback must reuse its timestamp and signature even across a second boundary.
+const signedSlackRequest = (fields: Record<string, string>, seconds = 0, secret = signingSecret) => {
   const raw = new URLSearchParams(fields).toString();
   const stamp = String(Math.floor(Date.now() / 1000) - seconds);
   const signature = 'v0=' + createHmac('sha256', secret).update('v0:' + stamp + ':' + raw).digest('hex');
-  return t.http('/api/hooks/inbox/slack', { method: 'POST', body: raw, headers: {
+  return () => t.http('/api/hooks/inbox/slack', { method: 'POST', body: raw, headers: {
     'content-type': 'application/x-www-form-urlencoded', 'x-slack-request-timestamp': stamp, 'x-slack-signature': signature,
   } });
 };
+const slack = (...args: Parameters<typeof signedSlackRequest>) => signedSlackRequest(...args)();
 const action = (value: string, id = slackId) => ({ payload: JSON.stringify({
   type: 'block_actions', team: { id: teamId }, user: { id }, channel: { id: 'D1234567' }, trigger_id: randomUUID(),
   actions: [{ action_id: 'stma_confirm', value }], state: { values: { stma_answer: { reply: { value: 'A confirmed reply' } } } },
@@ -117,10 +119,12 @@ it('accepts only private signed actions from the paired chat, once, with current
   for (const res of [await slack(slackForm(), 0, 'wrong'), await slack(slackForm(), 301),
     await slack({ ...slackForm(), team_id: 'T00000000' }), await slack({ ...slackForm(), channel_id: 'C1234567' })])
     expect(res.status).toBe(403);
-  const cmd = slackForm();
-  const first = await (await slack(cmd)).json() as any;
+  const sendCommand = signedSlackRequest(slackForm(), 1);
+  const first = await (await sendCommand()).json() as any;
   const code = first.text.match(/Enter (\S+) under/)[1];
-  expect(JSON.stringify(await (await slack(cmd)).json())).not.toContain(code);
+  const replay = await (await sendCommand()).json() as any;
+  expect(replay.text).toContain('no longer available');
+  expect(JSON.stringify(replay)).not.toContain(code);
   expect((await t.browser(f.leadSid, root + '/pair', { code })).status).toBe(303);
   expect((await t.browser(f.memberSid, root + '/pair', { code })).status).toBe(400);
   const detail = await (await t.browser(f.leadSid, root + '/question/' + (await read()).ref)).text();
@@ -135,9 +139,9 @@ it('accepts only private signed actions from the paired chat, once, with current
   const id = inbox.blocks.at(-1).elements[0].value;
   await slack(action(id, 'U9999999'));
   expect(await replies()).toHaveLength(0);
-  const approved = action(id);
-  expect((await (await slack(approved)).json() as any).text).toContain('recorded');
-  await slack(approved);
+  const approve = signedSlackRequest(action(id), 1);
+  expect((await (await approve()).json() as any).text).toContain('recorded');
+  expect((await (await approve()).json() as any).text).toContain('no longer available');
   await slack(action(id));
   expect(await replies()).toMatchObject([{ authorId: f.lead.id, body: 'A confirmed reply', via: 'slack' }]);
   const next = await question();

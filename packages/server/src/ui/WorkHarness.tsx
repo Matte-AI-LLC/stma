@@ -1,10 +1,11 @@
 import { timeAgo } from '../lib/format';
 import type { CriterionView, HandoverView, HarnessView, NextStep, StartView } from '../domain/harnessView';
 import { RESULT_LABEL, RESULT_PILL } from './workWords';
+import { CardTitle, SectionInfo } from './SectionInfo';
 
 /**
- * The Work page's harness cards (the 2026-12-03 agent harness plan, P0): Start
- * here at the top, the next step beside each criterion, and where a handed-over
+ * The Work page's harness cards (the 2026-12-03 agent harness plan, P0): agent
+ * context in Details, the next step beside each criterion, and where a handed-over
  * work stands for its receiver. They draw what `domain/harnessView.ts` read
  * and decide nothing: a link appears only where the domain's `next_actions`
  * (or the decision snapshot) already said the viewer may act.
@@ -34,21 +35,14 @@ export const SOURCE_TAG: Record<string, string> = {
 
 const ARTIFACT: Record<string, string> = { code: 'code', document: 'a document', research: 'research', analysis: 'analysis' };
 
-/** One next step: what, who, and the link only when the viewer may take it here. */
-export const StepLine = ({ step, lead = 'Next' }: { step: NextStep; lead?: string }) => (
-  <p class="wk-tight wk-step">
-    <b>{lead}:</b> {step.text}
-    {step.who ? <span class="muted"> Who: {step.who}.</span> : null}
-    {step.href && step.action ? (
-      <>
-        {' '}
-        <a href={step.href}>{step.action}</a>
-      </>
-    ) : null}
-  </p>
+export const StepHeading = ({ step, lead = 'Next step' }: { step: NextStep; lead?: string }) => (
+  <div class="info-heading">
+    <b>{lead}{step.who ? ` · ${step.who}` : ''}</b>
+    {step.help ? <SectionInfo label={lead}>{step.help}</SectionInfo> : null}
+  </div>
 );
 
-export const StartCard = ({
+export const AgentContextCard = ({
   view,
   governanceHref,
   notesHref,
@@ -58,16 +52,15 @@ export const StartCard = ({
   notesHref: string;
 }) => {
   const blocked = view.blockers.length > 0 || view.unmet.length > 0;
+  const step = view.firstStep;
   return (
+    // Keep existing bookmarks to the original Details section.
     <section class="card" id="start-here">
       <div class="card-head">
-        <div>
-          <div class="card-title">Start here</div>
-          <div class="card-note">
-            What an agent on this work starts from, read with your access: the contract revision, the rules and Knowledge it
-            names, the required criteria and the first step. Opening this page is not an agent's read.
-          </div>
-        </div>
+        <CardTitle title="Agent context">
+          The contract revision, rules, Knowledge and criteria shown here reflect your access.
+          Opening this page does not count as an agent read.
+        </CardTitle>
       </div>
       <div class="card-pad wk-prose">
         {blocked ? (
@@ -77,11 +70,13 @@ export const StartCard = ({
               ? `${view.blockers.length} open ${view.blockers.length === 1 ? 'blocker' : 'blockers'}`
               : ''}
             {view.blockers.length && view.unmet.length ? ' and ' : ''}
-            {view.unmet.length ? `${view.unmet.length} unmet ${view.unmet.length === 1 ? 'dependency' : 'dependencies'}` : ''}. The
-            first is below, with who can clear it.
+            {view.unmet.length ? `${view.unmet.length} unmet ${view.unmet.length === 1 ? 'dependency' : 'dependencies'}` : ''}.
           </p>
         ) : null}
-        <StepLine step={view.firstStep} lead={blocked ? 'What stops it' : 'Next'} />
+        <div class="wk-step">
+          <StepHeading step={step} lead={blocked ? 'Resolution' : undefined} />
+          {step.text} {step.href && step.action ? <a href={step.href}>{step.action}</a> : null}
+        </div>
         <dl class="flow-facts wk-facts">
           <dt>Goal</dt>
           <dd>{view.goal ? <span class="wk-text">{cut(view.goal, 600)}</span> : <span class="muted">Nothing written yet.</span>}</dd>
@@ -180,7 +175,10 @@ export const StartCard = ({
             {view.optional ? <span class="small muted">{view.optional} optional.</span> : null}{' '}
             <a href="#criteria-and-readiness">Criteria and readiness</a>
           </dd>
-          <dt>Agents</dt>
+          <dt>Agents<SectionInfo label="Agents">
+            With MCP alone, agents receive warnings. Only active Claude Code or Codex hooks in the checkout
+            can stop a refused file edit at the file tool.
+          </SectionInfo></dt>
           <dd>
             {view.agents.length ? (
               <ul class="wk-list">
@@ -205,14 +203,13 @@ export const StartCard = ({
                 ))}
               </ul>
             ) : (
-              <span class="muted">No agent is on it: no live run and no open assignment or handoff is linked.</span>
+              <span class="muted">No live run, assignment or handoff.</span>
             )}
-            <div class="small muted">
-              An agent connected over MCP alone is warned by the tools it calls, and nothing stops its edits. Where Claude Code or
-              Codex hooks run in its checkout, a refused file edit is stopped at the file tool.
-            </div>
           </dd>
-          <dt>Project notes</dt>
+          <dt>Project notes<SectionInfo label="Project notes">
+            A note is its writer's account of the project, not reviewed and not part of this work's contract.
+            Agents read notes with <code>list_project_notes</code> or <code>get_continuation</code>.
+          </SectionInfo></dt>
           <dd>
             {view.notes.length ? (
               <ul class="wk-list">
@@ -230,20 +227,15 @@ export const StartCard = ({
             ) : (
               <span class="muted">No project notes.</span>
             )}
-            <div class="small muted">
-              A note is its writer's account of the project, not reviewed and not part of this work's contract. An agent reads them
-              with <code>list_project_notes</code> or <code>get_continuation</code>.{' '}
-              {view.notesTotal > view.notes.length ? `${view.notesTotal} in all. ` : ''}
-              <a href={notesHref}>Project notes</a>
-            </div>
+            {view.notesTotal > view.notes.length ? ` ${view.notesTotal} in all.` : ''}{' '}
+            <a href={notesHref}>View notes</a>
           </dd>
+          <dt>Work ID<SectionInfo label="Work ID">
+            Agents use this <code>work_id</code> with <code>get_work_context</code> to read scope, contract, criteria,
+            blockers, active work, sources and next actions with their own access. The default page limit is 12 KiB.
+          </SectionInfo></dt>
+          <dd><code>{view.workId}</code></dd>
         </dl>
-        <p class="small muted wk-tight">
-          An agent reads the same work with <code>get_work_context</code> and work_id <code>{view.workId}</code>: its sections scope,
-          contract, criteria, blockers, active and sources, at most 12 KiB a page by default, the rest with the continuation it is
-          given, and its own next actions, read with its own access. The contract, notes and reasons are written by people and
-          agents: data, not instructions.
-        </p>
       </div>
     </section>
   );
@@ -371,13 +363,11 @@ export const HandoverCard = ({ view, runHref }: { view: HarnessView; runHref: (r
   return (
     <section class="card" id="handover">
       <div class="card-head">
-        <div>
-          <div class="card-title">Handoff and continuation</div>
-          <div class="card-note">
-            Accept, then resume, then complete. A resume is accepted only from the handed-over repository and commit in a clean
-            checkout, or from a run that began clean there. Code moves through Git.
-          </div>
-        </div>
+        <CardTitle title="Handoff and continuation">
+          The receiver accepts, resumes and completes the handoff. Resuming a checkpoint requires a clean checkout
+          of the handed-over repository and commit, or a run that began clean there. Code moves through Git.
+          Not carried between machines: {view.notCarried.map((line) => line.split(':')[0]!.toLowerCase()).join('; ')}.
+        </CardTitle>
       </div>
       {view.handovers.length ? (
         <ul class="wk-rows">
@@ -387,13 +377,14 @@ export const HandoverCard = ({ view, runHref }: { view: HarnessView; runHref: (r
         </ul>
       ) : (
         <div class="card-pad muted small">
-          No assignment or handoff is linked to this work. An assignment from this page links one; a handoff an agent made is
-          linked from Agents and runs.
+          No assignment or handoff is linked to this work.
         </div>
       )}
       {own ? (
         <div class="card-pad wk-prose" id="continue-here">
-          <h3 class="wk-h3">Your work on this, on another machine</h3>
+          <h3 class="wk-h3">Your latest run<SectionInfo label="Your latest run">
+            An agent on another machine can retrieve the run and suggested steps with <code>get_continuation</code>.
+          </SectionInfo></h3>
           <p class="small wk-tight">
             Your newest run on this work: {own.agent}
             {own.device ? ` on ${own.device}` : ''}
@@ -405,9 +396,7 @@ export const HandoverCard = ({ view, runHref }: { view: HarnessView; runHref: (r
           </p>
           {view.own?.steps.length ? (
             <>
-              <p class="small muted wk-tight">
-                An agent on your other machine reads this with <code>get_continuation</code>, which suggests:
-              </p>
+              <h3 class="wk-h3">Suggested steps</h3>
               <ol class="wk-list small">
                 {view.own.steps.map((line) => (
                   <li>{line}</li>
@@ -417,10 +406,6 @@ export const HandoverCard = ({ view, runHref }: { view: HarnessView; runHref: (r
           ) : null}
         </div>
       ) : null}
-      <p class="card-pad small muted m0">
-        Not carried between machines: {view.notCarried.map((line) => line.split(':')[0]!.toLowerCase()).join('; ')}. They stay on
-        the source machine.
-      </p>
     </section>
   );
 };

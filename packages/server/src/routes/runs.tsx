@@ -333,7 +333,7 @@ async function evidenceList(c: Context<AppEnv>) {
       <PageHead
         trail={trail}
         title={project ? `Evidence in ${project.name}` : 'Evidence'}
-        sub="Every run, newest first. Open one for its evidence pack: what the agent reported, what STMA observed and what a provider observed, each in its own words."
+        help="Every run, newest first. Open one for its evidence pack: what the agent reported, what STMA observed and what a provider observed, each in its own words."
       />
       {page.items.length === 0 && w.page === 1 ? (
         <div class="card card-pad">

@@ -149,7 +149,7 @@ it('keeps every choice on the project when the page is opened inside it', async 
   const page = await html(inside);
   expect(lit(page)).toEqual(['Agent connections']);
   expect(page).toMatch(/class="n in">alpha-api</);
-  expect(page).toContain('Back to alpha-api agents');
+  expect(page).toContain('aria-label="Back to Agents"');
   expect(page).toContain(`<input type="hidden" name="access" value="project:${alphaProject}"/>`);
   expect(page).toContain('stma adapter activate --target codex');
   // The doors are drawn inside the project too, with the project's own anchors.

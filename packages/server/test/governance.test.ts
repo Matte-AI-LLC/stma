@@ -988,7 +988,7 @@ describe('project scope on the governance page', () => {
   it("sums up on the project's own page what is in effect there, with where each part comes from", async () => {
     const { status, html } = await page('/app/teams/governance-lab/projects/billing-api', ownerJar);
     expect(status).toBe(200);
-    const at = html.indexOf('Rules in effect here');
+    const at = html.indexOf('Effective rules');
     expect(at).toBeGreaterThan(0);
     const card = html.slice(at, html.indexOf('Where each rule comes from', at) + 40);
     expect(card).toContain('2 from the workspace');

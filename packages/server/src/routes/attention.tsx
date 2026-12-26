@@ -18,10 +18,10 @@ import { AppLayout } from '../ui/Layout';
  */
 export const attentionRoutes = new Hono<AppEnv>();
 
-const SECTIONS: Array<{ state: AttentionState; title: string; note: string }> = [
-  { state: 'needs_action', title: 'Needs action now', note: 'Something is open that a person can resolve.' },
-  { state: 'waiting', title: 'Waiting on someone', note: 'Work is in someone else\'s hands. Nothing to do unless it has waited too long.' },
-  { state: 'advisory', title: 'Worth a look', note: 'Not a problem so far. Shown so silence is not mistaken for a clean bill.' },
+const SECTIONS: Array<{ state: AttentionState; title: string }> = [
+  { state: 'needs_action', title: 'Needs action now' },
+  { state: 'waiting', title: 'Waiting on someone' },
+  { state: 'advisory', title: 'Advisories' },
 ];
 
 const Row = ({ item }: { item: AttentionItem }) => {
@@ -105,7 +105,7 @@ attentionRoutes.get('/app/teams/:slug/attention', async (c) => {
       <PageHead
         trail={teamTrail(access.team, { label: 'Needs attention' })}
         title="Needs your attention"
-        sub="Overlaps between live runs, handoffs still waiting and policy reports that differ, each with the project, the run, the person when a record names one, and one next step."
+        help="Review overlaps, handoffs and policy reports here. Action items need a decision. Waiting items belong to someone else. Advisories highlight gaps in what STMA has seen. Use the linked pages to act."
         actions={
           <a class="btn btn-sm" href={`/app/teams/${access.team.slug}`}>
             Workspace overview
@@ -114,10 +114,7 @@ attentionRoutes.get('/app/teams/:slug/attention', async (c) => {
       />
       <section class="readiness-stack">
         <p>
-          {access.team.name} · a bounded view of retained observations. {boundsSentence(reading)} This
-          is not a global safety verdict or a notification subscription, and nothing on it changes
-          anything: accepting, resuming and cancelling happen where they always did, under their own
-          permissions.
+          {access.team.name} · a bounded view of retained observations. {boundsSentence(reading)}
         </p>
         {clipped.map((line) => (
           <p class="muted">{line}</p>
@@ -126,9 +123,6 @@ attentionRoutes.get('/app/teams/:slug/attention', async (c) => {
           reading.groups[section.state].length > 0 ? (
             <>
               <h2 style="margin:8px 0 0">{section.title}</h2>
-              <p class="muted" style="margin:0">
-                {section.note}
-              </p>
               {reading.groups[section.state].map((item) => (
                 <Row item={item} />
               ))}

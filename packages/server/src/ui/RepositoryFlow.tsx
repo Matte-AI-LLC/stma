@@ -52,9 +52,13 @@ export const RepositoryFlow = ({
       scope={<ScopePill workspace={slug} />}
       head={
         <PageHead
-          crumb={`${slug} · repositories`}
+          trail={[
+            { label: slug, href: `/app/teams/${slug}` },
+            { label: 'Integrations', href: `/app/teams/${slug}?tab=integrations` },
+            { label: 'Repository connections' },
+          ]}
           title="Repository connections"
-          sub="A connection holds provider credentials. A binding ties one exact repository to one project. Evidence is a third, separate claim."
+          help="A connection holds provider credentials. A binding ties one exact repository to one project. Evidence is a third, separate claim."
           actions={
             owner ? (
               <a class="btn btn-primary" href="#bind-repository">

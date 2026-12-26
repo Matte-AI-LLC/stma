@@ -1,7 +1,7 @@
 {
   "name": "stma",
   "private": true,
-  "version": "0.28.0",
+  "version": "0.28.1",
   "license": "Elastic-2.0",
   "description": "STMA — Speak to my Agent. AgentOps for teams that build with coding agents: one map of every run, collision warnings, team rules in every session, handoffs and evidence",
   "type": "module",
@@ -29,6 +29,6 @@
   },
   "devDependencies": {
     "@types/node": "^22.20.8",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   }
 }

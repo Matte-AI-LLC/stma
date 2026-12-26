@@ -1,6 +1,6 @@
 {
   "name": "@matteai/stma",
-  "version": "0.28.0",
+  "version": "0.28.1",
   "description": "STMA (Speak to my Agent) CLI — local-first agent fleet control plane: run lifecycle, work claims, policy publish/pull, environment baseline/preflight, and native lifecycle adapters for Claude Code, Codex and Cursor",
   "type": "module",
   "license": "Elastic-2.0",
@@ -48,7 +48,7 @@
     "smol-toml": "1.9.1",
     "tsup": "^9.0.0",
     "tsx": "^4.23.16",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.2",
     "yaml": "2.9.1"
   },
   "bugs": {

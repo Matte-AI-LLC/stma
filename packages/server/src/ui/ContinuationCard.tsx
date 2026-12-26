@@ -1,3 +1,4 @@
+import { CardTitle } from './SectionInfo';
 import type { continuationFor } from '../domain/continuation';
 
 type Continuation = Awaited<ReturnType<typeof continuationFor>>;
@@ -23,13 +24,10 @@ export const ContinuationCard = ({ view, runHref }: { view: Continuation; runHre
   return (
     <div class="card" id="continue-here">
       <div class="card-head">
-        <div>
-          <div class="card-title">Where your work stands</div>
-          <div class="card-note">
-            Your newest run in this project and what it last reported. An agent on your other machine reads the same with{' '}
-            <code>get_continuation</code>, with its environment compared against this one.
-          </div>
-        </div>
+        <CardTitle title="Your latest run">
+          Your newest run in this project and what it last reported. An agent on your other machine reads the same with{' '}
+          <code>get_continuation</code>, with its environment compared against this one.
+        </CardTitle>
         <a class="btn btn-sm" href={runHref(work.runId)}>
           Open the run
         </a>

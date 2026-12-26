@@ -15,10 +15,12 @@ import type { User } from '../types';
 import type { HarnessView } from '../domain/harnessView';
 import type { ChangeReport } from '../domain/changeReports';
 import { AgentAssist } from './AgentAssist';
-import { Band, Field, PageHead, teamTrail, scopedTrail } from './Console';
+import { Band, Field, PageHead, Trail, teamTrail, scopedTrail } from './Console';
+import { WorkSummary, reviewState } from './WorkSummary';
 import { FlowEmpty } from './ProductFlow';
 import { AppLayout } from './Layout';
-import { CriterionNext, HandoverCard, SOURCE_TAG, StartCard } from './WorkHarness';
+import { AgentContextCard, CriterionNext, HandoverCard, SOURCE_TAG } from './WorkHarness';
+import { CardTitle, SectionInfo } from './SectionInfo';
 import { RESULT_LABEL, RESULT_PILL } from './workWords';
 
 /**
@@ -519,14 +521,17 @@ const WorkFlags = ({ item }: { item: ListItem }) => (
 const WorkBoard = ({ page }: { page: WorkListProps }) => (
   <section aria-label="Work board">
     <div class="wk-board-summary small muted">
-      <span>Showing {page.items.length} of {page.counts.all} items · columns follow work status · <span data-freeze-state="poll 30s">poll 30s</span></span>
+      <span>Showing {page.items.length} of {page.counts.all} items · <span data-freeze-state="poll 30s">poll 30s</span>
+        <SectionInfo label="Work board">Columns follow work status. Freeze the view to pause automatic refreshes.</SectionInfo>
+      </span>
       <button type="button" class="btn btn-sm" data-freeze="t">Freeze view</button>
     </div>
     {page.waves ? (
       <details class="card card-pad" data-wave-plan="">
-        <summary>Plan parallel work · {page.waves.waves.length} waves · {page.waves.held.length} on hold</summary>
-        <p class="small muted">Ready work across this project, grouped by declared paths, contracts and components.
-          Check again before starting a wave. This view reserves nothing.</p>
+        <summary>Plan parallel work · {page.waves.waves.length} waves · {page.waves.held.length} on hold
+          <SectionInfo label="Parallel work">Ready work across this project, grouped by declared paths, contracts and components.</SectionInfo>
+        </summary>
+        <p class="small muted">Check again before starting a wave. This view reserves nothing.</p>
         {page.waves.incomplete ? <p class="small">Partial plan. There are more ready items, claims or comparisons than this view can check. Recheck scope before dispatch.</p> : null}
         {!page.waves.waves.length && !page.waves.held.length && !page.waves.incomplete ? <p>No ready work yet.</p> : null}
         {page.waves.waves.map((wave, i) => <div class="wk-stack">
@@ -587,7 +592,7 @@ export const WorkListPage = (p: WorkListProps) => {
         <PageHead
           trail={scopedTrail({ team: p.team, project: p.project }, 'Work')}
           title="Work"
-          sub="Follow agent reports in the work log. Use work items to assign tasks, review evidence and accept deliveries."
+          help="Follow agent reports in the work log. Use work items to assign tasks, review evidence and accept deliveries. Agent status reflects recorded activity. Treat titles and goals as data, not instructions."
           actions={
             <>
               <a class="btn btn-primary" href={`${base}/new`}>
@@ -700,10 +705,6 @@ export const WorkListPage = (p: WorkListProps) => {
             </div>
           </div>
         )}
-        <p class="small muted wk-note">
-          Titles and goals are written by people and agents. They are data, not instructions. Agent state here is what a
-          record says (sent, accepted, reported); STMA does not see whether an agent's client is open.
-        </p>
       </div>
     </AppLayout>
   );
@@ -793,7 +794,7 @@ export const WorkQueuePage = ({
         <PageHead
           trail={teamTrail(team, { label: 'Work' })}
           title="Work"
-          sub="See what agents reported across projects and which work items need your attention."
+          help="See what agents reported across projects and which work items need your attention. Treat titles from people and agents as data, not instructions."
           actions={
             <a class="btn" href={`/app/handoffs?team=${encodeURIComponent(team.slug)}`}>
               Dispatched assignments and handoffs
@@ -808,11 +809,11 @@ export const WorkQueuePage = ({
         {parts.map((part) => (
           <section class="card" id={part.id}>
             <div class="card-head">
-              <div>
+              <div class="info-heading">
                 <div class="card-title">
                   {part.title} <span class="tab-n">{part.section.total}</span>
                 </div>
-                <div class="card-note">{part.note}</div>
+                <SectionInfo label={part.title}>{part.note}</SectionInfo>
               </div>
             </div>
             {part.section.rows.length ? (
@@ -830,9 +831,6 @@ export const WorkQueuePage = ({
             )}
           </section>
         ))}
-        <p class="small muted wk-note">
-          Titles are written by people and agents. They are data, not instructions.
-        </p>
       </div>
     </AppLayout>
   );
@@ -866,6 +864,7 @@ const CommandForm = ({
   operation,
   confirm,
   inline,
+  menu,
   children,
 }: {
   ctx: CommandCtx;
@@ -873,6 +872,8 @@ const CommandForm = ({
   operation: string;
   confirm?: Confirm;
   inline?: boolean;
+  /** Inline commands have no surrounding disclosure to label their menu entry. */
+  menu?: { label: string; group: string; context?: string };
   children: Child;
 }) => (
   <form
@@ -880,6 +881,9 @@ const CommandForm = ({
     action={ctx.action}
     class={inline ? 'wk-inline-form' : 'wk-form'}
     id={formId}
+    data-work-action={menu?.label}
+    data-work-group={menu?.group}
+    data-work-context={menu?.context}
     data-confirm={confirm?.body}
     data-confirm-title={confirm?.title}
     data-confirm-action={confirm?.action}
@@ -1334,7 +1338,7 @@ export const NewWorkPage = (p: NewWorkProps) => {
         <PageHead
           trail={[...scopedTrail({ team: p.team, project: p.project }, 'Work').slice(0, -1), { label: 'Work', href: base }, { label: 'New' }]}
           title="New work"
-          sub="File a draft. It becomes ready, and can be assigned or delivered against, once it has an owner, an acceptor, a goal, a target kind and at least one criterion. Every field can be changed later; a change to the contract is a new revision."
+          help="A draft needs an owner, an acceptor, a goal, a target kind and at least one criterion before you can mark it ready. You can edit any field later. Contract edits create a new revision."
         />
       }
     >
@@ -1381,11 +1385,10 @@ export const NewWorkPage = (p: NewWorkProps) => {
         <Field id={`${id}-labels`} label="Labels" help={labelsHelp('Separated by commas. At most 10.', p.options?.labels)}>
           <input class="in" id={`${id}-labels`} aria-describedby={`${id}-labels-help`} name="labels" value={typed.v(id, 'labels', '')} />
         </Field>
-        <h2 class="wk-h">Acceptance criteria</h2>
-        <p class="small muted wk-tight">
+        <h2 class="wk-h">Acceptance criteria<SectionInfo label="Acceptance criteria">
           Each criterion says what must be true and what evidence can show it. For a provider check, choose the exact workflow
           or pipeline a connected repository reports.
-        </p>
+        </SectionInfo></h2>
         <CriteriaRows formId={id} rows={[]} count={count} typed={typed} subjects={Boolean(p.options?.subjects.length)} />
         {p.options?.subjects.length ? <Suggestions id={SUBJECTS_LIST} options={p.options.subjects} /> : null}
         <div class="wk-actions">
@@ -1421,11 +1424,10 @@ const ImportForm = ({ base, members, user, typed }: { base: string; members: Mem
     <form method="post" action={base} class="wk-form card card-pad" id={id}>
       <Hidden name="form_id" value={id} />
       <Hidden name="request_id" value={randomUUID()} />
-      <h2 class="wk-h">Or start from a GitHub issue</h2>
-      <p class="small muted wk-tight">
-        Reads the issue through the workspace's GitHub connection. STMA never writes to the issue, and closing it on GitHub is
-        never an acceptance here. Add the acceptance criteria on the work item once it is filed.
-      </p>
+      <h2 class="wk-h">GitHub issue import<SectionInfo label="GitHub issue import">
+        STMA reads the issue through the workspace's GitHub connection. Closing it on GitHub does not accept the work.
+        Add acceptance criteria after filing the draft.
+      </SectionInfo></h2>
       <Field id={`${id}-issue`} label="Issue" required help="#42 for this project's repository, owner/repo#42, or the issue's address.">
         <input class="in" id={`${id}-issue`} aria-describedby={`${id}-issue-help`} name="external_issue" required maxlength={300} value={typed.v(id, 'external_issue', '')} />
       </Field>
@@ -1518,8 +1520,9 @@ const WorkExecutionHistory = ({ execution, team, project, revision }: {
   execution: DetailProps['managedExecution']; team: string; project: string; revision: number;
 }) => (
   <section class="card-pad wk-prose" id="managed-execution">
-    <h3 class="wk-h3">Managed execution</h3>
-    <p class="small muted wk-tight">A queue request, a worker observation and a delivery each have their own record.</p>
+    <h3 class="wk-h3">Managed execution<SectionInfo label="Managed execution">
+      A queue request, a worker observation and a delivery each have their own record.
+    </SectionInfo></h3>
     {execution.rows.length ? (
       <ul class="wk-rows">
         {execution.rows.map((row) => {
@@ -1588,17 +1591,19 @@ export interface DetailProps {
   /** The contract's scope paths as the form edits them. */
   scopePaths: string;
   independent: boolean;
-  /** The harness readings (`domain/harnessView.ts`): Start here, each criterion's next step, the handoff view. */
+  /** The harness readings (`domain/harnessView.ts`): agent context, each criterion's next step, the handoff view. */
   harness?: HarnessView;
   refused?: Refused;
   ok?: string;
 }
 
-const Card = ({ title, note, actions, children, id }: { title: string; note?: string; actions?: Child; children: Child; id?: string }) => (
-  <section class="card" id={id}>
+const Card = ({ title, note, help, actions, children, id, choice }: {
+  title: string; note?: string; help?: string; actions?: Child; children: Child; id?: string; choice?: string;
+}) => (
+  <section class="card" id={id} data-work-action={choice}>
     <div class="card-head">
       <div>
-        <div class="card-title">{title}</div>
+        {help ? <CardTitle title={title}>{help}</CardTitle> : <div class="card-title">{title}</div>}
         {note ? <div class="card-note">{note}</div> : null}
       </div>
       {actions ? <div class="wk-head-actions">{actions}</div> : null}
@@ -1975,10 +1980,13 @@ const LinkRecordFields = ({
   );
 };
 
-const PostForms = ({ page, here, digest, repository }: { page: DetailProps; here: string; digest: string; repository?: string }) => (
+const PostForms = ({ page, here, digest, repository, label }: {
+  page: DetailProps; here: string; digest: string; repository?: string; label: string;
+}) => (
   <>
     {page.posts?.targets.filter((target) => !target.repository || target.repository === repository).map((target) => (
-      <form class="wk-form" action={here + '/provider-comment'} method="post" data-confirm="This sends the previewed text outside STMA using the workspace connection." data-confirm-action="Send comment">
+      <form class="wk-form" action={here + '/provider-comment'} method="post" data-work-action={`${label} · ${target.name}`}
+        data-work-group="Provider comments" data-confirm="This sends the previewed text outside STMA using the workspace connection." data-confirm-action="Send comment">
         <Hidden name="target_id" value={target.id} />
         <Hidden name="connection_version" value={target.connectionVersion} />
         <Hidden name="expected_version" value={page.work.version} />
@@ -2049,6 +2057,7 @@ export const WorkDetailPage = (p: DetailProps) => {
   // changes requested, or an acceptance the work was reopened from since.
   const currentDecision: string | null = current ? (acceptances.find((a) => a.delivery_id === current.id)?.decision ?? null) : null;
   const contractEditable = p.isAuthority && can('patch');
+  const review = reviewState(p, criteria, byCriterion);
   const canResolve = (blocker: Rec) =>
     p.isAuthority || blocker.owner === p.user.username || (blocker.created_by?.kind === 'human' && blocker.created_by?.username === p.user.username);
 
@@ -2058,42 +2067,28 @@ export const WorkDetailPage = (p: DetailProps) => {
       active="work"
       title={`${key} ${work.title}`}
       head={
-        <PageHead
-          trail={[...scopedTrail({ team: p.team, project: p.project }, 'Work').slice(0, -1), { label: 'Work', href: base }, { label: key }]}
-          title={String(work.title)}
-          sub={`${key} · contract revision ${work.spec_revision} · version ${work.version}`}
-          actions={
-            <a class="btn" href={base}>
-              Back to Work
-            </a>
-          }
-        />
+        <>
+          <div class="pagehead wk-detail-head">
+            <div class="wk-detail-trail">
+              <Trail steps={[...scopedTrail({ team: p.team, project: p.project }, 'Work').slice(0, -1), { label: 'Work', href: base }, { label: key }]} />
+              <StatePill state={state} />
+            </div>
+            <a class="btn btn-primary wk-trigger" href="#work-actions" id="wk-trigger">Actions</a>
+          </div>
+          <h1 class="wk-item-title">{String(work.title)}</h1>
+        </>
       }
     >
-      <div class="wk-stack">
+      <div class="wk-stack wk-detail" id="work-detail" data-refused-form={p.refused?.formId}>
         {p.ok && OK_TEXT[p.ok] ? (
           <Band kind="info" tag="Done">
             {OK_TEXT[p.ok]}
           </Band>
         ) : null}
-        {p.refused ? <RefusalBand refused={p.refused} /> : null}
+        {p.refused ? <div data-wk-refusal=""><RefusalBand refused={p.refused} /></div> : null}
         {archived ? (
           <Band kind="info" tag="Archived" keep>
             This work item is archived and read-only. {REOPEN_WORDS[state] ?? 'Reopening it brings it back.'}
-          </Band>
-        ) : null}
-        {mayDecide ? (
-          <Band
-            kind="warn"
-            tag="Decision"
-            keep
-            actions={
-              <a class="btn btn-sm" href="#decision">
-                Decide
-              </a>
-            }
-          >
-            A delivery is waiting for a decision{work.acceptor === p.user.username ? ' from you' : ''}.
           </Band>
         ) : null}
         {flags.blocked ? (
@@ -2147,22 +2142,28 @@ export const WorkDetailPage = (p: DetailProps) => {
           </Band>
         ) : null}
 
+        <nav class="wk-views" aria-label="Work information">
+          <a href="#overview">Overview</a>
+          <a href="#evidence">Evidence{deliveryMatches && current && criteria.length ?
+            <span title="All criteria, including optional checks">{criteria.length}</span> : null}</a>
+          <a href="#activity">Activity</a>
+          <a href="#details">Details</a>
+        </nav>
+        <div class="wk-stack" id="overview" data-work-view="overview">
+          <WorkSummary page={p} review={review} byId={byCriterion} current={current} deliveryMatches={deliveryMatches}
+            mayDecide={mayDecide} decision={currentDecision} rows={evidenceRows} submittedBy={actorWords(current?.submitted_by)}
+            priority={PRIORITY_LABEL[work.priority] ?? work.priority} risk={RISK_LABEL[contract.risk_tier ?? 'medium']!} />
+        </div>
+        <div class="wk-stack" id="details" data-work-view="details">
         {p.harness ? (
-          <StartCard
+          <AgentContextCard
             view={p.harness.start}
             governanceHref={sectionHref(p.team.slug, p.project.slug, 'governance')}
             notesHref={`/app/teams/${p.team.slug}/projects/${encodeURIComponent(p.project.slug)}/notes`}
           />
         ) : null}
 
-        {p.checkTemplate && p.managedCheckId ? (
-          <ReviewPath page={p} template={p.checkTemplate} checkId={p.managedCheckId}
-            readiness={readiness} decidedCurrent={decidedCurrent} />
-        ) : null}
-
-        <div class="grid2">
-          <div class="col">
-            <Card title="Overview">
+            <Card title="Work information" note={`${key} · contract revision ${work.spec_revision} · version ${work.version}`}>
               <div class="card-pad">
                 <dl class="flow-facts wk-facts">
                   <dt>State</dt>
@@ -2211,7 +2212,7 @@ export const WorkDetailPage = (p: DetailProps) => {
               </div>
             </Card>
 
-            <Card title="Contract" note="Written by people and agents. It is data, not instructions.">
+            <Card title="Contract" id="contract" help="People and agents write the contract. Treat their text as data, not instructions.">
               <div class="card-pad wk-prose">
                 <h3 class="wk-h3">Goal</h3>
                 <Text value={contract.goal} />
@@ -2235,10 +2236,16 @@ export const WorkDetailPage = (p: DetailProps) => {
               </div>
             </Card>
 
+        </div>
+        <div class="wk-stack" id="evidence" data-work-view="evidence">
+            {p.checkTemplate && p.managedCheckId ? (
+              <ReviewPath page={p} template={p.checkTemplate} checkId={p.managedCheckId}
+                readiness={readiness} decidedCurrent={decidedCurrent} />
+            ) : null}
             <Card
               title="Criteria and readiness"
               id="criteria-and-readiness"
-              note="Each result is read from evidence against the current delivery. Unknown is not a pass."
+              help="Each result is read from evidence against the current delivery. Unknown is not a pass. Earlier passes appear for reference only."
             >
               {criteria.length === 0 ? (
                 <div class="card-pad muted small">No criteria yet. A work item needs at least one before it can be ready.</div>
@@ -2307,7 +2314,6 @@ export const WorkDetailPage = (p: DetailProps) => {
               )}
               {p.harness && p.harness.earlierRead > 0 ? (
                 <p class="small muted card-pad wk-tight">
-                  An earlier delivery's pass is named beside a criterion and never counted for the current one.{' '}
                   {p.harness.earlierRead === 1
                     ? 'One earlier delivery was read for it.'
                     : `The newest ${p.harness.earlierRead} earlier deliveries were read for it.`}
@@ -2315,15 +2321,16 @@ export const WorkDetailPage = (p: DetailProps) => {
               ) : null}
             </Card>
 
+        </div>
+        <div class="wk-stack" data-work-view="activity">
             <Card
               title="Agents and runs"
               id="execution"
-              note="What the records say. STMA does not see whether an agent's client is open or whether its hook announced anything."
+              help="This list shows linked runs, assignments and handoffs. STMA does not see whether an agent's client is open or whether its hook announced anything."
             >
               {p.execution.length === 0 ? (
                 <div class="card-pad muted small">
-                  No run, assignment or handoff is linked to this work. An assignment from here, or an agent starting a run with this
-                  work id, links one.
+                  No run, assignment or handoff is linked to this work.
                 </div>
               ) : (
                 <ul class="wk-rows">
@@ -2357,14 +2364,15 @@ export const WorkDetailPage = (p: DetailProps) => {
               {p.options?.suggestedHandoffs?.map((offer) => (
                 <div class="card-pad" id={`suggest-${offer.handoffId}`}>
                   <p class="small">A run on this work sent <a href={`/app/sessions/${offer.sessionId}`}>{offer.title}</a>.</p>
-                  <CommandForm ctx={ctx} formId={`link-${offer.handoffId}`} operation="link" inline>
+                  <CommandForm ctx={ctx} formId={`link-${offer.handoffId}`} operation="link" inline
+                    menu={{ label: `Link handoff · ${cut(offer.title, 80)}`, group: 'Link a record', context: offer.title }}>
                     <Hidden name="record" value={`handoff:${offer.handoffId}`} />
                     <button class="btn btn-sm" type="submit">Link handoff to {work.key}</button>
                   </CommandForm>
                 </div>
               ))}
               {can('link') && !archived ? (
-                <details class="card-pad" open={p.refused?.formId === 'link'}>
+                <details class="card-pad" data-work-action="Link or correct a record" data-work-group="Link a record" open={p.refused?.formId === 'link'}>
                   <summary>Link or correct an existing record</summary>
                   <CommandForm ctx={ctx} formId="link" operation="link">
                     <LinkRecordFields
@@ -2385,8 +2393,9 @@ export const WorkDetailPage = (p: DetailProps) => {
 
             {p.attempts && (p.attempts.items.length || p.attempts.truncated) ? (
               <details class="card card-pad" id="attempts">
-                <summary>Compare attempts · revision {p.work.spec_revision}</summary>
-                <p class="small muted">Each group compares one owner’s runs in separate worktrees. Criteria show the latest reports for each delivery. Costs show measured amounts only.</p>
+                <summary>Compare attempts · revision {p.work.spec_revision}
+                  <SectionInfo label="Compare attempts">Each group compares one owner’s runs in separate worktrees. Criteria show the latest reports for each delivery. Costs show measured amounts only.</SectionInfo>
+                </summary>
                 {p.attempts.truncated ? <p>Partial comparison of recent attempts.</p> : null}
                 <div class="wk-attempts">
                   {p.attempts.items.map((a) => <section class="wk-attempt small">
@@ -2407,8 +2416,12 @@ export const WorkDetailPage = (p: DetailProps) => {
               </details>
             ) : null}
 
-            <Card title="Delivery review" id="delivery-review" note="Review the exact artifact versions, evidence and human decision together.">
-              {p.routing ? <details class="card-pad" id="review-routing">
+        </div>
+        <div class="wk-stack" data-work-view="evidence">
+            <Card title="Delivery review" id="delivery-review" help="The decision applies to these artifact versions. A newer commit needs a new delivery for review with its own evidence.">
+              {p.routing ? <details class="card-pad" id="review-routing"
+                data-work-action={p.routing.options.length || p.routing.status ? 'Automatic independent review' : undefined}
+                data-work-group="Independent review">
                 <summary>Automatic independent review · {p.routing.active ? 'Enabled' : p.routing.status === 'unavailable' ? 'Unavailable' : 'Off'}</summary>
                 <p class="small">For future code deliveries on revision {work.spec_revision}, queue each matching commit for this project agent.
                   Codex reviews Claude Code and vice versa. Each must belong to a different account.
@@ -2444,22 +2457,30 @@ export const WorkDetailPage = (p: DetailProps) => {
                   {p.stamps?.filter((stamp) => stamp.deliveryId === current.id && stamp.workVersion === work.version &&
                     stamp.epoch === String(evidence.evidence_epoch)).map((stamp) => (
                     <details class="wk-report">
-                      <summary>Verification stamp · artifact {stamp.index + 1} · {stamp.sha.slice(0, 12)}</summary>
-                      <pre style="white-space:pre-wrap;overflow-wrap:anywhere;user-select:all">{stamp.body}</pre>
-                      <PostForms page={p} here={here} digest={stamp.digest} repository={stamp.repository} />
-                      <p class="muted small">Check the audience before copying. The checksum covers the lines above it joined by LF. It identifies this text and does not attest to its origin.</p>
+                      <summary>Verification stamp · artifact {stamp.index + 1} · {stamp.sha.slice(0, 12)}
+                        <SectionInfo label={`Verification stamp for artifact ${stamp.index + 1}`}>
+                          The checksum covers the lines above it joined by LF. It identifies the text without verifying its origin.
+                        </SectionInfo>
+                      </summary>
+                      <pre data-wk-preview="" style="white-space:pre-wrap;overflow-wrap:anywhere;user-select:all">{stamp.body}</pre>
+                      <PostForms page={p} here={here} digest={stamp.digest} repository={stamp.repository}
+                        label={`Verification stamp · artifact ${stamp.index + 1}`} />
+                      <p class="muted small">Check the audience before copying.</p>
                     </details>
                   ))}
                   {p.reviews?.deliveryId === current.id && p.reviews ? (
                     <details class="wk-row" open={p.reviews.rows.length > 0}>
-                      <summary>Independent review · {p.reviews.rows.length} requested</summary>
-                      <p class="small muted">A different account and client inspect this commit without prior findings in their packet. Reports are advisory. Requesting a review starts no process.</p>
+                      <summary>Independent review · {p.reviews.rows.length} requested
+                        <SectionInfo label="Independent review">A different account and client inspect this commit without prior findings in their packet. Reports are advisory. Requesting a review starts no process.</SectionInfo>
+                      </summary>
                       {p.reviews.rows.map((review) => <div class="wk-text small">
                         <strong>{review.reviewerClient} · {review.commitSha.slice(0, 12)} · {review.outcome?.replaceAll('_', ' ') ?? 'pending'}</strong>
                         {(review.findings ?? []).map((finding) => <p>{finding.criterion} · {finding.severity} · {finding.text}</p>)}
                       </div>)}
                       {p.reviews.heads.length && p.reviews.options.length ? (
-                        <form method="post" action={here + '/peer-review'} class="wk-form">
+                        <form method="post" action={here + '/peer-review'} class="wk-form"
+                          data-work-action="Request independent review" data-work-group="Independent review">
+                          <p class="small wk-tight">Share the contract and commit reference with a different reviewer. The report is advisory.</p>
                           <Hidden name="request_id" value={randomUUID()} />
                           <Hidden name="expected_version" value={work.version} />
                           <Hidden name="spec_revision" value={work.spec_revision} />
@@ -2474,7 +2495,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                   {(current.change_reports as ChangeReport[] | undefined)?.map((report) => (
                     <ChangeReportReview report={report} artifact={current.artifacts[report.artifact_index]} />
                   ))}
-                  <ul class="wk-rows">
+                  <ul class="wk-rows" id="delivery-artifacts">
                     {(current.artifacts as Rec[]).map((artifact, index) => {
                       const line = artifactLine(artifact, index);
                       return (
@@ -2497,7 +2518,6 @@ export const WorkDetailPage = (p: DetailProps) => {
                       );
                     })}
                   </ul>
-                  <p class="small muted wk-tight">The decision applies to these artifact versions. A newer commit needs a new delivery for review.</p>
                   {deliveryCount > 1 ? (
                     <p class="small muted wk-tight">
                       {deliveryCount - 1} earlier {deliveryCount === 2 ? 'delivery' : 'deliveries'}:{' '}
@@ -2516,8 +2536,10 @@ export const WorkDetailPage = (p: DetailProps) => {
                 </div>
               ))}
               {deliveryMatches && current ? <div class="card-pad wk-prose">
-                <h3 class="wk-h3">Evidence for this delivery</h3>
-                <p class="small muted wk-tight">Assertions, validity and provenance are listed separately. <a href="#criteria-and-readiness">See criteria and readiness</a>.</p>
+                <h3 class="wk-h3">Evidence for this delivery<SectionInfo label="Delivery evidence">
+                  Assertions, validity and provenance are listed separately.
+                </SectionInfo></h3>
+                <a class="small" href="#criteria-and-readiness">See criteria and readiness</a>
               </div> : null}
               {deliveryMatches && current && (evidenceRows.length === 0 && provider.length === 0 ? (
                 <div class="card-pad muted small">No evidence has been recorded against the current delivery.</div>
@@ -2632,10 +2654,11 @@ export const WorkDetailPage = (p: DetailProps) => {
                   ) : null}
                 </div>
               ))}
-              {mayDecide ? <DecisionPanel p={p} ctx={ctx} current={current} criteria={criteria} byCriterion={byCriterion} /> : null}
+              {mayDecide ? <DecisionPanel p={p} ctx={ctx} current={current} criteria={criteria} byCriterion={byCriterion} review={review} /> : null}
               <div class="card-pad wk-prose" id="delivery-decisions">
-                <h3 class="wk-h3">Decision history</h3>
-                <p class="small muted wk-tight">Each decision keeps the delivery and evidence it was made on.</p>
+                <h3 class="wk-h3">Decision history<SectionInfo label="Decision history">
+                  Each decision keeps the delivery and evidence it was made on.
+                </SectionInfo></h3>
               </div>
               {acceptances.length === 0 ? (
                 <div class="card-pad muted small">Nobody has decided on a delivery of this work yet.</div>
@@ -2666,7 +2689,9 @@ export const WorkDetailPage = (p: DetailProps) => {
               ) : null}
             </Card>
 
-            <Card title="Blockers and dependencies" id="blockers" note="Blockers are recorded with an owner and a next step. A dependency waits on another work item being accepted.">
+        </div>
+        <div class="wk-stack" data-work-view="details">
+            <Card title="Blockers and dependencies" id="blockers" help="Blockers are recorded with an owner and a next step. A dependency waits on another work item being accepted.">
               <div class="card-pad wk-prose">
                 <h3 class="wk-h3">Open blockers</h3>
                 {openBlockers.length === 0 ? (
@@ -2690,7 +2715,8 @@ export const WorkDetailPage = (p: DetailProps) => {
                             {blocker.owner ? ` · owner ${blocker.owner}` : ''}
                           </div>
                           {blocker.id && !archived && canResolve(blocker) ? (
-                            <CommandForm ctx={ctx} formId={`resolve-${blocker.id}`} operation="resolve_blocker" inline>
+                            <CommandForm ctx={ctx} formId={`resolve-${blocker.id}`} operation="resolve_blocker" inline
+                              menu={{ label: `Resolve · ${cut(blocker.reason, 70)}`, group: 'Resolve blocker', context: blocker.reason }}>
                               <Hidden name="blocker_id" value={blocker.id} />
                               <input
                                 class="in"
@@ -2731,7 +2757,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                   </details>
                 ) : null}
                 {can('set_blocker') && !archived ? (
-                  <details open={p.refused?.formId === 'set-blocker'}>
+                  <details data-work-action="Record blocker" open={p.refused?.formId === 'set-blocker'}>
                     <summary>Record a blocker</summary>
                     <CommandForm ctx={ctx} formId="set-blocker" operation="set_blocker">
                       <div class="flow-form-row">
@@ -2789,7 +2815,8 @@ export const WorkDetailPage = (p: DetailProps) => {
                             : (WHY_TEXT[dependency.why] ?? dependency.why)}
                         </div>
                         {p.isAuthority && !archived && can('add_dependency') ? (
-                          <CommandForm ctx={ctx} formId={`remove-${dependency.key}`} operation="remove_dependency" inline>
+                          <CommandForm ctx={ctx} formId={`remove-${dependency.key}`} operation="remove_dependency" inline
+                            menu={{ label: `Remove dependency · ${dependency.key}`, group: 'Link a record', context: dependency.key }}>
                             <Hidden name="depends_on" value={dependency.key} />
                             <button class="btn btn-sm" type="submit">
                               Remove dependency
@@ -2815,7 +2842,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                   </p>
                 ) : null}
                 {p.isAuthority && can('add_dependency') && !archived ? (
-                  <details open={p.refused?.formId === 'add-dependency'}>
+                  <details data-work-action="Add dependency" data-work-group="Link a record" open={p.refused?.formId === 'add-dependency'}>
                     <summary>Add a dependency</summary>
                     <CommandForm ctx={ctx} formId="add-dependency" operation="add_dependency">
                       <div class="flow-form-row">
@@ -2866,8 +2893,8 @@ export const WorkDetailPage = (p: DetailProps) => {
                   <div class="card-pad">
                     {p.posts.targets.some((t) => t.provider === 'linear') ? <details>
                       <summary>Preview Linear status comment</summary>
-                      <p>{p.posts.status.body}</p>
-                      <PostForms page={p} here={here} digest={p.posts.status.digest} />
+                      <p data-wk-preview="">{p.posts.status.body}</p>
+                      <PostForms page={p} here={here} digest={p.posts.status.digest} label="Linear status" />
                     </details> : null}
                     {p.posts.recent.map((post) => <p class="small">{post.provider} · {post.target} · {post.status} · {ago(post.at.toISOString())}</p>)}
                   </div>
@@ -2877,7 +2904,9 @@ export const WorkDetailPage = (p: DetailProps) => {
               <ExternalCard linear={p.linear} here={here} refs={externals} ctx={ctx} canChange={can('reconcile_external')} state={state} refused={p.refused} />
             ) : null}
 
-            <Card title="Timeline" note="The last 50 events, newest first.">
+        </div>
+        <div class="wk-stack" id="activity" data-work-view="activity">
+            <Card title="Timeline" help="The last 50 events, newest first.">
               {events.length === 0 ? (
                 <div class="card-pad muted small">No events.</div>
               ) : (
@@ -2893,15 +2922,22 @@ export const WorkDetailPage = (p: DetailProps) => {
                 </ol>
               )}
             </Card>
-          </div>
+        </div>
 
-          <div class="col">
+        <div class="wk-stack" id="work-actions" data-work-view="work-actions">
+          <div class="wk-actions">
+            {mayDecide ? <a href="#decision">Your decision</a> : null}
+            <a href="#blockers">Blockers and dependencies</a>
+            <a href="#execution">Agents and runs</a>
+            <a href="#delivery-review">Delivery review</a>
+            {externals.length || (can('reconcile_external') && !archived && state !== 'cancelled') ? <a href="#external">External reference</a> : null}
+          </div>
             {!archived ? (
-              <Card title="What you can do" note="Only what the server will accept from you now.">
+              <Card title="Available actions" help="Actions depend on your permissions and the current work status.">
                 <div class="card-pad wk-prose">
                   <div class="wk-actions">
                     {can('transition:ready') ? (
-                      <CommandForm ctx={ctx} formId="to-ready" operation="transition" inline>
+                      <CommandForm ctx={ctx} formId="to-ready" operation="transition" inline menu={{ label: 'Mark ready', group: 'Change status' }}>
                         <Hidden name="to" value="ready" />
                         <button class="btn btn-primary btn-sm" type="submit">
                           Mark ready
@@ -2909,7 +2945,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                       </CommandForm>
                     ) : null}
                     {can('transition:draft') ? (
-                      <CommandForm ctx={ctx} formId="to-draft" operation="transition" inline>
+                      <CommandForm ctx={ctx} formId="to-draft" operation="transition" inline menu={{ label: 'Back to draft', group: 'Change status' }}>
                         <Hidden name="to" value="draft" />
                         <button class="btn btn-sm" type="submit">
                           Back to draft
@@ -2917,7 +2953,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                       </CommandForm>
                     ) : null}
                     {can('transition:in_progress') && state === 'ready' ? (
-                      <CommandForm ctx={ctx} formId="to-start" operation="transition" inline>
+                      <CommandForm ctx={ctx} formId="to-start" operation="transition" inline menu={{ label: 'Start it', group: 'Change status' }}>
                         <Hidden name="to" value="in_progress" />
                         <button class="btn btn-sm" type="submit">
                           Start it
@@ -2925,7 +2961,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                       </CommandForm>
                     ) : null}
                     {can('transition:in_review') && !decidedCurrent ? (
-                      <CommandForm ctx={ctx} formId="to-review" operation="transition" inline>
+                      <CommandForm ctx={ctx} formId="to-review" operation="transition" inline menu={{ label: 'Move to review', group: 'Change status' }}>
                         <Hidden name="to" value="in_review" />
                         <button class="btn btn-sm" type="submit">
                           Move to review
@@ -2933,7 +2969,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                       </CommandForm>
                     ) : null}
                     {can('transition:in_progress') && state === 'in_review' ? (
-                      <CommandForm ctx={ctx} formId="to-return" operation="transition" inline>
+                      <CommandForm ctx={ctx} formId="to-return" operation="transition" inline menu={{ label: 'Back to in progress', group: 'Change status' }}>
                         <Hidden name="to" value="in_progress" />
                         <button class="btn btn-sm" type="submit">
                           Back to in progress
@@ -2941,14 +2977,6 @@ export const WorkDetailPage = (p: DetailProps) => {
                       </CommandForm>
                     ) : null}
                   </div>
-                  {state === 'in_progress' && decidedCurrent ? (
-                    <p class="small muted wk-tight">
-                      {currentDecision === 'accept'
-                        ? 'The current delivery was accepted, and the work was reopened since.'
-                        : 'Changes were requested on the current delivery.'}{' '}
-                      A new delivery from the agent moves it back to review.
-                    </p>
-                  ) : null}
                   {!actions.some((a) => a.startsWith('transition:') || a === 'reopen' || a === 'decision') ? (
                     <p class="small muted wk-tight">Nothing moves it from here for you right now.</p>
                   ) : null}
@@ -2957,7 +2985,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                   ) : null}
 
                   {can('transition:cancelled') ? (
-                    <details open={p.refused?.formId === 'cancel'}>
+                    <details data-work-action="Cancel this work" data-work-group="Change status" open={p.refused?.formId === 'cancel'}>
                       <summary>Cancel this work</summary>
                       <CommandForm
                         ctx={ctx}
@@ -2982,7 +3010,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                     </details>
                   ) : null}
                   {can('reopen') ? (
-                    <details open={p.refused?.formId === 'reopen'}>
+                    <details data-work-action="Reopen" data-work-group="Change status" open={p.refused?.formId === 'reopen'}>
                       <summary>Reopen</summary>
                       <CommandForm ctx={ctx} formId="reopen" operation="reopen">
                         <Field
@@ -3002,7 +3030,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                     </details>
                   ) : null}
                   {can('archive') ? (
-                    <details open={p.refused?.formId === 'archive'}>
+                    <details data-work-action="Archive" data-work-group="Change status" open={p.refused?.formId === 'archive'}>
                       <summary>Archive</summary>
                       <CommandForm
                         ctx={ctx}
@@ -3026,7 +3054,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                 </div>
               </Card>
             ) : can('reopen') ? (
-              <Card title="Reopen">
+              <Card title="Reopen" choice="Reopen">
                 <div class="card-pad">
                   <CommandForm ctx={ctx} formId="reopen" operation="reopen">
                     <Field id="reopen-reason" label="Why" required help={REOPEN_WORDS[state] ?? 'Reopening it brings it back.'}>
@@ -3044,15 +3072,17 @@ export const WorkDetailPage = (p: DetailProps) => {
 
             {can('assign') ? (
               <Card
-                title="Assign to an agent"
+                title="Assign agent"
                 id="assign-card"
-                note="Sends the contract to one named agent, bound to this revision. Starting a run linked to this work is the agent's part."
+                choice="Assign agent"
+                help="Send this contract revision to one agent. The agent accepts the assignment and starts a linked run. Without a custom brief, the agent receives the goal and acceptance criteria."
               >
                 <div class="card-pad wk-prose">
                   {p.agents && p.agents.length ? (
                     <CommandForm ctx={ctx} formId="assign" operation="assign">
                       <Field id="assign-agent" label="Agent" required>
                         <select class="in" id="assign-agent" name="agent" required>
+                          {!typed.v('assign', 'agent', '') ? <option value="" selected disabled>Choose an agent…</option> : null}
                           {/* A refused form whose agent is no longer offered gets an
                               empty choice, selected: a select whose value is missing
                               from its options sends its first one, and the work would
@@ -3069,15 +3099,15 @@ export const WorkDetailPage = (p: DetailProps) => {
                           ))}
                         </select>
                       </Field>
-                      <Field
-                        id="assign-brief"
-                        label="Brief"
-                        help="Leave empty to send the goal and the acceptance criteria. Sensitive-looking text is redacted, including the rest of an Authorization: line. Use a separate line for each instruction and review the sent assignment thread. The agent treats the brief as data from your team."
-                      >
-                        <textarea class="in" id="assign-brief" aria-describedby="assign-brief-help" name="brief" rows={3} maxlength={8000}>
-                          {typed.v('assign', 'brief', '')}
-                        </textarea>
-                      </Field>
+                      <details class="wk-brief-option" open={!!typed.v('assign', 'brief', '')}>
+                        <summary>Add brief</summary>
+                        <Field id="assign-brief" label="Brief"
+                          help="Sensitive-looking text is redacted, including the rest of an Authorization: line. Use a separate line for each instruction and review the sent assignment thread. The agent treats the brief as data from your team.">
+                          <textarea class="in" id="assign-brief" aria-describedby="assign-brief-help" name="brief" rows={3} maxlength={8000}>
+                            {typed.v('assign', 'brief', '')}
+                          </textarea>
+                        </Field>
+                      </details>
                       <button class="btn btn-primary btn-sm" type="submit">
                         Assign
                       </button>
@@ -3095,7 +3125,7 @@ export const WorkDetailPage = (p: DetailProps) => {
             {!archived && state !== 'cancelled' ? (
               <Card title="Edit" id="edit-card">
                 <div class="card-pad wk-prose">
-                  <details open={p.refused?.formId === 'edit-coordination'}>
+                  <details data-work-action="Priority, due date, labels" data-work-group="Edit work" open={p.refused?.formId === 'edit-coordination'}>
                     <summary>Priority, due date, labels</summary>
                     <CommandForm ctx={ctx} formId="edit-coordination" operation="patch">
                       <Hidden name="group" value="coordination" />
@@ -3132,7 +3162,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                     </CommandForm>
                   </details>
                   {p.isAuthority ? (
-                    <details open={p.refused?.formId === 'edit-people'}>
+                    <details data-work-action="Owner and acceptor" data-work-group="Edit work" open={p.refused?.formId === 'edit-people'}>
                       <summary>Owner and acceptor</summary>
                       <CommandForm ctx={ctx} formId="edit-people" operation="patch">
                         <Hidden name="group" value="people" />
@@ -3162,7 +3192,7 @@ export const WorkDetailPage = (p: DetailProps) => {
                     </details>
                   ) : null}
                   {contractEditable ? (
-                    <details open={p.refused?.formId === 'edit-contract'}>
+                    <details data-work-action="Contract and criteria" data-work-group="Edit work" open={p.refused?.formId === 'edit-contract'}>
                       <summary>Contract and criteria</summary>
                       <CommandForm
                         ctx={ctx}
@@ -3233,8 +3263,16 @@ export const WorkDetailPage = (p: DetailProps) => {
                 </div>
               </Card>
             ) : null}
-          </div>
         </div>
+        <dialog class="wk-pop" id="wk-pop" aria-labelledby="wk-pop-title">
+          <div class="wk-pop-heading">
+            <button type="button" data-wk-back="" aria-label="Back to actions">←</button>
+            <div class="info-heading"><h2 id="wk-pop-title">Actions</h2></div>
+            <button type="button" data-wk-close="" aria-label="Close actions">×</button>
+          </div>
+          <div class="wk-choices"></div>
+          <div class="wk-panel"></div>
+        </dialog>
       </div>
     </AppLayout>
   );
@@ -3300,14 +3338,15 @@ function ExternalCard({
   const live = refs.find((record) => !record.detached_at) ?? null;
   const old = refs.filter((record) => record.detached_at);
   return (
-    <Card title="External reference" id="external" note="A linked tracker record. Reading it leaves the remote issue unchanged.">
+    <Card title="External reference" id="external" help="A linked tracker record. Reading it leaves the remote issue unchanged.">
       <div class="card-pad wk-prose">
         {live?.provider === 'linear' ? (
           <div>
             <p><b>Linear</b> · <a href={live.remote_url} rel="noreferrer">{live.remote?.title ?? 'Linked issue'}</a>
               {' · '}{live.remote?.state ?? 'unknown'} · {live.remote_revision}</p>
             <p class="muted small">Reference only. Remote updates leave the contract and acceptance unchanged.</p>
-            {canChange ? <form method="post" action={here + '/linear'}>
+            {canChange ? <form method="post" action={here + '/linear'} data-work-action="Manage Linear issue"
+              data-work-group="Link a record" data-work-context={live.remote?.title ?? 'Linked issue'}>
               <Hidden name="request_id" value={randomUUID()} />
               <Hidden name="expected_version" value={ctx.version} />
               <Hidden name="ref_id" value={live.id} />
@@ -3321,7 +3360,7 @@ function ExternalCard({
           <p class="small muted wk-tight">This work is not tied to a tracker record.</p>
         )}
         {!live && canChange && linear && state !== 'cancelled' ? (
-          <details><summary>Link a Linear issue</summary>
+          <details data-work-action="Link a Linear issue" data-work-group="Link a record"><summary>Link a Linear issue</summary>
             <form method="post" action={here + '/linear'}>
               <Hidden name="request_id" value={randomUUID()} />
               <Hidden name="expected_version" value={ctx.version} />
@@ -3332,7 +3371,7 @@ function ExternalCard({
           </details>
         ) : null}
         {!live && canChange && state !== 'cancelled' ? (
-          <details open={refused?.formId === 'ext-attach'}>
+          <details data-work-action="Link GitHub issue" data-work-group="Link a record" open={refused?.formId === 'ext-attach'}>
             <summary>Tie it to a GitHub issue</summary>
             <CommandForm
               ctx={ctx}
@@ -3438,7 +3477,7 @@ function LiveExternal({
             <span class="pill pill-warn">Waiting</span> GitHub's update of {at(pending.updated_at)}: <b>{pending.title}</b>
           </p>
           {canChange ? (
-            <details open={refused?.formId === 'ext-accept'}>
+            <details data-work-action="Take this version" data-work-context={pending.title} data-work-group="Link a record" open={refused?.formId === 'ext-accept'}>
               <summary>Take this version</summary>
               <CommandForm
                 ctx={ctx}
@@ -3495,6 +3534,7 @@ function LiveExternal({
               <CommandForm
                 ctx={ctx}
                 formId="ext-refresh"
+                menu={{ label: 'Read GitHub again', group: 'Link a record', context: record.remote_id }}
                 operation="reconcile_external"
                 inline
                 confirm={
@@ -3518,7 +3558,7 @@ function LiveExternal({
             </p>
           ) : null}
           {record.mode !== 'reference' ? (
-            <details open={refused?.formId === 'ext-convert'}>
+            <details data-work-action="Make it a reference" data-work-group="Link a record" data-work-context={record.remote_id} open={refused?.formId === 'ext-convert'}>
               <summary>Make it a reference</summary>
               <CommandForm ctx={ctx} formId="ext-convert" operation="reconcile_external">
                 <Hidden name="action" value="convert_to_reference" />
@@ -3535,7 +3575,7 @@ function LiveExternal({
               </CommandForm>
             </details>
           ) : null}
-          <details open={refused?.formId === 'ext-detach'}>
+          <details data-work-action="Detach" data-work-group="Link a record" data-work-context={record.remote_id} open={refused?.formId === 'ext-detach'}>
             <summary>Detach</summary>
             <CommandForm
               ctx={ctx}
@@ -3623,12 +3663,14 @@ function DecisionPanel({
   current,
   criteria,
   byCriterion,
+  review,
 }: {
   p: DetailProps;
   ctx: CommandCtx;
   current: Rec | null;
   criteria: Rec[];
   byCriterion: Map<string, Rec>;
+  review: ReturnType<typeof reviewState>;
 }) {
   const { work, evidence } = p;
   const typed = ctx.typed;
@@ -3637,31 +3679,26 @@ function DecisionPanel({
   const humanChecks = criteria.filter((c) => (c.verification_rule?.selectors ?? []).some((s: Rec) => s.source === 'human_check'));
   const artifacts: Rec[] = current?.artifacts ?? [];
   const override = work.acceptor !== p.user.username;
-  const notPassing = criteria.filter((c) => c.required && (byCriterion.get(c.id)?.result ?? 'unknown') !== 'pass');
-  // A criterion whose rule includes a human check cannot pass before a
-  // decision: the check is recorded by this form, and the decision reads the
-  // evidence again after it. One that a pass recorded here would make pass is
-  // not a reason to say accepting is refused.
-  const byCheck = notPassing.filter((c) => humanCheckCanPass(byCriterion.get(c.id)));
-  const unmet = notPassing.filter((c) => !byCheck.includes(c));
-  const waitingForTemplate = Boolean(p.checkTemplate &&
-    (!p.managedCheckId || byCriterion.get(p.managedCheckId)?.result !== 'pass' || unmet.length));
-  const acceptLocked = waitingForTemplate || Boolean(p.checkTemplate && work.flags?.blocked);
+  const { byCheck, unmet, waitingForTemplate, locked: acceptLocked } = review;
   const one = (n: number, singular: string, plural: string) => (n === 1 ? singular : plural);
   // With more evidence than the review lists, "shown here" would say the
   // decision rests on fewer rows than the manifest it is bound to holds.
   const evidenceCut = Boolean(work.sections?.evidence?.next_cursor);
   return (
-    <section class="card-pad wk-prose" id="decision-card">
+    <section class="card-pad wk-prose" id="decision-card" data-work-action="Your decision"
+      data-accept-locked={acceptLocked ? (work.flags?.blocked ? 'Blocked' : 'Evidence needed') : undefined}>
       <h3 class="wk-h3">Your decision</h3>
+      <a class="small" href="#delivery-review">Review delivery {current?.sequence} and evidence →</a>
       <p class="small muted wk-tight">{
         evidenceCut
           ? 'Recorded against the exact delivery and every row of its evidence, including rows this card does not list. If either moves while you read, the decision is refused and you decide again.'
-          : 'Recorded against the exact delivery and evidence shown here. If either moves while you read, the decision is refused and you decide again.'
+          : 'If the delivery or evidence changes before you submit, review it again before deciding.'
       }</p>
       <div>
         <p class="small wk-tight">
-          {readiness.ready_for_review ? (
+          {work.flags?.blocked ? (
+            <><span class="pill pill-warn">Blocked</span> Resolve the blockers before accepting. You can still request changes.</>
+          ) : readiness.ready_for_review ? (
             <>
               <span class="pill pill-active">Ready for review</span> {evidence.ready_for_review_meaning}
             </>
@@ -3765,7 +3802,7 @@ function DecisionPanel({
             </fieldset>
           ) : null}
 
-          <fieldset class="wk-crit">
+          <fieldset class="wk-crit" data-wk-decision="">
             <legend>Decision</legend>
             {!acceptLocked ? <label class="wk-check">
               <input type="radio" name="decision" value="accept" required checked={typed.v(id, 'decision', '') === 'accept'} />
@@ -3784,11 +3821,11 @@ function DecisionPanel({
           >
             {/* Marked required and required in the browser too: the confirm
                 dialog asked "Record this decision?" before a certain refusal. */}
-            <textarea class="in" id="decision-reason" aria-describedby="decision-reason-help" name="reason" rows={3} maxlength={1000} required={override}>
+            <textarea class="in" id="decision-reason" aria-describedby="decision-reason-help" name="reason" rows={3} maxlength={1000} required={override} data-override={override ? '' : undefined}>
               {typed.v(id, 'reason', '')}
             </textarea>
           </Field>
-          <fieldset class="wk-crit">
+          <fieldset class="wk-crit" data-wk-unmet="">
             <legend>Criteria not met (for requested changes)</legend>
             {criteria.map((criterion) => {
               const result = byCriterion.get(criterion.id)?.result ?? 'unknown';

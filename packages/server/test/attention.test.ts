@@ -510,7 +510,7 @@ describe('policy reports', () => {
     await receipt(fresh, { startedMinutesAgo: UNCONFIRMED_GRACE_MINUTES + 5 });
     const section = stack(await textOf('alice'));
     expect(section).toContain('Policy hash not reported');
-    expect(section).toContain('Worth a look');
+    expect(section).toContain('Advisories');
     expect(section).not.toContain('Needs action now');
     expect(section).toContain('This is silence, not a deviation');
     await call('finish_run', { run_id: fresh }, 'alice');

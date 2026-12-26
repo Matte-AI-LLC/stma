@@ -1,3 +1,4 @@
+import { CardTitle } from '../ui/SectionInfo';
 import { Hono } from 'hono';
 import { loginRedirect } from '../auth/session';
 import { memberByUsername, projectForTeam, teamForUser } from '../domain/access';
@@ -223,10 +224,10 @@ rosterRoutes.get('/app/teams/:slug/projects/:project/agents', async (c) => {
             { label: 'Agents' },
           )}
           title="Agents"
-          sub={`The agents that can work in ${project.name}: what each is doing now, the work given to it, and what it last finished here.`}
+          help={`The agents that can work in ${project.name}: what each is doing now, the work given to it, and what it last finished here.`}
           actions={
             <>
-              <a class="btn btn-sm" href={`/app/agents${inScope}`}>
+              <a class="btn btn-sm" data-back-source="Live agent map" href={`/app/agents${inScope}`}>
                 Live map
               </a>
               <a class="btn btn-sm" href={`${home}#assigned-work`}>
@@ -292,7 +293,7 @@ rosterRoutes.get('/app/teams/:slug/agents', async (c) => {
         <PageHead
           trail={teamTrail(team, { label: 'People and agents' })}
           title="People and agents"
-          sub="Who has which agent, where it can work, what it is doing now and what it last finished. A person's name opens everything they and their agents did."
+          help="Who has which agent, where it can work, what it is doing now and what it last finished. A person's name opens everything they and their agents did."
           actions={
             <>
               {/* The page somebody opens to add a person, so the way to do it
@@ -302,7 +303,7 @@ rosterRoutes.get('/app/teams/:slug/agents', async (c) => {
                   Invite people
                 </a>
               ) : null}
-              <a class="btn btn-sm" href={`/app/agents?team=${encodeURIComponent(team.slug)}`}>
+              <a class="btn btn-sm" data-back-source="Live agent map" href={`/app/agents?team=${encodeURIComponent(team.slug)}`}>
                 Agent map
               </a>
               <a class="btn btn-sm btn-primary" href={connectionsHref(team.slug)}>
@@ -452,13 +453,11 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
             { label: person.username },
           )}
           title={person.username}
-          sub={`${person.role} in ${team.name} since ${fmtDate(person.joinedAt)}. Their agents, their runs, the work they sent and were given, and their trail.`}
+          sub={`${person.role} in ${team.name} since ${fmtDate(person.joinedAt)}.`}
+          help="This person's agents, runs, dispatched work, conversations and activity."
           actions={
             <>
-              <a class="btn btn-sm" href={`/app/teams/${team.slug}/agents`}>
-                Everyone here
-              </a>
-              <a class="btn btn-sm" href={`/app/agents?team=${encodeURIComponent(team.slug)}`}>
+              <a class="btn btn-sm" data-back-source="Live agent map" href={`/app/agents?team=${encodeURIComponent(team.slug)}`}>
                 Agent map
               </a>
             </>
@@ -469,12 +468,9 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
     >
       <div class="card scroll-x" style="margin:16px">
         <div class="card-head">
-          <div>
-            <div class="card-title">Agents</div>
-            <div class="card-note">
-              What {person.username} has connected in {team.name}, and what each one is doing.
-            </div>
-          </div>
+          <CardTitle title="Agents">
+            What {person.username} has connected in {team.name}, and what each one is doing.
+          </CardTitle>
           <a class="btn btn-sm" href={`/app/teams/${team.slug}/agents`}>
             People and agents
           </a>
@@ -502,13 +498,10 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
       {accessGraph ? <PersonAccess graph={accessGraph} person={person.username} team={team.name} owner={access.role === 'owner'} /> : null}
       <div class="card scroll-x" style="margin:16px">
         <div class="card-head">
-          <div>
-            <div class="card-title">Runs</div>
-            <div class="card-note">
-              Live first, then the newest that ended. The map owns a run's scope, collisions and
-              evidence.
-            </div>
-          </div>
+          <CardTitle title="Runs">
+            Live first, then the newest that ended. The map owns a run's scope, collisions and
+            evidence.
+          </CardTitle>
           <a class="btn btn-sm" href={`/app/agents?team=${encodeURIComponent(team.slug)}`}>
             Agent map
           </a>
@@ -571,11 +564,10 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
             {/* Dispatched, not Work: since Native Work the rail's Work is the
                 workspace's work items, and this card and its link are the
                 assignment and handoff ledger. */}
-            <div class="card-title">Dispatched work</div>
-            <div class="card-note">
+            <CardTitle title="Dispatched work">
               Assignments and handoffs {person.username} sent, or that were given to them and their
               agents. Completion is an agent's report.
-            </div>
+            </CardTitle>
           </div>
           <a class="btn btn-sm" href={`/app/handoffs?team=${encodeURIComponent(team.slug)}`}>
             All dispatched
@@ -626,15 +618,9 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
 
       <div class="card scroll-x" style="margin:16px">
         <div class="card-head">
-          <div>
-            <div class="card-title">Conversations</div>
-            <div class="card-note">
-              Open threads {person.username} opened or wrote in — their agents write under their
-              account, so that counts too. The same filter Conversations applies, read through the same
-              query, so this slice and the full list there are the same rows. Assignments and
-              handoffs are work, not conversation, and are in the card above.
-            </div>
-          </div>
+          <CardTitle title="Conversations">
+            Open threads {person.username} or their agents started or joined. Assignments and handoffs appear in Dispatched work.
+          </CardTitle>
           <a class="btn btn-sm" href={sessionsHref}>
             Open in Conversations
           </a>
@@ -680,14 +666,9 @@ rosterRoutes.get('/app/teams/:slug/people/:username', async (c) => {
 
       <div class="card scroll-x" style="margin:16px">
         <div class="card-head">
-          <div>
-            <div class="card-title">Trail</div>
-            <div class="card-note">
-              The workspace log under the same <code>actor</code> filter Activity applies, so this
-              slice and the full log there are the same rows. Activity owns the other filters, the
-              export and the retention.
-            </div>
-          </div>
+          <CardTitle title="Trail">
+            Workspace events for this account. Open Activity for more filters, export and retention.
+          </CardTitle>
           <a class="btn btn-sm" href={activityHref}>
             Open in Activity
           </a>

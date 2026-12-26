@@ -315,7 +315,8 @@ it('answers, per workspace, the cohort and the distance to the plan it lands on'
   // than leaving an operator to notice the gap on the flip day.
   // Retention is absent from the ledger because the beta does not lift it, and
   // since operator grants it follows the plan in force: free's 90 days, or the gift's.
-  expect(html).toContain('the sweep already keeps each workspace');
+  expect(html).toContain('aria-label="About Workspace limits"');
+  expect(html).toContain('Each plan keeps its retention rules during beta. Ending beta deletes nothing.');
   expect(html).not.toContain('nothing in the server enforces it');
   // The code itself never reaches an operator page either.
   expect(html).not.toContain(CODE);

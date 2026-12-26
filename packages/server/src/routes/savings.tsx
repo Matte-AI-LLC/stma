@@ -1,3 +1,4 @@
+import { CardTitle } from '../ui/SectionInfo';
 import { Hono } from 'hono';
 import { loginRedirect } from '../auth/session';
 import { teamForUser } from '../domain/access';
@@ -62,12 +63,10 @@ const Stat = ({ label, value, note }: { label: string; value: string | number; n
 const Totals = ({ ledger }: { ledger: SavingsLedger }) => (
   <>
     <div>
-      <div class="card-title">Confirmed by a person</div>
-      <div class="card-note">
-        Last {ledger.days} days. Only answers that said it helped <b>and</b> changed what happened
-        are counted — a warning somebody found interesting and then ignored cost the same as no
-        warning.
-      </div>
+      <CardTitle title="Confirmed by a person">
+        A warning counts only if someone says it helped and changed the outcome.
+      </CardTitle>
+      <div class="card-note">Last {ledger.days} days.</div>
     </div>
     <div style={statGrid}>
       <Stat label="Confirmed savings" value={ledger.confirmed} />
@@ -332,7 +331,7 @@ savingsRoutes.get('/app/teams/:slug/savings', async (c) => {
         <PageHead
           trail={teamTrail(team, { label: 'Savings' })}
           title="Verified savings"
-          sub="What STMA prevented, separated from what somebody confirmed it prevented."
+          help="What STMA prevented, separated from what somebody confirmed it prevented."
         />
       }
       inspector={

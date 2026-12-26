@@ -540,7 +540,7 @@ Guards and dead ends:
 - The generated instruction has browser fallback for passwordless accounts and interactive-login
   constraints.
 
-**Access hygiene (2026-12-05).** Agent connections shows the caller a **Worth a look** card for
+**Access hygiene (2026-12-05).** Agent connections shows the caller a **Connection review** card for
 their own live connections: no recorded contact for 30 days (`idle`), approved 14 or more days
 ago with no contact ever (`never_used`), or a personal or workspace connection whose runs and
 activity lines in the last 30 days were all in one workspace or one project (`narrower`). Chat
@@ -1081,7 +1081,7 @@ rules are edited from the workspace. On the workspace's pages every rulebook, re
 who it applies to: every project, or the projects named. A project can add a rule or tighten one
 and never remove one: that is the merge agents are already served, and origin is derived on read
 from the two published documents, never stored. A write made inside a project returns inside it.
-The project's own page sums the three up on one card, **Rules in effect here**.
+The project's own page sums the three up on one card, **Effective rules**.
 
 **An owner's agent can write the rules too.** `publish_policy` publishes a new version of the
 workspace policy, or of one project's additions, from changes rather than a whole document: lines
@@ -1115,9 +1115,15 @@ sessions list that mixes every workspace any more: **All workspaces** lists each
 what is working now, the work still open and the unread sessions, each number a link into that
 workspace's own page. The old addresses still answer.
 
-The line above every page title is a trail whose steps are links: workspace, then the section,
-then the record, with the page itself last and not a link. The scope graph is capped in width, not
-in height, so it grows with a wide screen instead of shrinking. Savings is no longer a rail
+On a nested page, put a left arrow and its destination before the title. The nearest linked
+parent is the default on a direct visit and works without JavaScript. The remaining path links
+to higher levels and marks the current page. A same-tab visit can restore a recognized source
+in that scope. For example, go from the filtered live map to **People and agents**, then to
+**Agent connections**. Two clicks on the leading arrow return to the same map and a third goes
+up to the project. Opening **Conversations** from the map keeps the selected project.
+**Work → Board → item → Details → View notes** returns to Details and then Board. Keep the
+navigation hint local to that tab. Omit free text, form input, secret values and action links.
+The scope graph grows vertically to fit the available width. Savings is no longer a rail
 destination; its page still answers its address.
 
 Console navigation keeps these evidence levels visible: Policy page groups are collapsed by
@@ -2047,8 +2053,8 @@ one entitlement decision (`evidenceAllowed`), so a composition that narrows evid
 one of them together (402 on the pages, a sentence in place of the console's attention counts). A handoff thread's "what was handed over" is the receiver's continuity record, not the
 evidence pack, and is not gated by it.
 
-The Needs attention page separates what needs action now from what is waiting on someone and what is
-only worth a look. It recomputes scope overlaps from the live claims of live runs with the agent map's
+The Needs attention page separates items that need action now, items waiting on someone and
+advisories. It recomputes scope overlaps from the live claims of live runs with the agent map's
 own pairing, never from retained overlap events, so an overlap ends when a run ends or a claim lapses
 and a real one cannot fall out of an event window; an overlap where one run only reads is a count, not
 a row. Hash drift is the only receipt state that needs action, and a receipt nobody has answered is
@@ -2817,7 +2823,23 @@ contract edits after draft, cancellation, acceptance, permission changes or exec
    its acceptance still holds (`acceptance_stale`), whether its current delivery's evidence stopped
    counting (`stale_evidence`, only for work that still takes a delivery) and whether an upstream
    changed (`dependency_changed`), as the console and `list_work` do.
-6. A work item's page opens on **Start here** (2026-12-03): what an agent starts from, from the
+6. A work item opens on **Overview** with the current goal or delivery, the required check count,
+   the next step and the people involved. **Evidence** holds criteria, deliveries and decisions.
+   **Activity** holds the timeline, runs and handoffs. **Details** holds the contract, blockers,
+   dependencies and tracker references. **Actions** opens a list of commands available to this
+   viewer. Select one to open its form. **Assign agent** requires an explicit connection choice.
+   An outstanding required check that can be completed in the decision still permits **Accept
+   delivery**. A blocker or missing required evidence leaves **Request changes** available to the
+   reviewer. The server checks the same version and evidence snapshot on submit. Existing fragment
+   links open the corresponding section or command. Without scripting the links and forms remain
+   on the page.
+
+   The grey **i** beside a heading opens an explanation on hover, keyboard focus or tap.
+   Escape or an outside tap dismisses it. In an action dialog the first Escape closes the
+   explanation and keeps the form and its input. Opening help never submits a form or changes
+   a work item. The next step, actor, action link and any conditions blocking progress stay visible.
+
+   **Details → Agent context** keeps the existing `#start-here` link. It shows the agent's context using the
    revision, evidence and `next_actions` the page already read, with the effective policy (hash and
    versions) and the contract's Knowledge pointers read through the same reads `get_work_context`
    makes, each with the viewer's own access. It names the goal, the contract revision, the paths in
@@ -2895,7 +2917,7 @@ links, assignment, run start and rotation `test/work-links.test.ts`; deliveries,
 the decision `test/work-evidence.test.ts`; MCP and REST doors `test/work-mcp.test.ts`; context and change
 feed `test/work-changes.test.ts`; console `test/work-console.test.ts`; GitHub references
 `test/work-external.test.ts`; the analyst contract, scope isolation and the pilot sheet
-`test/work-analyst.test.ts`; Start here, each criterion's next step and the handoff view, driven as
+`test/work-analyst.test.ts`, Agent context, each criterion's next step and the handoff view, driven as
 one Parcel Desk fix that changes hands at a commit (the resume prediction checked against
 `update_handoff`'s own answers) `test/work-harness.test.ts`; organization access
 `ee/test/work-access.test.ts`.

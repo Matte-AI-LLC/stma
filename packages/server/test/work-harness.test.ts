@@ -46,7 +46,7 @@ import { humanPrincipal, type WorkPrincipal, type WorkResult } from '../src/doma
  * own credentials; people through the pages and the domain's human principal;
  * the provider through the function its webhook calls.
  *
- * What it holds: Start here shows what an agent starts from with the reader's
+ * What it holds: Agent context shows what an agent starts from with the reader's
  * own access and never records an agent's read; an earlier delivery's pass is
  * named beside a criterion and never counted for the current one; a link to act
  * appears only where `next_actions` or the decision snapshot allows it; and the
@@ -437,8 +437,13 @@ describe('the Parcel Desk fix changes hands', () => {
     const before = await counted();
     const html = await page(url(), leadCookie);
     const start = card(html, 'start-here');
-    expect(start).toContain('Start here');
-    expect(start).toContain('Opening this page is not an agent\'s read.');
+    expect(start).toContain('Agent context');
+    expect(start).not.toContain('Start here');
+    expect(start).toContain('aria-label="About Agent context"');
+    expect(start).toContain('aria-label="About Next step"');
+    expect(start).toContain('An assignment goes to one agent by name.');
+    expect(start).not.toContain('class="card-note"');
+    expect(start).toContain('Opening this page does not count as an agent read.');
     expect(start).toContain('A label request that times out is retried once');
     expect(start).toContain('Revision 1 · delivers code · risk medium');
     expect(start).toContain('<li>src/carrier.mjs</li>');
@@ -447,7 +452,7 @@ describe('the Parcel Desk fix changes hands', () => {
     expect(start).toContain('carrier-rules');
     for (const id of ['carrier-tests', 'agent-report', 'review']) expect(start).toContain(`<span class="mono">${id}</span>`);
     // Nobody is on it, and a member may assign: the link is the Assign card.
-    expect(start).toContain('Nobody is on it yet.');
+    expect(start).toContain('No agent assigned.');
     expect(start).toContain('href="#assign-card"');
     expect(start).toContain('get_work_context');
     expect(start).toContain(workId);
@@ -477,15 +482,15 @@ describe('the Parcel Desk fix changes hands', () => {
     });
     const start = card(await page(url(), bobCookie), 'start-here');
     expect(start).toContain('Blocked');
-    expect(start).toContain('What stops it:');
+    expect(start).not.toContain('aria-label="About Next step"');
     expect(start).toContain('Blocked by access: No sandbox carrier credentials yet. Next: Ask the platform team for a sandbox key.');
-    expect(start).toContain('Who: dave.');
+    expect(start).toContain('Resolution · dave');
     const detail = okResult(await getWork(srv.db, lead, workId, { view: 'detail', sections: ['blockers'] })) as any;
     const blocker = (detail.sections.blockers.items as { id: string; resolved_at: string | null }[]).find((b) => !b.resolved_at)!;
     await step(workId, 'resolve_blocker', { blocker_id: blocker.id, reason: 'The platform team issued a sandbox key.' });
     const cleared = card(await page(url(), bobCookie), 'start-here');
-    expect(cleared).toContain('Start here');
-    expect(cleared).not.toContain('What stops it:');
+    expect(cleared).toContain('Agent context');
+    expect(cleared).not.toContain('Resolution ·');
   });
 
   it('labels what the connection record says apart from what the client reported', async () => {
@@ -721,12 +726,12 @@ describe('the Parcel Desk fix changes hands', () => {
 
   it('shows the person their own newest run on the work, as get_continuation reads it, and nobody else', async () => {
     const leads = card(await page(url(), leadCookie), 'handover');
-    expect(leads).toContain('Your work on this, on another machine');
+    expect(leads).toContain('Your latest run');
     expect(leads).toContain('Your newest run on this work: codex-win on win');
     expect(leads).toContain('get_continuation');
     const bobs = card(await page(url(), bobCookie), 'handover');
     expect(bobs).toContain('Handoff and continuation');
-    expect(bobs).not.toContain('Your work on this, on another machine');
+    expect(bobs).not.toContain('Your latest run');
   });
 
   it('refuses a decision made on the delivery the reviewer opened once a newer one arrived, then decides on the current one', async () => {
@@ -767,7 +772,7 @@ describe('the Parcel Desk fix changes hands', () => {
     expect(decided.status, await decided.clone().text()).toBe(303);
     expect((await work(workId)).state).toBe('accepted');
     const start = card(await page(url(), bobCookie), 'start-here');
-    expect(start).toContain('Accepted by a person\'s recorded decision: there is nothing for an agent to do.');
+    expect(start).toContain('Accepted by a person\'s recorded decision.');
   });
 
   it("reads with each caller's own access: an agent of another project sees nothing, a stranger gets a 404", async () => {
@@ -775,12 +780,12 @@ describe('the Parcel Desk fix changes hands', () => {
     expect(elsewhere.isError).toBe(true);
     expect(elsewhere.text).toContain('No work with that id is visible');
     expect((await get(url(), eveCookie)).status).toBe(404);
-    // A member who is neither owner nor acceptor reads the same Start here.
-    expect(card(await page(url(), daveCookie), 'start-here')).toContain('Start here');
+    // A member who is neither owner nor acceptor reads the same Agent context.
+    expect(card(await page(url(), daveCookie), 'start-here')).toContain('Agent context');
   });
 });
 
-describe('project notes on Start here', () => {
+describe('project notes on Agent context', () => {
   it('shows a note as its writer\'s account and reads nothing on anybody\'s behalf', async () => {
     await ok(
       'share_project_note',
@@ -815,7 +820,7 @@ describe('project notes on Start here', () => {
     expect(start).toContain('A note is its writer\'s account of the project, not reviewed and not part of this work\'s contract.');
     expect(start).toContain('list_project_notes');
     // A draft: nothing for an agent yet, said with who completes it.
-    expect(start).toContain('A complete draft: marking it ready is what lets an agent be given it.');
+    expect(start).toContain('The draft is complete.');
     expect(await counted()).toEqual(before);
   });
 });
@@ -963,19 +968,19 @@ describe('the first step', () => {
   });
   it.each([
     ['archived', base({ archived: true }), 'Archived and read-only'],
-    ['cancelled', base({ state: 'cancelled' }), 'Cancelled: there is nothing for an agent to do.'],
+    ['cancelled', base({ state: 'cancelled' }), 'Cancelled.'],
     ['accepted', base({ state: 'accepted' }), 'Accepted by a person\'s recorded decision'],
     ['blocked', base({ blockers: [{ kind: 'access', reason: 'No key.', owner: 'dave', nextAction: 'Ask ops.', derived: false }] }), 'Blocked by access: No key. Next: Ask ops.'],
     ['waits on a dependency', base({ unmet: [{ key: 'WORK-3', why: 'not accepted yet' }] }), 'Waits on WORK-3 (not accepted yet).'],
     ['an incomplete draft', base({ state: 'draft', missingForReady: ['acceptor'] }), 'Missing before it can be ready: acceptor.'],
-    ['a complete draft', base({ state: 'draft' }), 'A complete draft'],
+    ['a complete draft', base({ state: 'draft' }), 'The draft is complete.'],
     ['a decision due', base({ state: 'in_review', needsDecision: true }), 'A delivery waits for a decision.'],
     ['changes requested', base({ state: 'in_progress', currentDecision: { decision: 'request_changes', sequence: 2, criteria: ['ci'] } }), 'Changes were requested on delivery 2 (not met: ci).'],
     ['a linked run', base({ state: 'in_progress', runs: [{ agent: 'codex-win', status: 'active' }] }), 'codex-win has a run linked to this work (it reported active).'],
     ['sent, not accepted', base({ offers: [{ kind: 'assignment', state: 'offered', agent: 'codex-win', person: 'lead' }] }), 'Sent to codex-win, not accepted yet.'],
     ['accepted, not begun', base({ offers: [{ kind: 'handoff', state: 'accepted', agent: 'codex-win', person: null }] }), 'codex-win accepted it.'],
     ['needs attention', base({ offers: [{ kind: 'handoff', state: 'needs_attention', agent: 'codex-win', person: null }] }), 'codex-win marked it as needing attention'],
-    ['nobody on it', base(), 'Nobody is on it yet.'],
+    ['nobody on it', base(), 'No agent assigned.'],
   ] as const)('%s', (_name, input, expected) => {
     const step = firstStep(input);
     expect(step.text).toContain(expected);

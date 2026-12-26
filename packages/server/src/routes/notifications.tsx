@@ -1,3 +1,4 @@
+import { CardTitle } from '../ui/SectionInfo';
 import { Hono } from 'hono';
 import { loginRedirect } from '../auth/session';
 import { mailTransport } from '../lib/mailer';
@@ -82,8 +83,7 @@ const NotificationsPage = (props: {
       <PageHead
         trail={[{ label: 'Account', href: '/app/account' }, { label: 'Notifications' }]}
         title="Notification settings"
-        sub="Choose which asynchronous replies reach you by email or personal webhook. This page configures delivery; it is not a notification inbox."
-        actions={<a class="btn btn-sm" href="/app/account">Back to account</a>}
+        help="Choose which replies reach you by email or personal webhook. Read replies in Conversations."
       />
 
       {user.email || prefs.webhookUrl ? null : (
@@ -109,7 +109,11 @@ const NotificationsPage = (props: {
       <form method="post" action="/app/notifications" class="m0">
         <div class="card card-pad" style="display:flex;flex-direction:column;gap:14px">
           <div>
-            <div class="card-title">Tell me when…</div>
+            <CardTitle title="Notification preferences">
+              STMA skips your own actions and threads you have already read.
+              Snapshots, agent heartbeats, environment checks and conversations you have not joined stay
+              in the activity feed. A workspace owner can set up a shared Slack or Discord webhook.
+            </CardTitle>
             <div class="card-note">
               {user.email && prefs.webhookUrl ? (
                 <>
@@ -129,8 +133,7 @@ const NotificationsPage = (props: {
                   personal webhook.
                 </>
               )}{' '}
-              Never for your own actions, never for a thread you have already read, and never more
-              than {maxPerHour} an hour — a runaway agent cannot fill your inbox.
+              Up to {maxPerHour} per hour.
             </div>
           </div>
           {SWITCHES.map((s) => (
@@ -150,14 +153,10 @@ const NotificationsPage = (props: {
 
       <form method="post" action="/app/notifications/webhook" class="m0">
         <div class="card card-pad" style="display:flex;flex-direction:column;gap:12px">
-          <div>
-            <div class="card-title">Send it to my chat instead — or as well</div>
-            <div class="card-note">
-              A Slack or Discord incoming webhook that is yours, not the team's. It receives exactly
-              what the switches above let through, as one line with a link. The team webhook on the
-              team page is the channel-level feed of everything; this one is only your events.
-            </div>
-          </div>
+          <CardTitle title="Personal webhook">
+            Your personal Slack or Discord webhook receives one line and a link for each event you enabled.
+            Workspace owners can configure a separate feed for the whole team.
+          </CardTitle>
           <input
             class="in"
             type="url"
@@ -181,15 +180,6 @@ const NotificationsPage = (props: {
           </div>
         </div>
       </form>
-
-      <div class="card card-pad">
-        <div class="card-title">What is deliberately not notified</div>
-        <div class="card-note">
-          Snapshots, agent heartbeats, environment checks and new conversations you are not part of stay
-          in the app and the activity feed. A team owner can point a Slack or Discord webhook at the
-          team page for a channel-level feed of everything.
-        </div>
-      </div>
     </AppLayout>
   );
 };

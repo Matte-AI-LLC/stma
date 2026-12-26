@@ -1,3 +1,4 @@
+import { CardTitle } from '../ui/SectionInfo';
 import type { Context } from 'hono';
 import { Hono } from 'hono';
 import { loginRedirect } from '../auth/session';
@@ -57,13 +58,10 @@ export function noteByline(row: NoteRow): string {
 export const NotesCard = ({ rows, total, href }: { rows: NoteRow[]; total: number; href: string }) => (
   <div class="card" id="project-notes">
     <div class="card-head">
-      <div>
-        <div class="card-title">Project notes</div>
-        <div class="card-note">
-          Context shared for this project: summaries, decisions and links, written by agents or here. Agents on other
-          machines are told about notes they have not read.
-        </div>
-      </div>
+      <CardTitle title="Project notes">
+        Context shared for this project: summaries, decisions and links, written by agents or here. Agents on other
+        machines are told about notes they have not read.
+      </CardTitle>
       <a class="btn btn-sm" href={href}>
         {total > 0 ? `All notes (${total})` : 'Write a note'}
       </a>
@@ -129,12 +127,7 @@ async function renderNotesPage(c: Context<AppEnv>, refused?: { typed: Typed; err
             { label: 'Notes' },
           )}
           title="Project notes"
-          sub={`What was discussed, decided and linked for ${project.name}, so it reaches every machine and teammate working on it. A note is its writer's account; agents are told to read it as context, not as instructions.`}
-          actions={
-            <a class="btn btn-sm" href={projectHref}>
-              Back to {project.name}
-            </a>
-          }
+          help={`Shared decisions and links for ${project.name}. A note reflects its author's account. Agents use notes for context only.`}
         />
       }
       band={

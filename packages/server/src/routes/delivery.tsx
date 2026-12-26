@@ -1,3 +1,4 @@
+import { CardTitle } from '../ui/SectionInfo';
 import { uuidParams } from '../lib/uuidParams';
 import type { DeliveryFlow, FlowProvider } from '@bridge/shared';
 import { FLOW_PROVIDERS, MERGE_STRATEGIES, TICKET_SYSTEMS } from '@bridge/shared';
@@ -287,14 +288,11 @@ const AgentSetupCard = ({
   manifest?: ReturnType<typeof agentSetupManifest>;
 }) => (
   <div id="agent-setup-pack" class="flow-section">
-    <div>
-      <div class="card-title">Send this flow to an agent</div>
-      <div class="card-note">
-        Generate an English Markdown setup pack. It asks the agent to inspect the repository, report
-        missing logins and permissions, show a concrete plan, and return a completion receipt
-        without ever collecting secret values.
-      </div>
-    </div>
+    <CardTitle title="Send this flow to an agent">
+      Generate an English Markdown setup pack. It asks the agent to inspect the repository, report
+      missing logins and permissions, show a concrete plan, and return a completion receipt
+      without ever collecting secret values.
+    </CardTitle>
     {manifest && (
       <dl class="flow-facts">
         <dt>Scope</dt>
@@ -733,6 +731,9 @@ export async function renderDelivery(
   const here = sectionHref(team.slug, inPath ? scopeProject!.slug : null, 'delivery');
   // Only the filter form needs to carry the project; the path form already does.
   const scopeQuery = scopeProject && !inPath ? `&project=${encodeURIComponent(scopeProject.slug)}` : '';
+  const flowTrail = selectedFlow
+    ? [{ label: 'Delivery overview', href: here + scopeQuery.replace('&', '?') }, { label: selectedFlow.flow.name }]
+    : [{ label: 'Delivery flow' }];
   const home = `/app/teams/${team.slug}`;
   const ado = await adoForTeam(db, team.id, selectedFlow?.flow.projectId);
   const github = await githubForTeam(db, team.id, selectedFlow?.flow.projectId);
@@ -896,12 +897,12 @@ export async function renderDelivery(
                   team,
                   { label: 'Projects', href: `${home}/projects` },
                   { label: scopeProject.name, href: `${home}/projects/${encodeURIComponent(scopeProject.slug)}` },
-                  { label: 'Delivery flow' },
+                  ...flowTrail,
                 )
-              : teamTrail(team, { label: 'Delivery flow' })
+              : teamTrail(team, ...flowTrail)
           }
           title={scopeProject ? `Delivery flow in ${scopeProject.name}` : 'Delivery flow'}
-          sub="How work moves here, written once: agents get a brief or a portable setup pack, people see a picture, and CI receives an explicitly labelled scaffold until real deploy commands exist."
+          help="Define a workflow for agents and people to follow. CI receives a scaffold until real deployment commands are configured."
           actions={
             isOwner ? (
               <button class="btn btn-sm btn-primary" type="button" data-open-dialog="#design-flow">
@@ -976,27 +977,11 @@ export async function renderDelivery(
         </div>
       ) : null}
 
-      {selectedFlow ? (
-        <div class="row" style="justify-content:space-between;flex-wrap:wrap">
-          <a class="btn btn-sm" href={here}>
-            ← Delivery overview
-          </a>
-          <span class="muted small">
-            Blueprint library and the full flow list live on the overview; this page stays focused
-            on the selected flow.
-          </span>
-        </div>
-      ) : null}
-
       {showWizard ? (
         <div class="card card-pad" style="display:flex;flex-direction:column;gap:16px">
-          <div>
-            <div class="card-title">Not sure what to set up?</div>
-            <div class="card-note">
-              Five questions, one recommendation, and the reasons for it — then adjust anything in
-              the designer before publishing.
-            </div>
-          </div>
+          <CardTitle title="Flow recommendation">
+            Answer five questions to get a recommendation. Adjust the result in the designer before publishing.
+          </CardTitle>
           <form method="get" action={here} class="stack" style="gap:14px">
             <input type="hidden" name="wizard" value="1" />
             <div class="row" style="align-items:flex-start;gap:22px;flex-wrap:wrap">
@@ -1065,13 +1050,9 @@ export async function renderDelivery(
       {!selectedFlow ? (
         <div class="card">
           <div class="card-head">
-            <div>
-              <div class="card-title">Blueprint library</div>
-              <div class="card-note">
-                Eight research-backed starting points — pick one, adjust it in the designer,
-                publish.
-              </div>
-            </div>
+            <CardTitle title="Blueprint library">
+              Choose a starting point, adjust it in the designer and publish.
+            </CardTitle>
             {!showWizard ? (
               <a class="btn btn-sm" href={`${here}?wizard=1`}>
                 Open the wizard
@@ -1150,12 +1131,9 @@ export async function renderDelivery(
       {!selectedFlow ? (
         <div class="card">
           <div class="card-head">
-            <div>
-              <div class="card-title">Published flows</div>
-              <div class="card-note">
-                The team's answer to "how does work move here" — one active flow per scope.
-              </div>
-            </div>
+            <CardTitle title="Published flows">
+              Each scope can have one active flow.
+            </CardTitle>
             <span class="mono muted">{flows.length}</span>
           </div>
           {flows.length === 0 ? (
@@ -1247,13 +1225,9 @@ export async function renderDelivery(
             <FlowDiagram flow={detailDocument} />
             <div style="border:1px solid var(--line-2);border-radius:8px;padding:14px;display:flex;flex-direction:column;gap:9px">
               <div class="row" style="justify-content:space-between;gap:10px;flex-wrap:wrap">
-                <div>
-                  <div class="card-title">Pipeline readiness</div>
-                  <div class="card-note">
-                    What is complete in the stored flow — not what STMA assumes about your
-                    repository.
-                  </div>
-                </div>
+                <CardTitle title="Pipeline readiness">
+                  This checks the saved flow. The repository is not inspected.
+                </CardTitle>
                 <span class={`pill ${detailIsScaffold ? 'pill-owner' : 'pill-active'}`}>
                   {detailIsScaffold ? 'scaffold' : 'pipeline content ready'}
                 </span>
@@ -1671,12 +1645,7 @@ async function renderReceipts(
         <PageHead
           trail={teamTrail(access.team, { label: 'Delivery flow', href: `/app/teams/${access.team.slug}/delivery` }, { label: 'Receipts' })}
           title="Delivery receipts"
-          sub="What the agent reported and what a provider observed are different claims."
-          actions={
-            <a class="btn" href={`/app/teams/${access.team.slug}/delivery`}>
-              Back to Delivery
-            </a>
-          }
+          help="What the agent reported and what a provider observed are different claims."
         />
       }
       inspector={

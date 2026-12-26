@@ -761,7 +761,8 @@ describe('the operator pages', () => {
     await realWork(w, at(1), { passing: true });
     const usage = await (await get('ops', '/admin/usage')).text();
     expect(usage).toContain('First value path (eligible workspaces)');
-    expect(usage).toContain('Includes operator, test and demo workspaces; see First value path for eligible counts.');
+    expect(usage).toContain('aria-label="About Independent feature adoption counts"');
+    expect(usage).toContain('Totals include operator, test and demo workspaces. See First value path for eligible counts.');
     expect(card(usage)).toContain('1 of 1');
 
     const sheet = await (await get('ops', `/admin/teams/${w.team.id}/pilot?since=2026-09-20`)).text();

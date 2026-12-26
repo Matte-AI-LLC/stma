@@ -1,3 +1,4 @@
+import { CardTitle, PageTitle, SectionInfo } from '../ui/SectionInfo';
 import { uuidParams } from '../lib/uuidParams';
 import { ACTIVE_AGENT_RUN_STATUSES } from '@bridge/shared';
 import { and, count, countDistinct, desc, eq, gt, inArray, isNull, max, sql } from 'drizzle-orm';
@@ -134,6 +135,7 @@ import { track } from '../lib/track';
 import type { AppEnv } from '../types';
 import { CeilingDistance, MAX_CHART_ROWS, chartOverflow } from '../ui/CeilingDistance';
 import { AppLayout } from '../ui/Layout';
+import { Trail } from '../ui/Console';
 
 export const adminRoutes = new Hono<AppEnv>();
 
@@ -402,10 +404,9 @@ const CeilingHistoryCard = ({
 }) => (
   <div class="card scroll-x" data-card="ceiling-history">
     <div class="card-head">
-      <div>
-        <div class="card-title">{title}</div>
-        <div class="card-note">{note}</div>
-      </div>
+      <CardTitle title={title}>
+        {note}
+      </CardTitle>
     </div>
     {rows.length === 0 ? (
       <div class="card-pad muted small">
@@ -482,10 +483,9 @@ const MembershipHistoryCard = ({
 }) => (
   <div class="card scroll-x" data-card="membership-history">
     <div class="card-head">
-      <div>
-        <div class="card-title">{title}</div>
-        <div class="card-note">{note}</div>
-      </div>
+      <CardTitle title={title}>
+        {note}
+      </CardTitle>
     </div>
     {rows.length === 0 ? (
       <div class="card-pad muted small">
@@ -748,8 +748,9 @@ adminRoutes.get('/admin', async (c) => {
     <AppLayout user={user} active="admin" title="Admin">
       <div class="page-head">
         <div>
-          <h1 class="title">Admin</h1>
-          <p class="sub">Operator console — instance totals, teams, users and the design-partner CRM.</p>
+          <PageTitle title="Admin">
+            Operator console for instance totals, workspaces, users and the design-partner CRM.
+          </PageTitle>
         </div>
       </div>
       <AdminTabs active="overview" />
@@ -773,10 +774,9 @@ adminRoutes.get('/admin', async (c) => {
         <Stat label="Active agent runs" value={totals.activeRuns} />
       </div>
 
-      <div>
-        <div class="card-title">Last 7 days</div>
-        <div class="card-note">All events in the cross-team activity feed, including tests.</div>
-      </div>
+      <CardTitle title="Last 7 days">
+        All events in the cross-team activity feed, including tests.
+      </CardTitle>
       <div style={statGrid}>
         <Stat label="Activity events (7d)" value={week.events} />
         <Stat label="Active users (7d)" value={week.activeUsers} />
@@ -799,12 +799,9 @@ adminRoutes.get('/admin', async (c) => {
         />
       </div>
 
-      <div>
-        <div class="card-title">Fleet</div>
-        <div class="card-note">
-          Which agent clients are installed across the instance, and who is running them.
-        </div>
-      </div>
+      <CardTitle title="Fleet">
+        Which agent clients are installed across the instance, and who is running them.
+      </CardTitle>
       {installRows.length === 0 ? (
         <div class="card card-pad muted small">No agent installations registered yet.</div>
       ) : (
@@ -812,13 +809,10 @@ adminRoutes.get('/admin', async (c) => {
           <div class="col">
             <div class="card scroll-x">
               <div class="card-head">
-                <div>
-                  <div class="card-title">Who has which agent</div>
-                  <div class="card-note">
-                    The {FLEET_PEOPLE} people with the most recently seen installations, from the
-                    last {FLEET_ROWS} registrations.
-                  </div>
-                </div>
+                <CardTitle title="Agent installations by person">
+                  The {FLEET_PEOPLE} people with the most recently seen installations, from the
+                  last {FLEET_ROWS} registrations.
+                </CardTitle>
               </div>
               <table class="tbl">
                 <tr>
@@ -842,10 +836,9 @@ adminRoutes.get('/admin', async (c) => {
           <div class="col">
             <div class="card">
               <div class="card-head">
-                <div>
-                  <div class="card-title">Agent clients</div>
-                  <div class="card-note">Active installations, whole instance.</div>
-                </div>
+                <CardTitle title="Agent clients">
+                  Active installations, whole instance.
+                </CardTitle>
               </div>
               <div class="barlist">
                 {byClient.map((row, i) => (
@@ -855,10 +848,9 @@ adminRoutes.get('/admin', async (c) => {
             </div>
             <div class="card">
               <div class="card-head">
-                <div>
-                  <div class="card-title">Running right now</div>
-                  <div class="card-note">Active runs per person.</div>
-                </div>
+                <CardTitle title="Active runs by person">
+                  Active runs per person.
+                </CardTitle>
               </div>
               {runners.length === 0 ? (
                 <div class="card-pad muted small">No active runs.</div>
@@ -876,10 +868,9 @@ adminRoutes.get('/admin', async (c) => {
 
       <div class="card scroll-x">
         <div class="card-head">
-          <div>
-            <div class="card-title">Recent activity</div>
-            <div class="card-note">Last 20 event timestamps across all teams. Work content and action details are excluded.</div>
-          </div>
+          <CardTitle title="Recent activity">
+            Last 20 event timestamps across all teams. Work content and action details are excluded.
+          </CardTitle>
         </div>
         {recent.length === 0 ? (
           <div class="card-pad muted small">No activity recorded yet.</div>
@@ -937,14 +928,11 @@ const FirstValueCard = ({ data }: { data: Awaited<ReturnType<typeof activationCo
   return (
     <section class="card" id="first-value-path">
       <div class="card-head">
-        <div>
-          <div class="card-title">First value path (eligible workspaces)</div>
-          <div class="card-note">
-            One row per week of creation, counted in workspaces: two people in one team are one customer. Connected is
-            not activation. Stages 1 to 4 and 6 are what STMA observed; stage 5 is what a person answered and is kept
-            apart. Operator, test, review and demo accounts and workspaces are left out of every number.
-          </div>
-        </div>
+        <CardTitle title="First value path (eligible workspaces)">
+          One row per week of creation, counted in workspaces: two people in one team are one customer. Connected is
+          not activation. Stages 1 to 4 and 6 are what STMA observed; stage 5 is what a person answered and is kept
+          apart. Operator, test, review and demo accounts and workspaces are left out of every number.
+        </CardTitle>
       </div>
       <div class="card-pad small">
         <ol style="margin:0 0 10px;padding-left:18px">
@@ -1049,11 +1037,9 @@ adminRoutes.get('/admin/usage', async (c) => {
     <AppLayout user={user} active="admin" title="Usage">
       <div class="page-head">
         <div>
-          <h1 class="title">Usage</h1>
-          <p class="sub">
-            Is anyone actually using this, and where do teams fall off. Read from the activity
-            feed — every meaningful call is already recorded there.
-          </p>
+          <PageTitle title="Usage">
+            The activity feed shows which features people use and where teams stop during onboarding.
+          </PageTitle>
         </div>
       </div>
       <AdminTabs active="usage" />
@@ -1081,12 +1067,9 @@ adminRoutes.get('/admin/usage', async (c) => {
 
       <div class="card">
         <div class="card-head">
-          <div>
-            <div class="card-title">Independent feature adoption counts</div>
-            <div class="card-note">
-              These are independent retained-history totals, not a sequential funnel. Solo use needs no second human. Legacy activity cannot prove activation. Includes operator, test and demo workspaces; see First value path for eligible counts.
-            </div>
-          </div>
+          <CardTitle title="Independent feature adoption counts">
+            Each feature has an independent count. Totals include operator, test and demo workspaces. See First value path for eligible counts. A single person can activate a workspace.
+          </CardTitle>
         </div>
         <div class="barlist">
           {funnel.map((step, i) => (
@@ -1115,13 +1098,10 @@ adminRoutes.get('/admin/usage', async (c) => {
 
       <div class="card">
         <div class="card-head">
-          <div>
-            <div class="card-title">Pilot value and cost signals · last {economics.days} days</div>
-            <div class="card-note">
-              Counts distinct workflows or runs, not event volume. They are retained signals with
-              explicit provenance, not customer acceptance or an ROI claim.
-            </div>
-          </div>
+          <CardTitle title={`Pilot value and cost signals · last ${economics.days} days`}>
+            Counts distinct workflows or runs, not event volume. They are retained signals with
+            explicit provenance, not customer acceptance or an ROI claim.
+          </CardTitle>
         </div>
         <div style={statGrid} class="card-pad">
           <Stat
@@ -1173,13 +1153,10 @@ adminRoutes.get('/admin/usage', async (c) => {
 
       <div class="card scroll-x">
         <div class="card-head">
-          <div>
-            <div class="card-title">Economic source coverage</div>
-            <div class="card-note">
-              Missing inputs stay unknown. Activity, message volume and quota are never converted
-              into support time, expense or billable consumption.
-            </div>
-          </div>
+          <CardTitle title="Economic source coverage">
+            Missing inputs stay unknown. Activity, message volume and quota are never converted
+            into support time, expense or billable consumption.
+          </CardTitle>
         </div>
         <table class="tbl">
           <tr>
@@ -1242,13 +1219,10 @@ adminRoutes.get('/admin/usage', async (c) => {
 
       <div class="card scroll-x">
         <div class="card-head">
-          <div>
-            <div class="card-title">Teams by activity</div>
-            <div class="card-note">
-              Last 30 days, busiest first. "Calls today" is the same counter the daily quota
-              enforces, so a capped team and this page never disagree.
-            </div>
-          </div>
+          <CardTitle title="Teams by activity">
+            Last 30 days, busiest first. "Calls today" is the same counter the daily quota
+            enforces, so a capped team and this page never disagree.
+          </CardTitle>
         </div>
         {rows.length === 0 ? (
           <div class="card-pad muted small">No activity in the last 30 days.</div>
@@ -1372,13 +1346,11 @@ adminRoutes.get('/admin/beta', async (c) => {
     <AppLayout user={user} active="admin" title="Admin — Beta reach">
       <div class="page-head">
         <div>
-          <h1 class="title">Beta reach</h1>
-          <p class="sub">
-            Which access-code cohort every workspace arrived through, what it has done since, and
-            how far it already is from the ceilings of the plan it lands on when{' '}
-            <code>BETA_UNMETERED</code> is unset — free, unless you gave it a plan from its
-            workspace page. {meteringNote(env)}
-          </p>
+          <PageTitle title="Beta reach">
+            Compare activity by access code and check which workspaces would exceed their plan limits
+            when <code>BETA_UNMETERED</code> is turned off.
+          </PageTitle>
+          <p class="sub">{meteringNote(env)}</p>
         </div>
       </div>
       <AdminTabs active="beta" />
@@ -1422,17 +1394,10 @@ adminRoutes.get('/admin/beta', async (c) => {
 
       <div class="card" style="margin-top:14px" data-card="beta-distance">
         <div class="card-head">
-          <div>
-            <div class="card-title">Distance to the ceiling each one lands on</div>
-            <div class="card-note">
-              One rule is the ceiling of the plan each workspace lands on — free, or the plan you
-              gave it. Every mark is a workspace's use of one ceiling, placed by
-              how much of that ceiling it has spent — left of the rule is room, on it is one person
-              or one project away, right of it is already past. Closest to the rule first, at most{' '}
-              {MAX_CHART_ROWS} drawn. Anything at twice a ceiling or more pins to the right edge as
-              an arrow rather than stretching an axis nobody could read.
-            </div>
-          </div>
+          <CardTitle title="Plan usage and limits">
+            Each mark shows a workspace's use of one plan limit. Marks on the line have room for one more person or project.
+            Marks to the right exceed the limit. Arrows indicate at least twice the limit. Up to {MAX_CHART_ROWS} closest workspaces are shown.
+          </CardTitle>
         </div>
         {ledger.workspaces.length === 0 ? (
           <div class="card-pad muted small">
@@ -1455,15 +1420,9 @@ adminRoutes.get('/admin/beta', async (c) => {
 
       <div class="card scroll-x" style="margin-top:14px" data-card="beta-cohorts">
         <div class="card-head">
-          <div>
-            <div class="card-title">Cohorts</div>
-            <div class="card-note">
-              Folded from the same rows as the table below, so a count here and the workspaces under
-              it cannot disagree. The cohort is the label on the access code the workspace's creator
-              signed up with — never the code, which is never stored anywhere. Waves in the order
-              they were sent; accounts that arrived through no code at all are last.
-            </div>
-          </div>
+          <CardTitle title="Cohorts">
+            Each cohort uses the label of the creator's sign-up code. Cohorts appear in invitation order, with sign-ups without codes last.
+          </CardTitle>
         </div>
         {cohorts.length === 0 ? (
           <div class="card-pad muted small">Nothing to group yet.</div>
@@ -1502,19 +1461,14 @@ adminRoutes.get('/admin/beta', async (c) => {
       <div class="card scroll-x" style="margin-top:14px" data-card="beta-workspaces">
         <div class="card-head">
           <div>
-            <div class="card-title">Every workspace</div>
+            <CardTitle title="Workspace limits">
+              Tool calls and handoffs use the same counts as plan limits. The device count uses the busiest
+              member's distinct device labels over the last {DEVICE_WINDOW_DAYS} days.
+              Each plan keeps its retention rules during beta. Ending beta deletes nothing.
+            </CardTitle>
             <div class="card-note">
               Newest first, at most {BETA_LEDGER_MAX}
-              {ledger.truncated ? ' — this instance has more, and the rest are not shown' : ''}.
-              Tool calls and handoffs are read from the counters the limiter itself writes, so this
-              and a capped workspace are looking at one number. Devices are counted the way{' '}
-              <code>push_snapshot</code> counts them: the busiest member's distinct device labels
-              over the last {DEVICE_WINDOW_DAYS} days. Retention is deliberately absent: the beta
-              does not lift it, so the sweep already keeps each workspace's own rule — free's 90
-              days, or what the plan you gave it keeps, and unsetting the flag deletes nothing. Run
-              evidence is on every plan, so its square reads kept on every row and the flip closes
-              none of it. Fleet signs include recent runs, enabled worker targets and queued jobs;
-              an enabled target alone does not prove that a worker has run.
+              {ledger.truncated ? '. More workspaces exist than are shown.' : '.'}
             </div>
           </div>
         </div>
@@ -1529,7 +1483,14 @@ adminRoutes.get('/admin/beta', async (c) => {
               <th class="hide-sm">Last active</th>
               <th>Events</th>
               <th>Against the plan it lands on</th>
-              <th>Would stop working</th>
+              <th>
+                Features at risk
+                <SectionInfo label="Features at risk">
+                  Every plan keeps run evidence.
+                  Fleet signs include recent runs, enabled worker targets and queued jobs.
+                  An enabled target alone does not prove that a worker has run.
+                </SectionInfo>
+              </th>
             </tr>
             {ledger.workspaces.map((w) => (
               <tr>
@@ -1709,9 +1670,11 @@ const LoadHistoryCard = ({ history, days }: { history: LoadHistory; days: number
     <div class="card" data-card="load-history">
       <div class="card-head">
         <div>
-          <div class="card-title">Load history — the record</div>
+          <CardTitle title="Saved load history">
+            STMA saves five-minute totals in the database across restarts. A red bar means 5xx responses
+            exceeded {BAD_SLICE_PCT}% of requests. The table lists the exact counts.
+          </CardTitle>
           <div class="card-note">
-            Five-minute rollups written to the database, so a restart does not erase them.{' '}
             {covered === 0
               ? `Nothing recorded yet: the first bucket is written about ${LOAD_BUCKET_MS / 60_000} minutes after boot.`
               : `${nfmt(covered)} buckets in this window, ${nfmt(history.totals.requests)} requests, p95 ${fmtLatency(totals.p95)}, p99 ${fmtLatency(totals.p99)}.`}{' '}
@@ -1723,8 +1686,7 @@ const LoadHistoryCard = ({ history, days }: { history: LoadHistory; days: number
             {history.truncated
               ? 'The window was truncated at the read limit, so the oldest part is missing.'
               : ''}{' '}
-            A bar is red where 5xx crossed {BAD_SLICE_PCT}% of the slice's requests — the table has
-            the exact count for every slice. Kept for{' '}
+            Kept for{' '}
             {days === 0 ? 'as long as the row cap allows' : `${days} days`}.
           </div>
         </div>
@@ -1826,10 +1788,9 @@ const PathTable = ({
 }) => (
   <div class="card scroll-x">
     <div class="card-head">
-      <div>
-        <div class="card-title">{title}</div>
-        <div class="card-note">{note}</div>
-      </div>
+      <CardTitle title={title}>
+        {note}
+      </CardTitle>
     </div>
     {rows.length === 0 ? (
       <div class="card-pad muted small">No requests recorded yet.</div>
@@ -1913,14 +1874,10 @@ adminRoutes.get('/admin/ops', async (c) => {
       <div data-autorefresh="30" style="display:none"></div>
       <div class="page-head">
         <div>
-          <h1 class="title">Ops</h1>
-          <p class="sub">
-            Two different things on one page, and the difference matters. The tiles, the sparkline,
-            the status mix, the endpoint tables and <strong>Mail</strong> are{' '}
-            <strong>this process since it booted</strong> — in memory, gone on restart. The error
-            log and <strong>Load history</strong> are the <strong>record</strong>, and they survive
-            one.
-          </p>
+          <PageTitle title="Ops">
+            Live metrics, endpoint tables and Mail reset when this process restarts.
+            The error log and saved load history persist across restarts.
+          </PageTitle>
         </div>
       </div>
       <AdminTabs active="ops" />
@@ -1962,11 +1919,11 @@ adminRoutes.get('/admin/ops', async (c) => {
       <div class="card">
         <div class="card-head">
           <div>
-            <div class="card-title">Traffic — last 60 minutes (this process)</div>
-            <div class="card-note">
-              One bar per minute, from memory. Red marks a minute that contained a 5xx. Peak{' '}
-              {nfmt(m.lastHour.peak)} req/min. For anything older, read the record below.
-            </div>
+            <CardTitle title="Traffic — last 60 minutes (this process)">
+              Each bar shows one minute in memory. Red marks a minute with a 5xx response.
+              Saved load history covers earlier periods.
+            </CardTitle>
+            <div class="card-note">Peak {nfmt(m.lastHour.peak)} req/min.</div>
           </div>
         </div>
         {/* Two charts share this page now, so each says which it is: a test or a
@@ -2159,10 +2116,9 @@ adminRoutes.get('/admin/ops', async (c) => {
 
       <div class="card scroll-x">
         <div class="card-head">
-          <div>
-            <div class="card-title">Top error messages (24h)</div>
-            <div class="card-note">Grouped by message — the fastest way to spot a repeat.</div>
-          </div>
+          <CardTitle title="Top error messages (24h)">
+            Errors grouped by message to highlight repeats.
+          </CardTitle>
         </div>
         {repeats.length === 0 ? (
           <div class="card-pad muted small">Nothing in the last 24 hours.</div>
@@ -2203,10 +2159,9 @@ adminRoutes.get('/admin/ops', async (c) => {
 
       <div class="card scroll-x">
         <div class="card-head">
-          <div>
-            <div class="card-title">MCP tool usage</div>
-            <div class="card-note">Tool calls seen on /mcp since boot.</div>
-          </div>
+          <CardTitle title="MCP tool usage">
+            Tool calls seen on /mcp since boot.
+          </CardTitle>
         </div>
         {m.tools.length === 0 ? (
           <div class="card-pad muted small">No MCP tool calls yet.</div>
@@ -2293,7 +2248,8 @@ adminRoutes.get('/admin/teams', async (c) => {
     <AppLayout user={c.get('user')!} active="admin" title="Admin — Workspaces">
       {c.req.query('error') ? <Banner kind="error" text={c.req.query('error')!} /> : null}
       {c.req.query('ok') ? <Banner kind="success" text={c.req.query('ok')!} /> : null}
-      <div class="page-head"><div><h1 class="title">Workspaces</h1><p class="sub">Manage plans, memberships and aggregate usage across the instance.</p></div>
+      <div class="page-head">
+        <PageTitle title="Workspaces">Manage plans, memberships and aggregate usage across the instance.</PageTitle>
         {managedBilling ? <a class="btn btn-sm" href="/admin/billing">Stripe billing</a> : null}
       </div>
       <AdminTabs active="teams" />
@@ -2456,9 +2412,10 @@ adminRoutes.get('/admin/teams/:id', async (c) => {
       {c.req.query('ok') ? <Banner kind="success" text={c.req.query('ok')!} /> : null}
       <div class="page-head">
         <div>
-          <div class="overline"><a href="/admin/teams">Workspaces</a> / {workspace.slug}</div>
-          <h1 class="title">{workspace.name}</h1>
-          <p class="sub">Workspace → projects → scoped agent connections. Membership and plan live at the workspace boundary.</p>
+          <Trail steps={[{ label: 'Workspaces', href: '/admin/teams' }, { label: workspace.slug }]} />
+          <PageTitle title={workspace.name}>
+            Workspace → projects → scoped agent connections. Each workspace manages its own members and plan.
+          </PageTitle>
         </div>
         <a class="btn" href={`/admin/teams/${workspace.id}/pilot`}>Pilot sheet</a>
         <form class="inline m0" method="post" action={`/admin/teams/${workspace.id}/plan`} data-confirm={`Change the base plan for ${workspace.name}? Limits and retention may change. Active complimentary plans still take priority. This does not change a Stripe subscription.`}>
@@ -2514,7 +2471,11 @@ adminRoutes.get('/admin/teams/:id', async (c) => {
       </div>
 
       <div class="card scroll-x" style="margin-top:14px">
-        <div class="card-head"><div><div class="card-title">Members</div><div class="card-note">Inspect an account's memberships from its detail page. Organization-managed access uses the identity administrator.</div></div></div>
+        <div class="card-head">
+          <CardTitle title="Members">
+            Inspect an account's memberships from its detail page. Organization-managed access uses the identity administrator.
+          </CardTitle>
+        </div>
         <table class="tbl">
           <tr><th>User</th><th>Role</th><th>Joined</th><th></th></tr>
           {memberRows.map((row) => (
@@ -2530,7 +2491,12 @@ adminRoutes.get('/admin/teams/:id', async (c) => {
 
       <AdminPrivacyNote />
       <div class="card scroll-x" style="margin-top:14px">
-        <div class="card-head"><div><div class="card-title">Agent connections</div><div class="card-note">Counts by client only. Project identities, connection names and device labels are excluded.</div></div><span class="muted small">{workspaceUsage[0]?.n ?? 0} activity events · 30d</span></div>
+        <div class="card-head">
+          <CardTitle title="Agent connections">
+            Counts by client only. Project identities, connection names and device labels are excluded.
+          </CardTitle>
+          <span class="muted small">{workspaceUsage[0]?.n ?? 0} activity events · 30d</span>
+        </div>
         {connectionRows.length === 0 ? <div class="card-pad muted">No workspace- or project-scoped connections.</div> : <table class="tbl">
           <thead><tr><th>Client</th><th>Recorded credentials</th><th>Not expired or revoked</th><th>Last used</th></tr></thead>
           <tbody>{connectionRows.map((row) => <tr><td>{row.clientType ?? 'legacy'}</td><td>{row.n}</td><td>{row.active}</td><td><AdminTimestamp value={row.lastUsedAt ? new Date(row.lastUsedAt) : null} /></td></tr>)}</tbody>
@@ -2573,15 +2539,16 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
     <AppLayout user={user} active="admin" title={`Pilot sheet: ${sheet.team.name}`}>
       <div class="page-head">
         <div>
-          <div class="overline">
-            <a href="/admin/teams">Workspaces</a> / <a href={`/admin/teams/${id}`}>{sheet.team.slug}</a> / pilot
-          </div>
-          <h1 class="title">Pilot sheet: {sheet.team.name}</h1>
-          <p class="sub">
-            What STMA recorded in this workspace since {fmtDate(sheet.window.since)} ({sheet.window.days} days), read
-            from runs, handoffs and checkpoints, which are never swept. The operator's own accounts are marked, so a
-            use the operator prompted is not read as the participant's. Plan: {plan}.
-          </p>
+          <Trail steps={[
+            { label: 'Workspaces', href: '/admin/teams' },
+            { label: sheet.team.slug, href: `/admin/teams/${id}` },
+            { label: 'Pilot sheet' },
+          ]} />
+          <PageTitle title={`Pilot sheet: ${sheet.team.name}`}>
+            STMA uses retained runs, handoffs and checkpoints. Operator accounts are marked
+            to distinguish their activity from participant activity.
+          </PageTitle>
+          <p class="sub">Since {fmtDate(sheet.window.since)} ({sheet.window.days} days) · {plan}</p>
         </div>
         <div class="row" style="gap:8px">
           <form class="inline m0" method="get" action={`/admin/teams/${id}/pilot`}>
@@ -2610,11 +2577,12 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
       <section class="card scroll-x" style="margin-top:14px" id="first-value-path">
         <div class="card-head">
           <div>
-            <div class="card-title">First value path</div>
-            <div class="card-note">
-              Connected is not activation. Stages marked observed are what STMA recorded; the person's answer is
-              kept apart. {sheet.activation.excluded ? `Excluded from cohorts: ${sheet.activation.excluded.label}.` : ''}
-            </div>
+            <CardTitle title="First value path">
+              Connected is not activation. STMA lists observed stages separately from the person's answer.
+            </CardTitle>
+            {sheet.activation.excluded && (
+              <div class="card-note">Excluded from cohorts: {sheet.activation.excluded.label}.</div>
+            )}
           </div>
         </div>
         <table class="tbl">
@@ -2649,12 +2617,9 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
 
       <div class="card scroll-x" style="margin-top:14px">
         <div class="card-head">
-          <div>
-            <div class="card-title">Weekly</div>
-            <div class="card-note">
-              Seven-day steps from the pilot's first day. Runs and people exclude the operator's own agents.
-            </div>
-          </div>
+          <CardTitle title="Weekly">
+            Seven-day steps from the pilot's first day. Runs and people exclude the operator's own agents.
+          </CardTitle>
         </div>
         <table class="tbl">
           <tr>
@@ -2693,13 +2658,10 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
 
       <div class="card scroll-x" style="margin-top:14px">
         <div class="card-head">
-          <div>
-            <div class="card-title">Work handed over and assigned</div>
-            <div class="card-note">
-              A resume marked "on commit" carried a checkpoint, and STMA refuses any resume that is not on it.
-              Browser replies are messages a person typed on the thread: help given in the product.
-            </div>
-          </div>
+          <CardTitle title="Work handed over and assigned">
+            A resume marked "on commit" carried a checkpoint, and STMA refuses any resume that is not on it.
+            Browser replies are messages a person typed on the thread: help given in the product.
+          </CardTitle>
         </div>
         <p class="card-pad small m0" id="pilot-resume-figure">
           {resumeFigure(t)}
@@ -2757,13 +2719,10 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
 
       <div class="card scroll-x" style="margin-top:14px">
         <div class="card-head">
-          <div>
-            <div class="card-title">Deliveries</div>
-            <div class="card-note">
-              The newest delivery or tested checkpoint of each run in the window. Tests are the agent's report;
-              provider lines are the provider's observation at that exact commit.
-            </div>
-          </div>
+          <CardTitle title="Deliveries">
+            The newest delivery or tested checkpoint of each run in the window. Tests are the agent's report;
+            provider lines are the provider's observation at that exact commit.
+          </CardTitle>
         </div>
         {sheet.deliveries.length === 0 ? (
           <div class="card-pad muted">No delivery or tested checkpoint in the window.</div>
@@ -2809,14 +2768,11 @@ adminRoutes.get('/admin/teams/:id/pilot', async (c) => {
 
       <div class="card scroll-x" style="margin-top:14px" id="native-work">
         <div class="card-head">
-          <div>
-            <div class="card-title">Native Work</div>
-            <div class="card-note">
-              Counts of rows STMA wrote. A delivery is its submitter's report; a decision is a person's, with the
-              standing it was made under. Context is bytes STMA served, not tokens a model used, and the instance keeps
-              only its newest 50,000 reads.
-            </div>
-          </div>
+          <CardTitle title="Native Work">
+            Counts of rows STMA wrote. A delivery is its submitter's report; a decision is a person's, with the
+            standing it was made under. Context is bytes STMA served, not tokens a model used, and the instance keeps
+            only its newest 50,000 reads.
+          </CardTitle>
         </div>
         <div class="card-pad small">
           {sheet.nativeWork.items.total} work item(s)
@@ -3146,7 +3102,10 @@ adminRoutes.get('/admin/users', async (c) => {
   const directory = await readAdminUsers(c.get('db'), query, c.get('env'));
   return c.html(
     <AppLayout user={c.get('user')!} active="admin" title="Admin — Users">
-      <div class="page-head directory-head"><div><h1 class="title">Users</h1><p class="sub">Find an account, check onboarding and separate internal tests.</p></div><a class="btn" href="/admin/teams">Manage workspace plans</a></div>
+      <div class="page-head directory-head">
+        <PageTitle title="Users">Find an account, check onboarding and separate internal tests.</PageTitle>
+        <a class="btn" href="/admin/teams">Manage workspace plans</a>
+      </div>
       <AdminTabs active="users" />
       {c.req.query('error') ? <Banner kind="error" text={c.req.query('error')!} /> : null}
       {c.req.query('ok') ? <Banner kind="success" text={c.req.query('ok')!} /> : null}
@@ -3234,9 +3193,10 @@ adminRoutes.get('/admin/users/:id', async (c) => {
       {c.req.query('ok') ? <Banner kind="success" text={c.req.query('ok')!} /> : null}
       <div class="page-head">
         <div>
-          <div class="overline"><a href={'/admin/users' + params}>Users</a> / {account.username}</div>
-          <h1 class="title">{account.displayName ?? account.username}</h1>
-          <p class="sub">One account, with independently managed roles in each workspace.</p>
+          <Trail steps={[{ label: 'Users', href: '/admin/users' + params }, { label: account.username }]} />
+          <PageTitle title={account.displayName ?? account.username}>
+            Each workspace manages the roles for this account independently.
+          </PageTitle>
         </div>
       </div>
       <AdminTabs active="users" />
@@ -3394,7 +3354,12 @@ adminRoutes.get('/admin/users/:id', async (c) => {
       </div>
 
       <div class="card scroll-x" style="margin-top:14px">
-        <div class="card-head"><div><div class="card-title">Workspace memberships</div><div class="card-note">Each membership has its own role. Changing one does not affect another workspace.</div></div><span class="mono muted">{workspaceRows.length}</span></div>
+        <div class="card-head">
+          <CardTitle title="Workspace memberships">
+            Each membership has its own role. Changing one does not affect another workspace.
+          </CardTitle>
+          <span class="mono muted">{workspaceRows.length}</span>
+        </div>
         {workspaceRows.length === 0 ? <div class="card-pad muted">No workspace memberships.</div> : (
           <table class="tbl">
             <tr><th>Workspace</th><th>Plan</th><th>Joined</th><th>Role</th><th></th></tr>
@@ -4044,11 +4009,10 @@ adminRoutes.get('/admin/crm', async (c) => {
       {notice ? <Banner kind="success" text={notice} /> : null}
       <div class="page-head">
         <div>
-          <h1 class="title">Design-partner CRM</h1>
-          <p class="sub">
-            The pipeline from first contact to active design partner. Operator-only — teams never
-            see this.
-          </p>
+          <PageTitle title="Design-partner CRM">
+            Track design partners from first contact through activation.
+          </PageTitle>
+          <p class="sub">Only operators can see these contacts.</p>
         </div>
         <button class="btn btn-primary" type="button" data-open-dialog="#new-contact">
           Add contact

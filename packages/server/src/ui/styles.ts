@@ -298,6 +298,32 @@ h1.title, h2.title { margin: 0; font: 600 26px/1.2 var(--sans); letter-spacing: 
 .card-head { padding: 14px 18px; border-bottom: 1px solid var(--line); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .card-title { font: 600 15px/1.2 var(--sans); }
 .card-note { font: 400 12px/1.4 var(--sans); color: var(--mut); margin-top: 3px; }
+.info-heading { display:flex; align-items:center; min-width:0; gap:2px; }
+.section-info { display:inline-flex; flex:none; line-height:0; vertical-align:middle; }
+.section-info > button {
+  display:grid; place-items:center; width:26px; height:26px; margin:-4px 0;
+  padding:0; background:transparent; border:none; border-radius:50%; color:var(--txt-3); cursor:help;
+}
+.section-info > button:hover, .section-info > button:focus-visible {
+  color:var(--ink); background:var(--line-2);
+}
+.section-info > button:focus-visible { outline:2px solid var(--green-strong); outline-offset:1px; }
+.section-tip {
+  position:fixed; width:min(330px,calc(100% - 20px)); max-height:calc(100dvh - 20px);
+  padding:11px 13px; border:1px solid var(--ctl-border); background:white; border-radius:9px;
+  box-shadow:0 4px 16px #11182017,0 1px 3px #1118200a; color:var(--ink-2);
+  font:400 13px/1.5 var(--sans); text-transform:none; letter-spacing:normal; text-align:left;
+  white-space:normal; overflow-wrap:anywhere; overflow:auto; overscroll-behavior:contain; cursor:text;
+}
+@media (pointer:coarse) {
+  .section-info > button { width:34px; height:34px; margin:-6px 0; }
+}
+@supports not selector(:popover-open) {
+  .info-heading { display:block; }
+  .section-info { display:block; }
+  .section-info > button { display:none; }
+  .section-tip { display:block; position:static; width:auto; max-height:none; padding:4px 0 0; border:0; box-shadow:none; color:var(--txt-2); }
+}
 .fold-card > summary { cursor: pointer; list-style: none; border-bottom: 0; }
 .fold-card > summary::-webkit-details-marker { display: none; }
 .fold-card > summary > :first-child { flex: 1 1 auto; min-width: 0; }
@@ -1333,6 +1359,27 @@ a.chip:hover { border-color: var(--green); color: var(--green-strong); text-deco
 .pagehead .crumb a { color: var(--txt-2); text-decoration: underline; text-decoration-color: var(--line); text-underline-offset: 3px; }
 .pagehead .crumb a:hover { color: var(--ink); text-decoration-color: var(--ink); }
 .crumb-sep { color: var(--mut-2); }
+/* Put the way back first. Keep the full trail independently navigable. */
+.page-path { display:flex; align-items:center; flex-wrap:wrap; min-width:0; max-width:100%; gap:4px 12px; }
+.pagehead .page-path { margin-bottom:6px; }
+.path-back {
+  display:inline-flex; align-items:center; gap:5px; min-height:30px; min-width:0; max-width:100%;
+  padding:4px 8px; border:1px solid var(--line); border-radius:7px; background:#fff;
+  font:600 13px/1.25 var(--sans); color:var(--ink-2); text-decoration:none;
+}
+.path-back svg { color:var(--green-strong); flex:none; }
+.path-back span { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.path-back:hover { background:var(--line-2); color:var(--ink); text-decoration:none; }
+.path-back:focus-visible { outline:2px solid var(--green-strong); outline-offset:2px; }
+.page-path .crumb { margin:0; min-width:0; line-height:1.55; overflow-wrap:anywhere; }
+.page-path .crumb a { text-decoration:underline; text-underline-offset:3px; text-decoration-color:var(--line); }
+.page-path:not(.path-via) .path-back + .crumb:has(> :nth-child(3):last-child) { display:none; }
+@media (max-width:600px) {
+  .page-path { gap:5px 9px; }
+  .path-back { min-height:36px; }
+}
+
+.headacts [data-back-source][hidden] { display:none; }
 .headacts { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 
 /* ---- alert band */
@@ -1730,7 +1777,6 @@ details:not(.fold-card, .rail-ws, .rail-me, .answerfold, .pick) > summary:not(.r
 .wk-evidence-tbl th:nth-child(6), .wk-evidence-tbl td:nth-child(6) { min-width: 100px; }
 .wk-flags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 5px; }
 .wk-foot { padding: 12px 18px; border-top: 1px solid var(--line); }
-.wk-note { margin: 0; max-width: var(--measure); }
 .wk-gap { margin-left: 6px; }
 .wk-form { display: flex; flex-direction: column; gap: 14px; margin: 0; min-width: 0; }
 .wk-inline-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 0; }
@@ -1760,13 +1806,14 @@ details:not(.fold-card, .rail-ws, .rail-me, .answerfold, .pick) > summary:not(.r
 .wk-row:last-child { border-bottom: 0; }
 .wk-prose .wk-row { padding: 10px 0; }
 .wk-old { opacity: .6; }
-/* The one next step on Start here: a rule in the support colour, no fill. */
+/* The next step in Agent context. */
 .wk-step { padding-left: 10px; border-left: 3px solid var(--green); max-width: var(--measure); }
 /* A criterion's next step reads under its row, across the table, and belongs to it. */
 .wk-tbl tr.wk-has-next td { border-bottom: none; }
 .wk-tbl tr.wk-next-row td { padding-top: 0; }
 .wk-tbl tr.wk-next-row td > div { max-width: var(--measure); }
 .wk-facts { grid-template-columns: 110px minmax(0, 1fr); }
+.wk-facts dt:has(> .section-info) { display: flex; align-items: center; align-self: start; }
 .wk-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .wk-head-actions { display: flex; gap: 8px; }
 .wk-crits { display: flex; flex-direction: column; gap: 12px; }

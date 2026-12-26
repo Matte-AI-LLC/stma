@@ -2151,7 +2151,7 @@ it('shows a project its agents, and a workspace who has which agent and what eac
   const connections = await (await page(connect)).text();
   expect(lit(connections)).toEqual(['Agent connections']);
   expect(connections).toMatch(/class="n in">parcel-desk-api</);
-  expect(connections).toContain('Back to parcel-desk-api agents');
+  expect(connections).toContain('aria-label="Back to Agents"');
   expect(connections).toContain('<a href="/app/teams/parcel-desk/projects/parcel-desk-api/agents">Agents</a>');
   // The old address lands on the same page.
   expect((await page('/app/tokens?team=parcel-desk&project=parcel-desk-api')).url).toBe(`${srv.url}${connect}`);
@@ -2191,7 +2191,7 @@ it('keeps a connection started inside a project inside it, whether it is issued 
   expect(page).toContain('stma_enroll_');
   // The command is shown once, on a page that is still the project's.
   expect(lit(page)).toEqual(['Agent connections']);
-  expect(page).toContain('Back to parcel-desk-api agents');
+  expect(page).toContain('aria-label="Back to Agents"');
   expect(page).toContain('<a href="/app/teams/parcel-desk/projects/parcel-desk-api/agents">Agents</a>');
 
   // A refusal comes back to the same scope, one corrected field away from a command,
@@ -2207,7 +2207,7 @@ it('keeps a connection started inside a project inside it, whether it is issued 
   expect(back).toContain('value="mac"');
   expect(back).not.toContain('stma_enroll_');
   expect(lit(back)).toEqual(['Agent connections']);
-  expect(back).toContain('Back to parcel-desk-api agents');
+  expect(back).toContain('aria-label="Back to Agents"');
 
   // A tab opened before the page moved still sends the old fields, and still comes back.
   const older = await form(

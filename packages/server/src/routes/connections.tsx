@@ -1,3 +1,4 @@
+import { CardTitle } from '../ui/SectionInfo';
 import {
   AGENT_CLIENT_TYPES,
   AGENT_ROLES,
@@ -713,14 +714,11 @@ const LaunchCard = ({
 const AccessHygiene = ({ suggestions, filters }: { suggestions: HygieneSuggestion[]; filters: unknown }) => (
   <div class="card" id="access-hygiene">
     <div class="card-head">
-      <div>
-        <div class="card-title">Worth a look</div>
-        <div class="card-note">
-          Connections of yours that are quiet, or reach further than STMA has seen them used. Read
-          from what STMA records: a call that writes no activity line leaves no trace here, so
-          "only used in one project" means only recorded there. Nothing changes until you act.
-        </div>
-      </div>
+      <CardTitle title="Connection review">
+        Connections of yours that are quiet, or reach further than STMA has seen them used. Read
+        from what STMA records: a call that writes no activity line leaves no trace here, so
+        "only used in one project" means only recorded there. Nothing changes until you act.
+      </CardTitle>
     </div>
     <table class="tbl">
       <tr>
@@ -969,15 +967,11 @@ const ConnectionsPage = (props: PageProps) => {
               : `${team.name} · ${baseUrl}`
           }
           actions={
-            agentsHome ? (
-              <a class="btn btn-sm" href={agentsHome}>
-                Back to {project!.name} agents
-              </a>
-            ) : (
-              <a class="btn btn-sm" href={sectionHref(team.slug, null, 'agents')}>
+            !agentsHome ? (
+              <a class="btn btn-sm" data-back-source="People and agents" href={sectionHref(team.slug, null, 'agents')}>
                 People and agents
               </a>
-            )
+            ) : undefined
           }
         />
       }
@@ -1104,7 +1098,9 @@ const ConnectionsPage = (props: PageProps) => {
         <section class="cx-panel">
           <a href="#connect">← Change application</a>
           <details class="card fold-card" id="analyst-credential">
-            <summary class="card-head"><div><div class="card-title">Read-only analyst credential</div><div class="card-note">A project-scoped credential for Work analysis.</div></div></summary>
+            <summary class="card-head">
+              <CardTitle title="Read-only analyst credential">A project-scoped credential for Work analysis.</CardTitle>
+            </summary>
             <div class="card-pad">
               <p>Read Work items and bounded context through MCP. This credential cannot modify project data or use the REST API. It follows your current access and can be revoked below.</p>
               {scope.projects.length ? <form class="authform" method="post" action="/app/tokens">
@@ -1300,13 +1296,9 @@ const ConnectionsPage = (props: PageProps) => {
           <a href="#connect">← Change application</a>
           <details class="card fold-card" id="local-adapter">
             <summary class="card-head">
-              <div>
-                <div class="card-title">Track work in a checkout connected through OAuth</div>
-                <div class="card-note">
-                  Separate opt-in: local hooks and a file guard for a checkout whose agent connected in
-                  the browser. The terminal setup command already includes them.
-                </div>
-              </div>
+              <CardTitle title="OAuth checkout tracking">
+                Local hooks and a file guard are optional for browser connections. The terminal setup command already includes them.
+              </CardTitle>
             </summary>
             <div class="card-pad" style="display:flex;flex-direction:column;gap:12px">
               <p class="m0 small">
@@ -1382,12 +1374,9 @@ const ConnectionsPage = (props: PageProps) => {
           <a href="#connect">← Change application</a>
           <details class="card fold-card" id="legacy-prompt" open={Boolean(refusedLegacy)}>
             <summary class="card-head">
-              <div>
-                <div class="card-title">Legacy setup prompt (compatibility)</div>
-                <div class="card-note">
-                  Only for an older MCP client that cannot complete OAuth.
-                </div>
-              </div>
+              <CardTitle title="Legacy setup prompt (compatibility)">
+                Only for an older MCP client that cannot complete OAuth.
+              </CardTitle>
             </summary>
             <div class="card-pad">
               <p class="m0 small">
@@ -1743,11 +1732,9 @@ const AccountConnections = (props: {
     />
     {props.workspaces.length === 0 ? (
       <div class="card card-pad" id="workspaces" style="display:flex;flex-direction:column;gap:12px">
-        <div class="card-title">Create a workspace first</div>
-        <div class="card-note">
-          A workspace works for one person too. Give it a name, then connect your agents from
-          inside it. No invitation to yourself or repository setup is needed.
-        </div>
+        <CardTitle title="Create a workspace first">
+          Give your workspace a name and connect your agents. You can work alone without an invitation or a repository.
+        </CardTitle>
         <form method="post" action="/app/teams" class="row">
           {props.entry ? <input type="hidden" name="entry" value={props.entry} /> : null}
           <input class="in" name="name" aria-label="Workspace name" placeholder="My workspace" maxlength={60} required />

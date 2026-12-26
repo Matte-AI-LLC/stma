@@ -1,3 +1,4 @@
+import { CardTitle } from './SectionInfo';
 import { randomUUID } from 'node:crypto';
 import type { ExecutionJobDto, ExecutionTargetDto } from '@bridge/shared';
 import { EXECUTION_POLICY_LIMIT, EXECUTION_RECONCILIATION_REASON_LIMIT, type ExecutionConsoleDetail } from '../domain/execution';
@@ -209,7 +210,11 @@ export const ManagedExecution = ({
     )}
     {jobs.length ? (
       <div class="card scroll-x" id="execution-jobs">
-        <div class="card-head"><div><div class="card-title">Recent executions</div><div class="card-note">Newest 30 in this scope. A queued job means it is waiting for its worker, not that Claude started.</div></div></div>
+        <div class="card-head">
+          <CardTitle title="Recent executions">
+            Newest 30 in this scope. A queued job means it is waiting for its worker, not that Claude started.
+          </CardTitle>
+        </div>
         <table class="tbl">
           <tr><th>Execution</th><th>Target</th><th>Status</th><th>Created</th></tr>
           {jobs.map((job) => {

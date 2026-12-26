@@ -149,7 +149,7 @@ it('names the quiet, the never used and the broader than its use, and nothing el
   expect(suggestions.map((suggestion) => suggestion.kind)).toEqual(['idle', 'never_used', 'narrower']);
 
   const html = await page('/app/teams/tidy-lab/connections');
-  expect(html).toContain('Worth a look');
+  expect(html).toContain('Connection review');
   expect(html).toContain('old-laptop');
   expect(html).toContain('No contact for');
   expect(html).toContain('never used');

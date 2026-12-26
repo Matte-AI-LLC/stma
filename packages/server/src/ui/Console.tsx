@@ -3,6 +3,7 @@ import { initials } from '../lib/format';
 import { EMPTY_RAIL, type RailCounts } from '../lib/rail';
 import { connectionsHref, sectionHref, type SectionKey } from '../lib/scope';
 import type { User } from '../types';
+import { SectionInfo } from './SectionInfo';
 
 /**
  * The signed-in shell, from the "STMA Command console" design.
@@ -564,21 +565,38 @@ export const teamTrail = (team: { slug: string; name?: string | null }, ...rest:
   ...rest,
 ];
 
-/** The linked steps on their own, for a page that draws its own title block. */
-export const Trail = ({ steps }: { steps: Crumb[] }) => (
-  <nav class="crumb" aria-label="Breadcrumb">
-    {steps.map((step, index) => (
-      <>
-        {index > 0 ? <span class="crumb-sep"> / </span> : null}
-        {step.href && index < steps.length - 1 ? (
-          <a href={step.href}>{step.label}</a>
-        ) : (
-          <span aria-current={index === steps.length - 1 ? 'page' : undefined}>{step.label}</span>
-        )}
-      </>
-    ))}
-  </nav>
+/** A real destination, including on a bookmark or without the client script. */
+export const BackLink = ({ href, label }: { href: string; label: string }) => (
+  <a class="path-back" href={href} aria-label={`Back to ${label}`} title={`Back to ${label}`}>
+    <svg aria-hidden="true" width="16" height="16" viewBox="0 0 20 20" fill="none"
+      stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16 10H4m6-6-6 6 6 6" />
+    </svg>
+    <span>{label}</span>
+  </a>
 );
+
+/** Keep the hierarchy intact. The leading shortcut can remember a more specific way in. */
+export const Trail = ({ steps }: { steps: Crumb[] }) => {
+  const parent = steps.slice(0, -1).reverse().find(step => step.href);
+  return (
+    <div class="page-path">
+      {parent?.href ? <BackLink href={parent.href} label={parent.label} /> : null}
+      <nav class="crumb" aria-label="Breadcrumb">
+        {steps.map((step, index) => (
+          <>
+            {index > 0 ? <span class="crumb-sep"> / </span> : null}
+            {step.href && index < steps.length - 1 ? (
+              <a href={step.href}>{step.label}</a>
+            ) : (
+              <span aria-current={index === steps.length - 1 ? 'page' : undefined}>{step.label}</span>
+            )}
+          </>
+        ))}
+      </nav>
+    </div>
+  );
+};
 
 /** The trail of a list page that takes `?team=` and `?project=`: the scope first, then the page. */
 export const scopedTrail = (
@@ -607,12 +625,15 @@ export const PageHead = ({
   crumb,
   trail,
   title,
+  help,
   sub,
   actions,
 }: {
   crumb?: string;
   trail?: Crumb[];
   title: string;
+  /** Optional explanation. Use sub for current state, risk or instructions. */
+  help?: string;
   sub?: string;
   actions?: Child;
 }) => (
@@ -623,7 +644,12 @@ export const PageHead = ({
       ) : crumb ? (
         <span class="crumb">{crumb}</span>
       ) : null}
-      <h1>{title}</h1>
+      {help ? (
+        <div class="info-heading">
+          <h1>{title}</h1>
+          <SectionInfo label={title}>{help}</SectionInfo>
+        </div>
+      ) : <h1>{title}</h1>}
       {sub ? <p>{sub}</p> : null}
     </div>
     {actions ? <div class="headacts">{actions}</div> : null}

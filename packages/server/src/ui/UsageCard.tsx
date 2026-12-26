@@ -1,3 +1,4 @@
+import { CardTitle } from './SectionInfo';
 import { QUOTA_CRITICAL_PCT, QUOTA_WARNING_PCT } from '@bridge/shared';
 import { timeAgo } from '../lib/format';
 import { USAGE_SPEND_DAYS, usd, type AgentUsage } from '../domain/usageReadout';
@@ -20,14 +21,11 @@ export const UsageCard = ({
   return (
     <div class="card scroll-x" style="margin:16px" id="reported-usage">
       <div class="card-head">
-        <div>
-          <div class="card-title">Reported allowance and spend</div>
-          <div class="card-note">
-            What each agent said about itself with <code>update_run usage</code>: its newest allowance figure, and what its runs of
-            the last {USAGE_SPEND_DAYS} days reported spending. Measured means the client read it from a real source; an estimate
-            is the agent's guess. Not an invoice: STMA reads no provider account.
-          </div>
-        </div>
+        <CardTitle title="Reported allowance and spend">
+          What each agent said about itself with <code>update_run usage</code>: its newest allowance figure, and what its runs of
+          the last {USAGE_SPEND_DAYS} days reported spending. Measured means the client read it from a real source; an estimate
+          is the agent's guess. Not an invoice: STMA reads no provider account.
+        </CardTitle>
       </div>
       {reported.length === 0 ? (
         <div class="card-pad muted small">

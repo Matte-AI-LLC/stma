@@ -184,7 +184,7 @@ const activityPage = async (c: Context<AppEnv>) => {
     return c.html(
       <AppLayout user={user} active="activity" title={`Work changes · ${scopeProject.name}`}
         head={<PageHead trail={scopedTrail({ team, project: scopeProject }, 'Activity')}
-          title="Work changes" sub="Who changed each work item, when and why. Times are in UTC." />}>
+          title="Work changes" help="Who changed each work item, when and why." sub="Times are in UTC." />}>
         {views}
         <form method="get" action={historyPath} class="card card-pad row">
           <input type="hidden" name="view" value="changes" />
@@ -273,7 +273,7 @@ const activityPage = async (c: Context<AppEnv>) => {
         <PageHead
           trail={scopedTrail({ team, project: scopeProject }, 'Activity')}
           title="Activity"
-          sub={`Workspace activity from people and agents, newest first, ${PAGE_SIZE} per page.`}
+          help={`Workspace activity from people and agents, newest first, ${PAGE_SIZE} per page.`}
           actions={
             win.page === 1 ? (
               <button

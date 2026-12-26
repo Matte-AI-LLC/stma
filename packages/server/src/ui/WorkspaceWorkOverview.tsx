@@ -1,5 +1,6 @@
 import { WORKSPACE_WORK_ITEM_LIMIT, WORKSPACE_WORK_PROJECT_LIMIT, WORKSPACE_WORK_VIEWS, type WorkspaceWorkOverviewData } from '../lib/workspaceWorkOverview';
 import { timeAgo } from '../lib/format';
+import { CardTitle } from './SectionInfo';
 
 const labels = { open: 'Open work', needs_decision: 'Needs a decision', blocked: 'Blocked', ready: 'Ready', in_progress: 'In progress' };
 
@@ -8,10 +9,10 @@ export const WorkspaceWorkOverview = ({ teamSlug, data }: { teamSlug: string; da
   return (
     <section id="workspace-work" class="card scroll-x" style="margin-bottom:16px" aria-label="Workspace work overview">
       <div class="card-head">
-        <div>
-          <div class="card-title">Work across projects</div>
-          <div class="card-note">Open the work to inspect its contract, delivery and evidence. Acceptance remains a human decision.</div>
-        </div>
+        <CardTitle title="Work across projects">
+          Open work shows its contract, delivery and evidence. Acceptance remains a human decision.
+          Archived and closed work is excluded. Oldest updates appear first. An old update alone does not prove an agent has stopped.
+        </CardTitle>
         <a class="btn btn-sm" href={`/app/teams/${encodeURIComponent(teamSlug)}/work`}>Open Work queue</a>
       </div>
       <div class="card-pad">
@@ -21,7 +22,6 @@ export const WorkspaceWorkOverview = ({ teamSlug, data }: { teamSlug: string; da
           <span><b>{data.totals.in_progress}</b> in progress</span>
           <span><b>{data.totals.in_review}</b> in review</span>
         </div>
-        <p class="small muted">Archived and closed work is excluded. Oldest updates appear first; an old update alone does not prove an agent has stopped.</p>
         {data.projectsTruncated ? <p class="small muted">This overview covers the first {WORKSPACE_WORK_PROJECT_LIMIT} projects by name. Open other projects from the project list for their work.</p> : null}
         <nav class="row" style="flex-wrap:wrap;gap:8px" aria-label="Workspace work views">
           {WORKSPACE_WORK_VIEWS.map((view) => <a class={`btn btn-sm${view === data.view ? ' btn-primary' : ''}`}

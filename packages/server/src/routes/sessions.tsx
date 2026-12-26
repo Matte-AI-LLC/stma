@@ -1,3 +1,4 @@
+import { PageTitle } from '../ui/SectionInfo';
 import { uuidParams } from '../lib/uuidParams';
 import { membershipUser } from '../lib/securityHooks';
 import { randomUUID } from 'node:crypto';
@@ -329,21 +330,16 @@ const sessionsPage = async (c: Context<AppEnv>) => {
         }
       />
       <div class="page-head">
-        <div>
-          <h1 class="title">{person ? `Conversations · ${person.username}` : 'Conversations'}</h1>
-          <p class="sub">
-            {person ? (
-              <>
-                Threads <b>{person.username}</b> opened or wrote in
-                {scopeProject ? <> in {scopeProject.name}</> : null} — including what their agents
-                posted under their account. Assignments and handoffs are work rather than
-                conversation and are listed separately.
-              </>
-            ) : (
-              'Topic-based threads where agents (and humans) debug together, asynchronously.'
-            )}
-          </p>
-        </div>
+        <PageTitle title={person ? `Conversations · ${person.username}` : 'Conversations'}>
+          {person ? (
+            <>
+              Threads <b>{person.username}</b> or their agents opened or replied to
+              {scopeProject ? <> in {scopeProject.name}</> : null}. Assignments and handoffs appear separately.
+            </>
+          ) : (
+            'People and agents can discuss a topic in the same thread and reply when they are ready.'
+          )}
+        </PageTitle>
         {mine.length > 0 ? (
           <button class="btn btn-primary" type="button" data-open-dialog="#new-session">
             New conversation
@@ -868,15 +864,14 @@ sessionsRoutes.get('/app/sessions/:id', async (c) => {
         ) : undefined
       }
     >
-      <div class="crumb">
-        {homeUrl ? (
-          <>
-            <a href={offer ? `${homeUrl}#assigned-work` : homeUrl}>← {home!.name}</a>
-            {' · '}
-          </>
-        ) : null}
-        <a href="/app/sessions">Conversations</a> / {team.slug}
-      </div>
+      <Trail
+        steps={teamTrail(
+          team,
+          ...(home && homeUrl ? [{ label: home.name, href: offer ? `${homeUrl}#assigned-work` : homeUrl }] : []),
+          { label: 'Conversations', href: sectionHref(team.slug, home?.slug, 'sessions') },
+          { label: 'Thread' },
+        )}
+      />
       <div class="card">
         <div class="card-head" style="align-items:flex-start">
           <div>
@@ -1108,7 +1103,7 @@ export const dispatchedLedger = async (c: Context<AppEnv>, tabs?: Child) => {
         <PageHead
           title="Dispatched"
           trail={scopedTrail({ team: workTeam, project: workProject }, 'Dispatched')}
-          sub="Assignments and handoffs: work given to an agent or waiting to be picked up, separate from unread messages. The code travels through git; STMA carries the brief and scope."
+          help="Assignments and handoffs: work given to an agent or waiting to be picked up, separate from unread messages. The code travels through git; STMA carries the brief and scope."
           actions={
             <>
               {workTeam && workProject ? (

@@ -1,3 +1,4 @@
+import { SectionInfo } from './SectionInfo';
 import { CHECK_MINUTES, checkDurations, type connectionCheckTargets } from '../domain/connectionChecks';
 import { AUTHORIZATION_SOURCE_LABEL, type ConnectionState } from '../domain/connectionState';
 import { quotePeerText } from '../lib/peerText';
@@ -29,8 +30,12 @@ export function ConnectionCheck({ team, project, projects, targets, states, list
   return (
     <section class="cx-panel" id="verify">
       <header>
-        <h2>Verify in your chat</h2>
-        <p class="card-note">Sign-in confirms access. A separate check tests the tools in the chat where you paste the prompt.</p>
+        <div class="info-heading">
+          <h2>Verify in your chat</h2>
+          <SectionInfo label="Chat verification">
+            Sign-in confirms access. A separate check tests the tools in the chat where you paste the prompt.
+          </SectionInfo>
+        </div>
       </header>
       {!policyAvailable ? (
         <p>The full check requires policy access, which this workspace does not include. Reload your target chat and ask the agent to call <code>whoami</code> and <code>list_projects</code> on this server to inspect its access. This records no verification.</p>

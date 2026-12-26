@@ -1,3 +1,4 @@
+import { CardTitle } from '../ui/SectionInfo';
 import { responsePanel, saveResponses } from './responses';
 import { changeProjectControls, renderProjectControls } from './projectControls';
 import { PolicyPreview } from '../ui/PolicyPreview';
@@ -486,7 +487,7 @@ const governancePage = async (c: Context<AppEnv>) => {
         <PageHead
           trail={scopedTrail({ team, project: scopeProject }, 'Policy')}
           title="Policy"
-          sub="Whether the rules this team published actually reached the agents: policy, receipts, environment baselines and the run trail."
+          help="Whether the rules this team published actually reached the agents: policy, receipts, environment baselines and the run trail."
           actions={
             <>
               <button
@@ -628,13 +629,11 @@ const governancePage = async (c: Context<AppEnv>) => {
       <details class="card fold-card" id="effective-policy">
         <summary class="card-head">
           <div>
-            <div class="card-title">Effective policy</div>
-            <div class="card-note">
-              {scopeProject
-                ? `What an agent in ${scopeProject.name} is handed: the workspace's rules, plus what this project adds. A project can add a rule or tighten one, never remove one.`
-                : "What an agent is handed when it starts a run: the workspace's rules reach every project, and a project can add or tighten, never remove."}
-              {scopes.length >= SCOPE_LIMIT ? ` First ${SCOPE_LIMIT} scopes only.` : ''}
-            </div>
+            <CardTitle title="Effective policy">
+              Agents receive the workspace rules and any project additions at the start of a run.
+              A project can add or tighten a rule. Workspace rules always apply.
+            </CardTitle>
+            {scopes.length >= SCOPE_LIMIT ? <div class="card-note">First {SCOPE_LIMIT} scopes only.</div> : null}
           </div>
           <FoldCount n={visibleScopes.length} />
         </summary>
@@ -773,13 +772,9 @@ const governancePage = async (c: Context<AppEnv>) => {
 
       <details class="card fold-card" id="policy-receipts">
         <summary class="card-head">
-          <div>
-            <div class="card-title">Policy receipts</div>
-            <div class="card-note">
-              Per run: the hash the server expected against the one the agent reported applying.
-              Last {RECEIPT_LIMIT}.
-            </div>
-          </div>
+          <CardTitle title="Policy receipts">
+            Each run compares the expected policy hash with the one the agent reported applying. Last {RECEIPT_LIMIT}.
+          </CardTitle>
           <FoldCount n={receipts.length} />
         </summary>
         {receipts.length === 0 ? (
@@ -843,11 +838,10 @@ const governancePage = async (c: Context<AppEnv>) => {
       <details class="card fold-card" id="environment-baselines">
         <summary class="card-head">
           <div>
-            <div class="card-title">Environment baselines</div>
-            <div class="card-note">
-              The golden machine each project is checked against. One active baseline per project.
-              {baselines.length >= BASELINE_LIMIT ? ` Newest ${BASELINE_LIMIT} shown.` : ''}
-            </div>
+            <CardTitle title="Environment baselines">
+              Each project has one active baseline for comparing machines.
+            </CardTitle>
+            {baselines.length >= BASELINE_LIMIT ? <div class="card-note">Newest {BASELINE_LIMIT} shown.</div> : null}
           </div>
           <FoldCount n={baselines.length} />
         </summary>
@@ -894,13 +888,9 @@ const governancePage = async (c: Context<AppEnv>) => {
 
       <details class="card fold-card" id="preflight-results">
         <summary class="card-head">
-          <div>
-            <div class="card-title">Preflight results</div>
-            <div class="card-note">
-              What each machine was told before it started work. Criticals first, then the most
-              recent. Last {CHECK_LIMIT}.
-            </div>
-          </div>
+          <CardTitle title="Preflight results">
+            The last {CHECK_LIMIT} machine checks, with critical results first, then the most recent.
+          </CardTitle>
           <FoldCount n={checks.length} />
         </summary>
         <div class="card-pad muted small">
@@ -951,18 +941,11 @@ const governancePage = async (c: Context<AppEnv>) => {
 
       <details class="card fold-card" id="policy-violations" open={violations.length > 0}>
         <summary class="card-head">
-          <div>
-            <div class="card-title">Policy violations</div>
-            <div class="card-note">
-              Content a published <code>content:</code> deny rule names, and shell commands a{' '}
-              <code>command:</code> rule names. Two kinds, and they answer different questions:{' '}
-              <b>stopped</b> is an edit or a command the local hook refused, and{' '}
-              <b>in the checkout</b> is what the end-of-run scan found there anyway, which is the
-              half a guard on one client's tools can never see. Who, which rule, which file,
-              never the content or the command, which stay on the agent's machine. Last{' '}
-              {VIOLATION_LIMIT}.
-            </div>
-          </div>
+          <CardTitle title="Policy violations">
+            The last {VIOLATION_LIMIT} matches for <code>content:</code> and <code>command:</code> rules.
+            <b> Stopped</b> means a local hook refused an edit or command. <b>In the checkout</b> means
+            the final scan found a match. Text and commands stay on the agent's machine.
+          </CardTitle>
           <FoldCount n={violations.length} bad />
         </summary>
         {violations.length === 0 ? (
@@ -1044,13 +1027,9 @@ const governancePage = async (c: Context<AppEnv>) => {
 
       <details class="card fold-card" id="run-timeline">
         <summary class="card-head">
-          <div>
-            <div class="card-title">Run timeline</div>
-            <div class="card-note">
-              The append-only trail every run leaves: starts, detected conflicts and finishes. Last{' '}
-              {EVENT_LIMIT}.
-            </div>
-          </div>
+          <CardTitle title="Run timeline">
+            Starts, detected conflicts and finishes from the last {EVENT_LIMIT} events.
+          </CardTitle>
           <FoldCount n={events.length} />
         </summary>
         {events.length === 0 ? (

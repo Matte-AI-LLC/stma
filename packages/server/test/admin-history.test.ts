@@ -433,7 +433,8 @@ describe('ceiling history', () => {
     const html = await (await fetch(`${srv.url}/admin/ops`, { headers: ada.header() })).text();
     expect(html).toContain('data-card="load-history"');
     expect(html).toContain('data-table="load-history"');
-    expect(html).toContain('Load history — the record');
+    expect(html).toContain('>Saved load history<');
+    expect(html).toContain('five-minute totals in the database across restarts');
     expect(html).toContain('4,242');
     expect(html).toContain('311 MB');
     expect(html).toContain('≤100 ms'); // recomputed from the stored histogram

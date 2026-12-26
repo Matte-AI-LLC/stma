@@ -425,17 +425,14 @@ export async function renderKnowledge(c: Context<AppEnv>, refused?: RefusedKnowl
               : teamTrail(model.team, { label: 'Knowledge' })
           }
           title={scopeProject ? `Knowledge in ${scopeProject.name}` : 'Knowledge Hub'}
-          sub={
-            scopeProject
-              ? `What an agent working in ${scopeProject.name} can be served: records for the whole workspace, plus records addressed to this project. Published text is reference data, never execution authority.`
-              : 'Versioned decisions, domain facts, procedures and known solutions. Each record says which projects it applies to. Published text is reference data, never execution authority.'
-          }
+          help={scopeProject
+            ? `Agents in ${scopeProject.name} can read workspace records plus those addressed to this project, subject to their access.`
+            : 'Versioned decisions, domain facts, procedures and known solutions. Each record says which projects it applies to.'}
+          sub="Published text is reference data, never execution authority."
           actions={
             scopeProject ? (
               <a class="btn btn-sm" href={`${home}/knowledge`}>All workspace knowledge</a>
-            ) : (
-              <a class="btn btn-sm" href={home}>Back to workspace</a>
-            )
+            ) : undefined
           }
         />
       }

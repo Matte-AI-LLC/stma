@@ -1,4 +1,7 @@
 import { connectionJs } from './connectionFlow';
+import { navigationJs } from './navigationClient';
+import { sectionInfoJs } from './sectionInfoClient';
+import { workDetailJs } from './workDetailClient';
 /** Small vanilla-JS layer served as /app.js: copy buttons, tabs, confirm dialog, toasts. */
 export const clientJs = `(function () {
 ${connectionJs}
@@ -320,6 +323,10 @@ ${connectionJs}
     }
   });
 
+  ${navigationJs}
+  ${sectionInfoJs}
+  ${workDetailJs}
+
   // Direct links from Needs attention or a copied URL should reveal the
   // collapsed section instead of scrolling to an opaque closed card.
   if (window.location.hash) {
@@ -393,7 +400,9 @@ ${connectionJs}
       if (leavingView) return false;
       var ae = document.activeElement;
       var typing = ae && (ae.tagName === 'TEXTAREA' || ae.tagName === 'INPUT' || ae.tagName === 'SELECT');
-      return !frozen && !document.querySelector('dialog[open]') && !typing;
+      // Keep a live update from interrupting someone reading a section explanation.
+      const readingHelp = HTMLElement.prototype.showPopover && document.querySelector('.section-tip:popover-open');
+      return !frozen && !document.querySelector('dialog[open]') && !readingHelp && !typing;
     };
 
     // Live channel. The server says when something changed; the poll below stays

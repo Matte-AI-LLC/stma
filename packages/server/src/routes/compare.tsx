@@ -1,3 +1,4 @@
+import { CardTitle } from '../ui/SectionInfo';
 import { membershipUser } from '../lib/securityHooks';
 import {
   compareSnapshots,
@@ -272,11 +273,8 @@ const environmentsPage = async (c: Context<AppEnv>) => {
         <PageHead
           trail={scopedTrail({ team, project: scopeProject }, 'Environments')}
           title="Compare environments"
-          sub={
-            scopeProject
-              ? `Two machines, one mechanical diff — comparing each side's newest ${scopeProject.name} snapshot.`
-              : 'Two machines, one mechanical diff — their newest snapshots must belong to the same project.'
-          }
+          help="Compare two teammates or your own machines. Each machine keeps its own snapshot, identified by the device parameter of push_snapshot."
+          sub={scopeProject ? `Newest snapshots for ${scopeProject.name}.` : 'Choose the newest snapshots from the same project.'}
           actions={
             <>
               {/* Reading a diff the wrong way round is the most common thing
@@ -294,20 +292,6 @@ const environmentsPage = async (c: Context<AppEnv>) => {
                   ⇄ Swap sides
                 </a>
               ) : null}
-              {/* Back to where this page was opened from: a project's environments
-                  belong to the project, and its trail is the only other way there. */}
-              {scopeProject ? (
-                <a
-                  class="btn btn-sm"
-                  href={`/app/teams/${team.slug}/projects/${encodeURIComponent(scopeProject.slug)}`}
-                >
-                  Back to {scopeProject.name}
-                </a>
-              ) : (
-                <a class="btn btn-sm" href={`/app/teams/${team.slug}`}>
-                  Back to {team.slug}
-                </a>
-              )}
             </>
           }
         />
@@ -339,23 +323,15 @@ const environmentsPage = async (c: Context<AppEnv>) => {
         <button class="btn btn-primary" type="submit">
           Compare
         </button>
-        <p class="card-note m0" style="flex:1 0 100%">
-          Each machine keeps its own snapshot — pick two teammates, or your own laptop and desktop.
-          Agents name a machine with the <span class="mono">device</span> parameter of{' '}
-          <span class="mono">push_snapshot</span>.
-        </p>
       </form>
 
       <div class="card card-pad" style="margin-top:12px;display:flex;flex-direction:column;gap:8px">
         <div class="row" style="justify-content:space-between;gap:12px;align-items:flex-start">
-          <div>
-            <div class="card-title">{scopeProject ? `Baseline for ${scopeProject.name}` : 'Baselines'}</div>
-            <div class="card-note">
-              A baseline belongs to one project. There is no workspace-wide one to fall back on, so
-              a project without its own is a project whose agents are told nothing about their
-              machines.
-            </div>
-          </div>
+          <CardTitle title={scopeProject ? `Baseline for ${scopeProject.name}` : 'Baselines'}>
+            A baseline belongs to one project. There is no workspace-wide one to fall back on, so
+            a project without its own is a project whose agents are told nothing about their
+            machines.
+          </CardTitle>
           <a class="btn btn-sm" href={sectionHref(team.slug, scopeProject?.slug, 'governance')}>
             {scopeProject && baselines.length === 0 ? 'Record one' : 'Update baseline'}
           </a>

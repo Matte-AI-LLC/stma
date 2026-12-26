@@ -187,7 +187,7 @@ export async function renderPolicyEditor(
               : teamTrail(team, { label: 'Policy', href: governance }, { label: 'Edit' })
           }
           title={`Edit policy — ${scopeLabel}`}
-          sub="A document, not a dialog: write on the left, read what every agent will receive on the right."
+          help="Write the policy on the left. Preview what every agent will receive on the right."
           actions={
             <>
               <a class="btn btn-sm" href={governance}>

@@ -99,25 +99,28 @@ desktop.
    the paths in scope and the criteria, for example "the `carrier-tests` workflow passes on GitHub for
    the delivered commit", "the agent reports the retry test it ran" and "a person reads the change".
    Name an owner and an acceptor.
-2. **Read Start here.** The work's page opens on what an agent starts from: the contract revision, the
+2. **Open the work item.** **Overview** shows the goal or delivery, required checks and next step.
+   Hover over the grey **i** beside a heading, focus it with the keyboard or tap it to see an
+   explanation. Press Escape to close it. **Details → Agent context** shows the contract revision, the
    paths, the rules and Knowledge records the contract names, the required criteria and the first step
    with who takes it. A blocker comes first, with who can clear it. An agent reads the same work with
    `get_work_context`; opening the page is not counted as an agent's read.
-3. **Assign it to `laptop-agent`.** It accepts, starts a run linked to the work and delivers a commit
+3. **Choose Actions → Assign agent.** Select `laptop-agent` and send the assignment. The agent
+   accepts, starts a run linked to the work and delivers a commit
    with `submit_work`. Each criterion now reads the evidence for that exact commit.
 4. **Hand it over.** Tell `laptop-agent` to hand the work to `desktop-agent` through STMA: it calls
    `handoff_work` with the commit it pushed and the next step, and you link the handoff to the work
-   under **Agents and runs**. The work's **Handoff and continuation** card shows the expected repository
+   under **Actions → Link a record**. In **Activity**, **Handoff and continuation** shows the expected repository
    and commit, the sender's first step and what the receiver's checkout last reported, or that it has
    reported nothing yet.
 5. **Resume on the other computer.** `desktop-agent` accepts and resumes. STMA accepts the resume only
    from the handed-over repository and commit in a clean checkout, or from a run that began clean there;
    anything else is refused and the handoff stays accepted. Code moves through Git: uncommitted changes
    and the chat stay on the laptop.
-6. **Decide.** When the new delivery lands, a check that passed on the earlier commit is named beside
+6. **Review Evidence, then decide under Actions.** A check that passed on the earlier commit is named beside
    its criterion and not counted: the last passing result was on commit A, and no result is recorded
    for commit B. Once the provider reports the delivered commit, the acceptor records their own check in
-   the decision and accepts.
+   **Accept delivery**. Use **Request changes** to send a delivery back.
 
 An agent connected over MCP alone is warned by the tools it calls, and nothing stops its edits. The
 file-tool guard works where Claude Code or Codex runs STMA's hooks in the checkout (step 5 of the start
@@ -717,8 +720,8 @@ a deployment until that build is released and its environment-specific gates pas
   checkpoint (commit, clean worktree, test counts), how its tests claim compared, handoffs waiting,
   notes this connection has not read, and this machine's environment snapshot against that one's. It
   lists suggested next steps and what STMA does not carry: uncommitted changes and the other client's
-  conversation. The project page shows the newest run as **Where your work stands**.
-- **A work item's harness** (2026-12-03): a work item's page opens on **Start here**, what an agent
+  conversation. The project page shows the newest run as **Your latest run**.
+- **A work item's harness** (2026-12-03): **Details → Agent context** shows what an agent
   starts from (contract revision, paths in scope, rules, Knowledge, required criteria and the first
   step with who takes it, a blocker first), read with the viewer's own access and never recorded as an
   agent's `get_work_context` read. Each criterion names whose word each check is, its next step and who
@@ -933,7 +936,7 @@ a deployment until that build is released and its environment-specific gates pas
   fingerprint a published CLI recomputes and read as drift on every machine that has not upgraded.
   Coverage is the guard's: supported Claude Code/Codex file tools with the hook installed, not a
   shell redirect and not an agent connected over MCP only.
-- **Access hygiene** (2026-12-05): Agent connections shows a **Worth a look** card above your own
+- **Access hygiene** (2026-12-05): Agent connections shows a **Connection review** card above your own
   connections when one has had no contact for 30 days, was approved 14 days ago and never used, or
   reaches further than its recorded use (a personal or workspace connection whose runs and activity
   in the last 30 days were all in one workspace or one project). Each row offers Revoke, and a
@@ -1079,6 +1082,10 @@ a deployment until that build is released and its environment-specific gates pas
   selected. Selection is a query parameter, so it survives a refresh and can be linked to;
   **Freeze view** pauses updates while you read. Leaving a live page cancels its queued refresh.
   Activity exports as CSV.
+- **Finding your way back.** The arrow above a detail page names its destination. Open
+  **People and agents** from the live map and the arrow takes you back to your map filters.
+  Open a card from **Work → Board** and it takes you back to the board. On a shared link
+  the arrow points to the parent page. The rest of the path links to higher levels.
 - **Actually live** (`/app/stream`): watch pages hold a server-sent-events connection and update
   when something changes instead of reloading every 30 seconds whether or not anything happened.
   The strip says `live` when the channel is connected; the poll stays as the fallback, so a

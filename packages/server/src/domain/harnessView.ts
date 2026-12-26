@@ -50,6 +50,8 @@ type Rec = Record<string, any>;
 /** A step somebody takes next: what, who, and where on this page when the viewer may take it. */
 export interface NextStep {
   text: string;
+  /** Optional mechanics, separate from the state and the action to take. */
+  help?: string;
   /** A name or a role; null when nobody in particular is meant. */
   who: string | null;
   /** An anchor on the Work page or a console address, only when the viewer may act there. */
@@ -404,17 +406,18 @@ export function firstStep(input: FirstStepInput): NextStep {
   const people = authority ? `${authority} or a workspace owner` : 'the owner, the acceptor or a workspace owner';
   if (input.archived) {
     return {
-      text: 'Archived and read-only: there is nothing for an agent to do. Reopening it is a person\'s step.',
+      text: 'Archived and read-only.',
+      help: 'A person must reopen the work before an agent can continue.',
       who: people,
       href: can('reopen') ? '#reopen' : null,
       action: can('reopen') ? 'Reopen' : null,
     };
   }
   if (input.state === 'cancelled') {
-    return { text: 'Cancelled: there is nothing for an agent to do. Reopening it is a person\'s step.', who: people, href: can('reopen') ? '#reopen' : null, action: can('reopen') ? 'Reopen' : null };
+    return { text: 'Cancelled.', help: 'A person must reopen the work before an agent can continue.', who: people, href: can('reopen') ? '#reopen' : null, action: can('reopen') ? 'Reopen' : null };
   }
   if (input.state === 'accepted') {
-    return { text: 'Accepted by a person\'s recorded decision: there is nothing for an agent to do.', who: null, href: '#delivery-decisions', action: 'See the decision' };
+    return { text: 'Accepted by a person\'s recorded decision.', who: null, href: '#delivery-decisions', action: 'See the decision' };
   }
   const blocker = input.blockers[0];
   if (blocker) {
@@ -437,14 +440,16 @@ export function firstStep(input: FirstStepInput): NextStep {
   if (input.state === 'draft') {
     if (input.missingForReady.length) {
       return {
-        text: `A draft, so no agent is given it yet. Missing before it can be ready: ${input.missingForReady.join(', ')}.`,
+        text: `Missing before it can be ready: ${input.missingForReady.join(', ')}.`,
+        help: 'Complete the draft and mark it ready before assigning an agent.',
         who: people,
         href: can('patch') && can('transition:ready') ? '#edit-card' : null,
         action: can('patch') && can('transition:ready') ? 'Complete the contract' : null,
       };
     }
     return {
-      text: 'A complete draft: marking it ready is what lets an agent be given it.',
+      text: 'The draft is complete.',
+      help: 'Mark the draft ready before assigning an agent.',
       who: people,
       href: can('transition:ready') ? '#to-ready' : null,
       action: can('transition:ready') ? 'Mark it ready' : null,
@@ -452,7 +457,8 @@ export function firstStep(input: FirstStepInput): NextStep {
   }
   if (input.state === 'in_review' && input.needsDecision) {
     return {
-      text: 'A delivery waits for a decision. Accepting needs every required criterion to pass; changes can be requested either way.',
+      text: 'A delivery waits for a decision.',
+      help: 'Acceptance requires every required criterion to pass. You can request changes either way.',
       who: input.acceptor ?? 'the acceptor',
       href: input.ctx.mayDecide ? '#decision' : '#delivery-review',
       action: input.ctx.mayDecide ? 'Open the decision' : 'See the delivery',
@@ -461,7 +467,8 @@ export function firstStep(input: FirstStepInput): NextStep {
   if (input.currentDecision?.decision === 'request_changes') {
     const named = input.currentDecision.criteria.length ? ` (not met: ${input.currentDecision.criteria.join(', ')})` : '';
     return {
-      text: `Changes were requested on delivery ${input.currentDecision.sequence}${named}. The linked agent delivers again with submit_work.`,
+      text: `Changes were requested on delivery ${input.currentDecision.sequence}${named}.`,
+      help: 'The linked agent submits a new delivery with submit_work.',
       who: linkedWho(input.ctx.agents),
       href: '#delivery-decisions',
       action: 'See the decision',
@@ -470,7 +477,8 @@ export function firstStep(input: FirstStepInput): NextStep {
   const run = input.runs[0];
   if (run) {
     return {
-      text: `${run.agent} has a run linked to this work (it reported ${run.status}). It delivers with submit_work, and each criterion is read from the evidence for that delivery.`,
+      text: `${run.agent} has a run linked to this work (it reported ${run.status}).`,
+      help: 'The agent delivers with submit_work. STMA checks each criterion against the evidence for that delivery.',
       who: input.runs.map((r) => r.agent).join(', '),
       href: '#criteria-and-readiness',
       action: 'See the criteria',
@@ -489,7 +497,8 @@ export function firstStep(input: FirstStepInput): NextStep {
   if (offer?.state === 'offered') {
     const to = offer.agent ?? offer.person ?? 'the team';
     return {
-      text: `Sent to ${to}, not accepted yet. The agent accepts with update_handoff, then works in a run linked to this work.`,
+      text: `Sent to ${to}, not accepted yet.`,
+      help: 'The agent accepts with update_handoff, then works in a run linked to this work.',
       who: to,
       href: '#handover',
       action: 'See the handoff',
@@ -498,17 +507,19 @@ export function firstStep(input: FirstStepInput): NextStep {
   if (offer) {
     const to = offer.agent ?? offer.person ?? 'an agent';
     return {
-      text: `${to} accepted it. Its next step is a run linked to this work (start_run with work_id, or the run its accept rotated), and update_handoff resume.`,
+      text: `${to} accepted it. The agent can now resume in a linked run.`,
+      help: 'The agent uses start_run with work_id or the run linked at acceptance, then update_handoff with resume.',
       who: to,
       href: '#handover',
       action: 'See the handoff',
     };
   }
   return {
-    text: 'Nobody is on it yet. An assignment sends it to one agent by name; the agent accepts and starts a run linked to this work.',
+    text: 'No agent assigned.',
+    help: 'An assignment goes to one agent by name. The agent accepts it and starts a run linked to this work.',
     who: 'any member',
     href: can('assign') ? '#assign-card' : null,
-    action: can('assign') ? 'Assign it to an agent' : null,
+    action: can('assign') ? 'Assign agent' : null,
   };
 }
 

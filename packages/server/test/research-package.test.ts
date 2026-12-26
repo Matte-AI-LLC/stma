@@ -447,7 +447,7 @@ describe('S4: one read for where the work in a project stands', () => {
     const page = await fetch(`${srv.url}/app/teams/${teamSlug}/projects/research-app`, { headers: ownerCookie });
     const html = await page.text();
     expect(page.status).toBe(200);
-    expect(html).toContain('Where your work stands');
+    expect(html).toContain('Your latest run');
     expect(html).toContain('get_continuation');
     expect(html).toContain('Last checkpoint');
   });

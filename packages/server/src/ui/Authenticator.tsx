@@ -5,6 +5,7 @@ import { groupedSecret } from '../auth/totp';
 import { fmtDate } from '../lib/format';
 import type { User } from '../types';
 import { Field, PageHead } from './Console';
+import { CardTitle } from './SectionInfo';
 import { AppLayout } from './Layout';
 
 /**
@@ -74,14 +75,16 @@ export const AuthenticatorCard = (props: {
   return (
     <div class="card card-pad" id="security" style="display:flex;flex-direction:column;gap:14px">
       <div>
-        <div class="card-title">
-          Authenticator app{' '}
+        <div class="info-heading">
+          <CardTitle title="Authenticator app">
+            Your phone generates a 6-digit code for each browser sign-in, whichever sign-in method you use.
+          </CardTitle>
           <span class={`pill ${active ? 'pill-active' : 'pill-open'}`}>{active ? 'on' : 'off'}</span>
         </div>
         <div class="card-note">
-          A 6-digit code from an app on your phone, asked for every time this account signs in to a
-          browser, whichever way you sign in. It replaces the emailed sign-in code; there is no
-          fallback to email. {AGENT_CONNECTIONS_UNCHANGED}
+          The app replaces emailed codes for browser sign-in. There is no fallback to email.
+          Agent connections keep working unless the organization requires an authenticator.
+          In that case, earlier connections must be approved again.
         </div>
       </div>
       {active ? (

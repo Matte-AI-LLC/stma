@@ -165,7 +165,7 @@ it('creates a project before enrollment and still discovers projects from agent 
   expect(detail.html).toContain('Open conversations');
   // Policy, Knowledge and Delivery share one card, named for the rail group that
   // leads to them; with nothing published it says so for each rather than going quiet.
-  expect(detail.html).toContain('Rules in effect here');
+  expect(detail.html).toContain('Effective rules');
   expect(detail.html).toContain('No policy rule is in force for payments-api');
   expect(detail.html).toContain('no record reaches this project yet');
   expect(detail.html).toContain('no flow published');

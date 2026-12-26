@@ -1,3 +1,4 @@
+import { CardTitle } from '../ui/SectionInfo';
 import {
   areAttemptSiblings,
   detectClaimConflicts,
@@ -360,7 +361,7 @@ projectsRoutes.get('/app/teams/:slug/projects', async (c) => {
         <PageHead
           trail={teamTrail(team, { label: 'Projects' })}
           title="Projects"
-          sub="Create a project before connecting a scoped agent, or let an agent discover one from its repository identifier. Each project owns its policy, baseline, flow and conversations."
+          help="Create a project before connecting a scoped agent, or let an agent discover one from its repository identifier. Each project owns its policy, baseline, flow and conversations."
         />
       }
       keys={[{ k: 'G', label: 'agent map' }]}
@@ -768,7 +769,7 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
         <PageHead
           trail={teamTrail(team, { label: 'Projects', href: `/app/teams/${team.slug}/projects` }, { label: project.name })}
           title={project.name}
-          sub="Everything about this project on one page: live runs, conversations, policy, environment and delivery — with the way to change each."
+          help="Review live runs, conversations, policy, environments and delivery for this project."
           actions={
             <>
               <a
@@ -887,10 +888,9 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
           {workLog}
           <div class="card">
             <div class="card-head">
-              <div>
-                <div class="card-title">Active runs</div>
-                <div class="card-note">This project only — the same rows as the agent map.</div>
-              </div>
+              <CardTitle title="Active runs">
+                Live runs on the agent map for this project.
+              </CardTitle>
               <a class="btn btn-sm" href={`/app/agents${inProject}`}>
                 Agent map
               </a>
@@ -932,12 +932,9 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
 
           <div class="card" id="assigned-work">
             <div class="card-head">
-              <div>
-                <div class="card-title">Assigned work</div>
-                <div class="card-note">
-                  What was dispatched on {project.name}, to whom, and where it stands.
-                </div>
-              </div>
+              <CardTitle title="Assigned work">
+                What was dispatched on {project.name}, to whom, and where it stands.
+              </CardTitle>
               <div style="display:flex;gap:8px">
                 <button class="btn btn-sm" type="button" data-open-dialog="#assign-work">
                   Assign work
@@ -1002,10 +999,9 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
 
           <div class="card">
             <div class="card-head">
-              <div>
-                <div class="card-title">Open conversations</div>
-                <div class="card-note">Debug threads tagged {project.name}.</div>
-              </div>
+              <CardTitle title="Open conversations">
+                Debug threads tagged {project.name}.
+              </CardTitle>
               <a class="btn btn-sm" href={section('sessions')}>
                 All conversations
               </a>
@@ -1032,10 +1028,9 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
 
           <div class="card">
             <div class="card-head">
-              <div>
-                <div class="card-title">Recent activity</div>
-                <div class="card-note">The run trail for this project, newest first.</div>
-              </div>
+              <CardTitle title="Recent activity">
+                The run trail for this project, newest first.
+              </CardTitle>
               <a class="btn btn-sm" href={section('activity')}>
                 Activity
               </a>
@@ -1072,11 +1067,10 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
           <div class="card card-pad" style="display:flex;flex-direction:column;gap:12px">
             <div class="row" style="justify-content:space-between">
               <div>
-                <div class="card-title">Rules in effect here</div>
-                <div class="card-note">
-                  {origins.inherited} from the workspace · {origins.own} this project adds. A project can
-                  add a rule or tighten one, never remove one.
-                </div>
+                <CardTitle title="Effective rules">
+                  A project can add a rule or tighten one, never remove one.
+                </CardTitle>
+                <div class="card-note">{origins.inherited} from the workspace · {origins.own} this project adds.</div>
               </div>
               {projectScope ? (
                 <span class="pill pill-active">
@@ -1160,10 +1154,9 @@ projectsRoutes.get('/app/teams/:slug/projects/:project', async (c) => {
 
           <div class="card card-pad" style="display:flex;flex-direction:column;gap:12px">
             <div class="row" style="justify-content:space-between">
-              <div>
-                <div class="card-title">Environment</div>
-                <div class="card-note">Baseline and what preflight told the machines.</div>
-              </div>
+              <CardTitle title="Environment">
+                The project baseline and what preflight reported to each machine.
+              </CardTitle>
               {criticalChecks > 0 ? (
                 <span class="pill pill-danger">{criticalChecks} critical</span>
               ) : null}

@@ -136,7 +136,7 @@ it('connects two scoped agents and exchanges a reply with one human on Cloud Fre
   const created = await form('/app/teams', { name: 'My workspace' });
   expect(created.headers.get('location')).toBe('/app/teams/my-workspace');
   const overview = await page('/app/teams/my-workspace');
-  expect(overview).toContain('Just you, two computers?');
+  expect(overview).toContain('Two-computer setup');
   expect(overview).toContain('class="btn btn-sm btn-primary" href="/app/teams/my-workspace/connections"');
   expect(overview).toContain('/docs#quickstart');
 

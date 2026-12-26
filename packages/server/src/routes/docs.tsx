@@ -1079,8 +1079,8 @@ docsRoutes.get('/docs', (c) => {
                 machine's. It suggests the steps (fetch and switch to the branch, the commit to compare with)
                 and lists what STMA does not carry: uncommitted changes on the other machine and the other
                 client's conversation. Code moves through git. The read changes nothing and marks no note
-                read. The project page shows your newest run under <b>Where your work stands</b>, and a work
-                item's page shows your newest run on that item under <b>Your work on this, on another machine</b>.
+                read. On the project page, <b>Your latest run</b> covers the project. On a work item,
+                find the latest run for that item under <b>Activity → Handoff and continuation</b>.
               </p>
               <p class="m0 small" style="margin-top:10px">
                 “Another machine” is the device label each connection was given. Two connections given one
@@ -1560,7 +1560,10 @@ docsRoutes.get('/docs', (c) => {
                   person reads the change. Bob is the acceptor.
                 </li>
                 <li>
-                  <b>Start here.</b> The work's page opens on what an agent starts from: the contract revision, the
+                  <b>Overview.</b> See the goal, required checks and next step. For an explanation, hover over
+                  the grey <b>i</b> beside a heading, use Tab to focus it or tap it. Press Escape or tap outside
+                  to dismiss the explanation. In <b>Details → Agent context</b>,
+                  check the agent's starting point, including the contract revision, the
                   paths in scope, the rules and the Knowledge records the contract names, the required criteria and
                   the first step, with who takes it. A blocker comes first, with its next step and who can clear it.
                   Project notes are listed as their writer's account. An agent reads the same work with{' '}
@@ -1568,7 +1571,7 @@ docsRoutes.get('/docs', (c) => {
                   agent's read, and each side reads with its own access.
                 </li>
                 <li>
-                  <b>The first agent.</b> The work is assigned to <code>claude-mac</code>, a Claude Code agent on
+                  <b>Actions → Assign agent.</b> Select <code>claude-mac</code>, a Claude Code agent on
                   Ada's Mac. It accepts, starts a run linked to the work and delivers commit A with{' '}
                   <code>submit_work</code>. GitHub reports <code>carrier-tests</code> passing on A.
                 </li>
@@ -1583,7 +1586,7 @@ docsRoutes.get('/docs', (c) => {
                 <li>
                   <b>The handoff.</b> Ada's agent runs low on allowance and calls <code>handoff_work</code> to{' '}
                   <code>codex-win</code>, a Codex agent on her Windows desktop, with a delivery checkpoint at B and
-                  a first step. A person links the handoff to the work. The page's <b>Handoff and continuation</b>{' '}
+                  a first step. A person links the handoff under <b>Actions → Link a record</b>. In <b>Activity</b>, the <b>Handoff and continuation</b>{' '}
                   card shows the receiver the expected repository and commit, the sender's first step in their
                   words, and what the receiver's own checkout last reported. With no report yet it says so: STMA has
                   not seen where that checkout is.
@@ -1632,7 +1635,7 @@ docsRoutes.get('/docs', (c) => {
                 Code moves through Git. Uncommitted changes and the chat history stay on the machine they were
                 made on. To pick your own work up on another machine, ask the agent there where you left off:{' '}
                 <code>get_continuation</code> reads the same newest run and checkpoint the page shows under{' '}
-                <b>Your work on this, on another machine</b>.
+                <b>Your latest run</b>.
               </p>
             </div>
           </section>
@@ -2655,6 +2658,10 @@ docsRoutes.get('/docs', (c) => {
               holding the detail and the trail for whatever you selected. Selecting is a link, so
               it survives a refresh and can be pasted to a teammate — and <b>Freeze view</b> stops
               the page updating while you read. Leaving a live page cancels its queued refresh.
+              The arrow above a detail page names where it takes you. After you open <b>People and agents</b>
+              from the live map, use the arrow to return to your filtered map. Open a Work item from{' '}
+              <b>Board</b> and the arrow returns to Board. A shared link starts with the parent page
+              as its destination. Use the other links in the path to go up more than one level.{' '}
               Watch pages listen on a live channel and update when
               something actually changes; the strip says <b>live</b> when that channel is connected
               and falls back to a 30-second poll when it is not. The top of the rail is where
@@ -2922,7 +2929,7 @@ docsRoutes.get('/docs', (c) => {
                     as its access. <b>Test two agents together</b>: a sender check and a reply check
                     that carry a launch id, confirmed on the page. <b>Your connections here</b>: every
                     connection of yours that can work in the workspace, to revoke or pair, with a{' '}
-                    <b>Worth a look</b> card above it when one is quiet for 30 days, was approved and
+                    <b>Connection review</b> card above it when one is quiet for 30 days, was approved and
                     never used, or reaches further than everything it did in the last 30 days (a
                     personal connection only ever used in one project). Suggestions only, read from
                     what STMA records; a narrower reach is a new connection. Projects
@@ -2956,7 +2963,11 @@ docsRoutes.get('/docs', (c) => {
                     says who owns and accepts the item, what the agent side has recorded, what it waits
                     on and how fresh its evidence is. <b>New work</b> starts with one criterion. Choose <b>Add criterion</b>
                     for more (up to eight), or start from a GitHub issue. Provider check criteria open the provider and workflow fields.
-                    An item's page opens on <b>Start here</b>:
+                    Open a work item for an <b>Overview</b> of the goal or delivery and the next step.
+                    <b> Evidence</b> shows checks, artifacts and decisions. <b>Activity</b> shows the timeline,
+                    agents and runs. Open <b>Actions</b> and choose a command to see its form. For
+                    <b> Assign agent</b>, choose the connection before sending. The grey <b>i</b> beside
+                    a heading opens help on hover, keyboard focus or tap. <b>Details → Agent context</b> shows
                     what an agent starts from (the contract revision, paths in scope, rules, Knowledge,
                     required criteria and the first step with who takes it), read with your access and
                     never counted as an agent's read. Each criterion names its next step, who takes it and
@@ -2972,7 +2983,7 @@ docsRoutes.get('/docs', (c) => {
                     changes. A form that is refused comes back as typed; one that was out of date says
                     the work changed since you opened it. <b>Export</b> downloads a project's work as
                     JSON. A handoff sent by a run on this work offers <b>Review link</b> on its brief.
-                    Confirm it under <b>Agents and runs</b>, or expand <b>Link or correct an existing record</b> to attach
+                    Confirm it under <b>Actions → Link a record</b>, or choose <b>Link or correct a record</b> to attach
                     a run, assignment, handoff or Knowledge item by ID. Corrections need the earlier link ID
                     and a reason; the earlier row remains in history. A named acceptor who loses their
                     project decision role is shown as unavailable. The Work badge in the rail counts

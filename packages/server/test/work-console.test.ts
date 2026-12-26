@@ -394,8 +394,9 @@ describe('the list', () => {
 
   it('refuses to assign against a contract that moved since the page was drawn', async () => {
     const url = `${ALPHA}/${ready.key}`;
-    const opened = formFields(await page(url, leadCookie), 'assign');
-    expect(valueOf(opened, 'agent')).toBe(agentId);
+    const original = await page(url, leadCookie);
+    expect(original).toContain(`<option value="${agentId}"`);
+    const opened = withFields(formFields(original, 'assign'), { agent: agentId });
     // The goal changes while the page is open: revision 2, and the form still says 1.
     await step(lead, ready.work_id, 'patch', { contract: { goal: 'Give late parcels priority high, and log the ETA used.' } });
     const links = async () => (await srv.db.select().from(workLinks).where(eq(workLinks.workId, ready.work_id))).length;
@@ -405,6 +406,7 @@ describe('the list', () => {
     const stale = await post(`${srv.url}${url}/command`, opened, leadCookie);
     expect(stale.status).toBe(422);
     const refreshed = formFields(await stale.text(), 'assign');
+    expect(valueOf(refreshed, 'agent')).toBe(agentId);
     expect(valueOf(refreshed, 'spec_revision')).toBe('2');
     expect(await links()).toBe(before);
     // With the version current, only the revision the form was drawn at is left to disagree.
@@ -669,6 +671,10 @@ describe('one work item', () => {
     const url = `${ALPHA}/${created.key}`;
     let html = await page(url, leadCookie);
     expect(html).toContain('Mark ready');
+    expect(html).toContain('data-work-action="Mark ready"');
+    expect(html).toContain('data-work-action="Cancel this work"');
+    expect(html).toContain('data-work-action="Archive"');
+    expect(html).toContain('data-work-action="Contract and criteria"');
     // A confirmation belongs to the form: the page script reads nothing else.
     expect(html).toMatch(/<form[^>]*id="cancel"[^>]*data-confirm="[^"]+"/);
     expect(html).toMatch(/<form[^>]*id="archive"[^>]*data-confirm="[^"]+"/);
@@ -891,6 +897,7 @@ describe('one work item', () => {
     }
     const ids = (await srv.db.select().from(workBlockers).where(eq(workBlockers.workId, created.work_id))).map((row) => row.id);
     expect(ids).toHaveLength(7);
+    expect(html.match(/data-work-group="Resolve blocker"/g)).toHaveLength(7);
     for (const id of ids) expect(html).toContain(`id="resolve-${id}"`);
   });
 
@@ -942,6 +949,8 @@ describe('the decision', () => {
     // Its one criterion asks for a human check, which this very form records
     // and the decision reads before it accepts: accepting is not refused for it.
     expect(bobs).toContain('Needs your check');
+    expect(bobs).not.toContain('data-accept-locked=');
+    expect(bobs).toContain('name="decision" value="accept"');
     expect(bobs).not.toContain('Not ready');
     expect(bobs).not.toContain('Accepting is refused');
     expect(bobs).toMatch(/<form[^>]*id="decision"[^>]*data-confirm="[^"]+"/);
@@ -1249,6 +1258,7 @@ describe('refusals that come back to a page', () => {
     expect(refused.status).toBe(422);
     const body = await refused.text();
     expect(body).toContain('id="add-dependency"');
+    expect(body).toContain('data-refused-form="add-dependency"');
     expect(valueOf(formFields(body, 'add-dependency'), 'depends_on')).toBe('WORK-999');
   });
 
@@ -1354,8 +1364,9 @@ describe('refusals that come back to a page', () => {
     // One element carries the form's id: the card around it has its own.
     expect(html.match(/id="assign"/g)).toHaveLength(1);
     expect(html).toMatch(/<form[^>]*id="assign"/);
-    const opened = formFields(html, 'assign');
-    expect(valueOf(opened, 'agent')).toBe(agent!.id);
+    expect(valueOf(formFields(html, 'assign'), 'agent')).toBe('');
+    expect(html).toContain(`<option value="${agent!.id}"`);
+    const opened = withFields(formFields(html, 'assign'), { agent: agent!.id });
 
     // Its owner disconnects it before Assign is pressed.
     await srv.db.update(agentInstallations).set({ revokedAt: new Date() }).where(eq(agentInstallations.id, agent!.id));
@@ -1391,6 +1402,8 @@ describe('refusals that come back to a page', () => {
     expect(after).toContain('archived and read-only. Reopening it returns it to in progress and clears its acceptance');
     expect(after).not.toContain('Reopening it brings it back');
     expect(after).toContain('aria-describedby="reopen-reason-help"');
+    expect(after).toContain('data-work-action="Reopen"');
+    expect(after).not.toContain('data-work-action="Archive"');
     expect(after).toContain('work that depends on it waits again');
   });
 });
@@ -1768,7 +1781,7 @@ describe('forms that must not say more than the person chose', () => {
     await step(lead, created.work_id, 'transition', { to: 'ready' });
     const itemUrl = `${ALPHA}/${created.key}`;
     const opened = formFields(await page(itemUrl, leadCookie), 'assign');
-    expect(valueOf(opened, 'agent')).toBeTruthy();
+    expect(valueOf(opened, 'agent')).toBe('');
     const refused = await post(
       `${srv.url}${itemUrl}/command`,
       withFields(opened, { agent: randomUUID(), brief: 'Print the label for the paid order and attach the PDF.' }),

@@ -491,7 +491,7 @@ it('A10: sessions are listed by a handle that is not the session secret', async 
   const second = await signIn('a10-two@example.com', 'sessionpass12', '17');
 
   const page = await (await fetch(`${srv.url}/app/account`, { headers: second.header() })).text();
-  expect(page).toContain('Where you are signed in');
+  expect(page).toContain('Browser sessions');
   expect(page).toContain('this browser');
   // The cookie value must appear nowhere in the HTML.
   expect(page).not.toContain(first.get('sid')!);

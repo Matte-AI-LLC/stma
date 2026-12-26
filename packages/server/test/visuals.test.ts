@@ -332,7 +332,7 @@ it('counts each collision once, in the number the strip reports', async () => {
 
 it('shows account-level agent clients without custom installation names in the operator console', async () => {
   const html = await (await fetch(`${srv.url}/admin`, { headers: (await signIn('ada')).header() })).text();
-  expect(html).toContain('Who has which agent');
+  expect(html).toContain('Agent installations by person');
   expect(html).toContain('agentchip');
   expect(html).toContain('Installation · claude-code');
   expect(html).toContain('Installation · cursor');
@@ -341,7 +341,7 @@ it('shows account-level agent clients without custom installation names in the o
   expect(html).not.toContain('ada-reviewer-idle');
   // Bars for the client mix and for who is running right now.
   expect(html).toContain('Agent clients');
-  expect(html).toContain('Running right now');
+  expect(html).toContain('Active runs by person');
   expect(html).toContain('class="barrow"');
   expect(html).toContain('class="fill k0"');
   expect(html).toContain('1 device · 1 agent');
@@ -664,8 +664,10 @@ it('groups personal controls under Account instead of presenting notifications a
   expect(page).toContain('<a class="on" href="/app/notifications">Notifications</a>');
   expect(page).not.toContain('class="rail-group">Workspace</span>');
   expect(page).toContain('Notification settings');
-  expect(page).toContain('not a notification inbox');
-  expect(page).toContain('Back to account');
+  expect(page).toContain('aria-label="About Notification settings"');
+  expect(page).toContain('Read replies in Conversations.');
+  expect(page).toContain('aria-label="About Personal webhook"');
+  expect(page).toContain('aria-label="Back to Account"');
 });
 
 it('keeps every class in the stylesheet defined exactly once', async () => {

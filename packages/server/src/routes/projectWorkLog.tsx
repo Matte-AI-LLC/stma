@@ -12,6 +12,7 @@ import type { AppEnv } from '../types';
 import { AgentAssist } from '../ui/AgentAssist';
 import { PageHead, teamTrail } from '../ui/Console';
 import { AppLayout } from '../ui/Layout';
+import { CardTitle } from '../ui/SectionInfo';
 import { Pager } from '../ui/Pager';
 import { runHref } from './runs';
 
@@ -49,11 +50,11 @@ export function WorkLogCard({ rows, href, team, full, history, zone, day, worksp
     <div class="card" id="work-log">
       <div class="card-head" style="flex-wrap:wrap">
         <div>
-          <div class="card-title">{history ? 'Revision history' : day ? `Progress on ${day}` : 'Work log'}</div>
-          <div class="card-note">{full
-            ? `STMA identifies the agent and owner. The agent reports progress. Times in ${zone}.`
+          <CardTitle title={history ? 'Revision history' : day ? `Progress on ${day}` : 'Work log'}>{full
+            ? 'STMA identifies the agent and owner. The agent reports progress.'
             : workspace ? 'Agent reports across projects. Select a project to see its full log.'
-            : 'Recent outcomes and ongoing work reported by your agents.'}</div>
+            : 'Recent outcomes and ongoing work reported by your agents.'}</CardTitle>
+          {full ? <div class="card-note">Times in {zone}.</div> : null}
         </div>
         <div class="row" style="flex-wrap:wrap">
           {workspace ? <>
@@ -141,7 +142,7 @@ projectWorkLogRoutes.get('/app/teams/:slug/projects/:project/work-log', async (c
   return c.html(
     <AppLayout user={user} active="work" title={`Work log · ${project.name}`}
       head={<PageHead trail={teamTrail(team, { label: project.name, href: root }, { label: 'Work', href: sectionHref(team.slug, project.slug, 'work') }, { label: 'Work log' })}
-        title="Project work log" sub="Find what the team delivered, what it decided and what remains in progress. Completion is separate from review."
+        title="Project work log" help="Find what the team delivered, what it decided and what remains in progress. Completion is separate from review."
         actions={<a class="btn btn-sm" href={sectionHref(team.slug, project.slug, 'activity')}>Project activity</a>} />}>
       <div class="col">
         {!log_id ? <form method="get" action={href} class="card card-pad activity-filters">

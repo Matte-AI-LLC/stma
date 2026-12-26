@@ -48,6 +48,9 @@ async function preview(f: QuestionFixture, digest: string) {
   const target = targets[0]!;
   const html = await (await t.browser(f.leadSid, path)).text();
   expect(html).toContain('action="' + path + '/provider-comment"');
+  expect(html).toContain('data-work-group="Provider comments"');
+  expect(html).toContain('data-wk-preview=');
+  expect(html).toContain('data-confirm-action="Send comment"');
   expect(html).toContain(digest);
   const form = { expected_version: version, digest, target_id: target.id,
     connection_version: String(target.connectionVersion), confirm: 'yes', pr_number: target.repository ? '42' : '' };
@@ -200,6 +203,7 @@ it('enables automatic review only for a chosen project agent and handles revocat
     const { path } = await current(f);
     const page = await (await t.browser(f.leadSid, path)).text();
     expect(page).toContain('Automatic independent review');
+    expect(page).toContain('data-work-action="Automatic independent review"');
     const configure = async (id: string, sid: string) => t.browser(sid, path + '/peer-review', {
       action: 'routing', reviewer: id, spec_revision: String(f.revision), expected_version: (await current(f)).version,
       request_id: randomUUID(),

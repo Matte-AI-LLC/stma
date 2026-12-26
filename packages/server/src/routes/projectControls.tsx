@@ -1,3 +1,4 @@
+import { CardTitle } from '../ui/SectionInfo';
 import { randomUUID } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import type { Context } from 'hono';
@@ -124,10 +125,10 @@ export async function renderProjectControls(c: Context<AppEnv>, project: { id: s
       </summary>
       <div class="card-pad" style="display:grid;gap:16px;min-width:0">
         <div>
-          <div class="card-title">Reported usage</div>
-          <p class="small muted">The last ten active or recently updated runs. Seven-day totals include measured reports from runs
+          <CardTitle title="Reported usage">The last ten active or recently updated runs. Seven-day totals include measured reports from runs
             started in this project during that window. A client marks its own measurements. Missing reports and estimates
-            stay out of totals. Warnings cannot stop an external client or cap its invoice.</p>
+            stay out of totals.</CardTitle>
+          <p class="small muted">Warnings cannot stop an external client or cap its invoice.</p>
           {recent.length ? <div class="scroll-x">
             <table class="tbl">
               <thead><tr><th>Run · Agent</th><th>Run USD</th><th>Run tokens</th><th>Agent USD · 7 days</th><th>Agent tokens · 7 days</th></tr></thead>
@@ -155,8 +156,10 @@ export async function renderProjectControls(c: Context<AppEnv>, project: { id: s
           <form method="post" action={action} class="authform">
             <input type="hidden" name="projectId" value={project.id} />
             <input type="hidden" name="revision" value={budget?.revision ?? 'new'} />
-            <div class="card-title">Warn on measured usage</div>
-            <div class="card-note">These thresholds apply to each run and each agent in this project. Leave a field empty to disable it.</div>
+            <CardTitle title="Usage alerts">
+              These thresholds apply to each run and each agent in this project.
+            </CardTitle>
+            <div class="card-note">Leave a field empty to disable it.</div>
             <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:12px">
               {fields.map(([key, label]) => {
                 const value = budget?.[key];
@@ -178,9 +181,8 @@ export async function renderProjectControls(c: Context<AppEnv>, project: { id: s
         ) : null}
         {owner ? (
           <div>
-            <div class="card-title">Review suggestions</div>
-            <p class="small muted">Recurring findings from up to 100 returned deliveries (300 criteria) and 50 policy mismatches.
-              Two distinct deliveries or runs are required. Nothing is published automatically.</p>
+            <CardTitle title="Review suggestions">Recurring findings from up to 100 returned deliveries (300 criteria) and 50 policy mismatches.
+              Two distinct deliveries or runs are required. Nothing is published automatically.</CardTitle>
             {items.length === 0 ? <p class="small muted">No new suggestions.</p> : null}
             {items.map(item => (
               <form class="card card-pad" method="post" action={action} style="margin-top:12px;overflow-wrap:anywhere">

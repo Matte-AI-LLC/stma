@@ -1,3 +1,4 @@
+import { CardTitle, PageTitle } from '../ui/SectionInfo';
 import { uuidParams } from '../lib/uuidParams';
 import { parseCountry } from '../lib/countries';
 import { CountryField } from '../ui/CountryField';
@@ -648,9 +649,8 @@ dashboardRoutes.get('/app', async (c) => {
       {notice ? <Banner kind="success" text={notice} /> : null}
       <div class="page-head">
         <div>
-          <h1 class="title">Workspaces</h1>
+          <PageTitle title="Workspaces">A workspace can include just you and your agents or several people.</PageTitle>
           <p>
-            A workspace is for just you and your agents, or for several people.{' '}
             {c.get('env').betaUnmetered
               ? 'While the beta runs every workspace has every feature, so there is nothing to choose here.'
               : 'Team is a paid plan, not a required setup step.'}
@@ -1144,7 +1144,7 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
         <PageHead
           trail={[{ label: 'All workspaces', href: '/app' }, { label: team.name }]}
           title={team.name}
-          sub="Your workspace for agent connections, shared conversations and projects."
+          help="Your workspace for agent connections, shared conversations and projects."
           actions={
             <>
               <a class={`btn btn-sm${members.length === 1 ? ' btn-primary' : ''}`} href={connectionsHref(team.slug)}>
@@ -1183,12 +1183,11 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
 
       {tab === 'overview' && members.length === 1 ? (
         <div class="card card-pad" style="margin-bottom:16px">
-          <div class="card-title">Just you, two computers?</div>
-          <p class="small muted">
+          <CardTitle title="Two-computer setup">
             This workspace is ready for one person. Connect each agent with its own prompt and
-            the same workspace; no invitation, repository or paid Team subscription is needed
+            the same workspace. No invitation, repository or paid Team subscription is needed
             for your first message.
-          </p>
+          </CardTitle>
           <a href={connectionsHref(team.slug)}>Connect your agents</a>
           {' · '}<a href="/docs#quickstart">Follow the two-computer quick start</a>
           {role === 'owner' ? (
@@ -1227,12 +1226,9 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
           {tab === 'overview' ? (
           <div class="card scroll-x">
             <div class="card-head">
-              <div>
-                <div class="card-title">Projects</div>
-                <div class="card-note">
-                  Click one — policy, environment, flow and conversations live on its page.
-                </div>
-              </div>
+              <CardTitle title="Projects">
+                Open a project for its policy, environment, flow and conversations.
+              </CardTitle>
               <span class="mono muted">{teamProjects.length}</span>
             </div>
             {teamProjects.length === 0 ? (
@@ -1432,7 +1428,7 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
 
           {tab === 'overview' ? (
           <div class="card card-pad" style="display:flex;flex-direction:column;gap:12px">
-            <span class="card-title">What agents share here</span>
+            <span class="card-title">Shared agent data</span>
             <div class="factrow">
               <span class="y">✓</span>
               <span>Runtime and package manager versions</span>
@@ -1466,21 +1462,19 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
                   </svg>
                 </span>
                 <div class="integ-title">
-                  <div class="card-title">Team notifications and hooks</div>
+                  <CardTitle title="Team notifications and hooks">
+                    New and resolved conversations trigger a notification. STMA excludes message bodies.
+                  </CardTitle>
                   {team.webhookUrl ? <span class="pill pill-active">Webhook set</span> : <span class="pill pill-muted">No webhook</span>}
                 </div>
               </div>
-              <div>
-                <div class="card-note">
-                  Optional Slack or Discord incoming-webhook URL. New and resolved conversations ping it
-                  — message bodies are never sent.
-                </div>
-              </div>
+              <label class="small" for="team-webhook-url">Slack or Discord webhook URL (optional)</label>
               <form class="inline" method="post" action={`/app/teams/${team.slug}/settings`}>
                 <input
                   class="in"
                   style="flex:1;min-width:200px"
                   type="text"
+                  id="team-webhook-url"
                   name="webhook_url"
                   aria-label="Team Slack or Discord webhook URL"
                   value={team.webhookUrl ?? ''}
@@ -1530,18 +1524,17 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
               <div class="integ-head">
                 <span class="integ-mark" aria-hidden="true">GH</span>
                 <div class="integ-title">
-                  <div class="card-title">GitHub issues</div>
+                  <CardTitle title="GitHub issues">
+                    Agents can list open issues with <code>list_issues</code> and link one to a run
+                    with <code>start_run</code>. When enabled, comments report completed runs and handoffs.
+                  </CardTitle>
                   {github ? <span class="pill pill-active">Connected</span> : <span class="pill pill-muted">Not connected</span>}
                 </div>
               </div>
               <div>
                 <div class="card-note">
-                  <a href={`/app/teams/${team.slug}/repositories`}>Manage all repository connections and exact project bindings</a>. Agents list what is open
-                  (<code>list_issues</code>), start a run on a number
-                  (<code>start_run {'{'}"issue": 42{'}'}</code>), and when that run finishes or is
-                  handed off, the issue gets a comment saying so. Needs a token with{' '}
-                  <b>issues: read and write</b> — a fine-grained token scoped to this one repository
-                  is the right shape.
+                  <a href={`/app/teams/${team.slug}/repositories`}>Manage all repository connections and exact project bindings</a>.
+                  Use a fine-grained token for this repository with <b>issues: read and write</b>.
                 </div>
               </div>
               {github ? (
@@ -1879,15 +1872,11 @@ async function renderTeamPage(c: Context<AppEnv>, refused?: InviteRefusal) {
               <div class="integ-head">
                 <span class="integ-mark" aria-hidden="true">CU</span>
                 <div class="integ-title">
-                  <div class="card-title">ClickUp</div>
+                  <CardTitle title="ClickUp">
+                    Approve access in ClickUp and map each STMA project to one ClickUp List.
+                    Agents can pick up tasks and report finishes or handoffs without receiving your ClickUp credential.
+                  </CardTitle>
                   {!env.clickup ? <span class="pill pill-muted">Not configured</span> : clickup ? (clickup.pausedAt ? <span class="pill pill-warn">Paused</span> : <span class="pill pill-active">Connected</span>) : <span class="pill pill-muted">Not connected</span>}
-                </div>
-              </div>
-              <div>
-                <div class="card-note">
-                  Connect in ClickUp's own consent screen, then map each STMA project to one exact
-                  ClickUp List. Agents can pick up tasks and report finishes or handoffs without
-                  receiving your ClickUp credential.
                 </div>
               </div>
               {!env.clickup ? (
@@ -3803,14 +3792,13 @@ const planTitle = (label: string): string =>
 const PlanCard = ({ user, plans, beta }: { user: User; plans: WorkspacePlans; beta: boolean }) => (
   <div class="card card-pad" id="plan" style="display:flex;flex-direction:column;gap:14px">
     <div>
-      <div class="card-title">
-        Plan and billing{' '}
+      <div class="info-heading">
+        <CardTitle title="Plan and billing">
+          Everyone in a workspace shares its plan. Owners can invite people from Members and invites.
+        </CardTitle>
         {beta ? <span class="pill pill-active">beta</span> : null}
       </div>
       <div class="card-note">
-        A plan belongs to a workspace: its owner chooses and pays for it, and everybody in it shares
-        it. Using STMA on your own, that is simply your workspace. Its owners invite people from
-        Members and invites.{' '}
         {beta
           ? 'STMA is in beta, so feature limits are lifted and new subscriptions are unavailable. Existing Stripe subscriptions can continue billing; their owners manage payment methods, invoices and cancellation on Plan & billing.'
           : user.plans === 'billing'
@@ -3888,7 +3876,7 @@ const AccountPage = (props: {
       <PageHead
         trail={[{ label: 'All workspaces', href: '/app' }, { label: 'Account' }]}
         title="Account"
-        sub="Your sign-in and the end of the road. Agent credentials and machines live on Agent connections."
+        help="Manage your sign-in and browser sessions. Agent credentials and machines live on Agent connections."
       />
 
       {/*
@@ -4025,10 +4013,10 @@ const AccountPage = (props: {
       {user.passwordHash && !user.isTest ? (
         <div class="card card-pad" style="display:flex;flex-direction:column;gap:14px">
           <div>
-            <div class="card-title">Account</div>
+            <div class="card-title">Password</div>
             <div class="card-note">
-              Change the password for <b>{user.email ?? user.username}</b>. Other signed-in browser
-              sessions are signed out; agent tokens keep working.
+              Changing the password for <b>{user.email ?? user.username}</b> signs out other browser sessions.
+              Agent tokens keep working.
             </div>
           </div>
           {confirmByEmail ? (
@@ -4116,13 +4104,11 @@ const AccountPage = (props: {
        * connections untouched.
        */}
       <div class="card card-pad" style="display:flex;flex-direction:column;gap:14px">
-        <div>
-          <div class="card-title">Where you are signed in</div>
-          <div class="card-note">
-            Browser sessions on this account, most recent first. Agent connections are separate and
-            a password never touched them; they live on{' '}
-            <a href="/app/tokens">Agent connections</a>.
-          </div>
+        <div class="row" style="justify-content:space-between;flex-wrap:wrap">
+          <CardTitle title="Browser sessions">
+            The most recent sign-ins appear first. Password changes leave agent connections active.
+          </CardTitle>
+          <a class="small" href="/app/tokens">Agent connections</a>
         </div>
         {sessions.length === 0 ? (
           <p class="m0 sub">Only this browser.</p>

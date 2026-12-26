@@ -1,3 +1,4 @@
+import { CardTitle } from '../ui/SectionInfo';
 import { uuidParams } from '../lib/uuidParams';
 import {
   areAttemptSiblings,
@@ -520,7 +521,7 @@ agentsRoutes.get('/app/agents', async (c) => {
             : [{ label: 'All workspaces', href: '/app' }, { label: 'Agent map' }]
       }
       title="Live agent map"
-      sub="Active work first, then every known agent identity, including agents with no active run and stale devices that would otherwise disappear."
+      help="Active work first, then every known agent identity, including agents with no active run and stale devices that would otherwise disappear."
       actions={
         <>
           <button
@@ -535,11 +536,11 @@ agentsRoutes.get('/app/agents', async (c) => {
           {/* The map and the roster are one rail line, Live agents (2026-12-05):
               this is the way from who is running now to who has which agent. */}
           {scopeTeam ? (
-            <a class="btn btn-sm" href={sectionHref(scopeTeam, scopeProject?.slug, 'agents')}>
+            <a class="btn btn-sm" data-back-source="People and agents" href={sectionHref(scopeTeam, scopeProject?.slug, 'agents')}>
               People and agents
             </a>
           ) : null}
-          <a class="btn btn-sm" href="/app/sessions">
+          <a class="btn btn-sm" href={scopeTeam ? sectionHref(scopeTeam, scopeProject?.slug, 'sessions') : '/app/sessions'}>
             Open a conversation
           </a>
         </>
@@ -1163,12 +1164,9 @@ agentsRoutes.get('/app/agents', async (c) => {
       {tab === 'identities' && installations.length > 0 ? (
         <div class="card scroll-x" style="margin:16px">
           <div class="card-head">
-            <div>
-              <div class="card-title">Agent inventory</div>
-              <div class="card-note">
-                Agent identities {inventoryScope}. An agent stays visible here after its run ends.
-              </div>
-            </div>
+            <CardTitle title="Agent inventory">
+              Agent identities {inventoryScope}. An agent stays visible here after its run ends.
+            </CardTitle>
             <span class="mono muted">{installations.length}</span>
           </div>
           <table class="tbl">

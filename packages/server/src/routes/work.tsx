@@ -865,7 +865,7 @@ async function renderDetail(
     teamId: f.team.id, projectId: f.project.id, workId: detail.id,
   }, c.req.query('execution'));
   const members = await membersOf(db, f.team.id);
-  // Start here, each criterion's next step and the handoff view: reads made
+  // Agent context, each criterion's next step and the handoff view: reads made
   // with this person's access, and never an agent's read of its package
   // (domain/harnessView.ts says why that matters to a pilot's figures).
   const harness = revision
